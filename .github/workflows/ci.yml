@@ -34,10 +34,11 @@ jobs:
       - name: Test
         run: cargo test --verbose
 
-      - name: Smoke test — build a box and export STEP
+      - name: Smoke test — box with through-hole to STEP + STL
         run: |
           mkdir -p examples_output
           cargo run --release
           ls -la examples_output/
-          test -s examples_output/box.stp
-          head -5 examples_output/box.stp
+          test -s examples_output/demo.stp
+          test -s examples_output/demo.stl
+          head -5 examples_output/demo.stp
