@@ -33,13 +33,30 @@ cargo test
 | `io` | Экспорт STEP и STL |
 | `part` | Параметрическая модель детали (JSON) → тело |
 | `error` | Единый тип ошибок |
+| `cli` | Командный интерфейс `qc` (clap): `demo`, `build`, `export`, `info`, `validate` |
 
 ## Использование
 
 ```bash
-# Демо: куб 20×20×20 со сквозным отверстием r=5 → examples_output/demo.stp и demo.stl
-cargo run --release
+# Демо (то же, что без команды): куб 20×20×20 со сквозным отверстием r=5 → examples_output/demo.stp и demo.stl
+cargo run --release -- demo
+
+# Деталь из JSON → STEP (и при желании STL)
+qc build examples/parts/cube.json -o cube.stp
+qc build examples/parts/flange.json -o out/flange.stp --stl out/flange.stl
+
+# Экспорт с явным форматом
+qc export examples/parts/flange.json --format stl -o out/flange.stl
+
+# Справка о детали и проверка без записи файлов
+qc info examples/parts/flange.json
+qc info examples/parts/flange.json --json
+qc validate examples/parts/cube.json
 ```
+
+Глобальные флаги: `--quiet` (без обычных сообщений), `--json` (машинный вывод в JSON).
+
+Коды возврата: `0` — успех, `2` — ошибка модели/JSON, `3` — ошибка ядра (булевы операции, проверка STEP), `4` — ошибка ввода-вывода, `1` — прочее.
 
 ## Лицензия
 
