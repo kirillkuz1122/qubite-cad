@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use qubite_cad::gui::{QcApp, Status};
+use qubite_cad::part::{Feature, Part};
 
 /// Куб 10×10×10 с центром в начале координат.
 const CUBE_JSON: &str = r#"{
@@ -15,6 +16,16 @@ const CUBE_JSON: &str = r#"{
     "units": "mm",
     "features": [
         { "type": "box", "size": [10.0, 10.0, 10.0], "at": [0.0, 0.0, 0.0], "mode": "add" }
+    ]
+}"#;
+
+/// Цилиндр r=10, h=10 с центром основания в начале координат.
+const CYLINDER_JSON: &str = r#"{
+    "schema_version": 1,
+    "name": "цилиндр",
+    "units": "mm",
+    "features": [
+        { "type": "cylinder", "radius": 10.0, "height": 10.0, "at": [0.0, 0.0, 0.0], "mode": "add" }
     ]
 }"#;
 
@@ -86,4 +97,144 @@ fn export_step_writes_non_empty_file() {
     let text = std::fs::read_to_string(&path).expect("STEP не читается как UTF-8");
     assert!(text.starts_with("ISO-10303-21;"), "плохая шапка STEP");
     println!("STEP: {} байт", meta.len());
+}
+
+#[test]
+fn set_feature_param_rebuilds_mesh_and_stats() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON)
+        .expect("куб должен загружаться");
+
+    let volume_before = app.volume().expect("объём до правки");
+    let (dx_before, _, _) = app.bbox_mm().expect("габарит до правки");
+    let max_x_before = app
+        .mesh()
+        .expect("сетка до правки")
+        .positions
+        .iter()
+        .map(|position| position[0])
+        .fold(f32::MIN, f32::max);
+    assert!((volume_before - 1000.0).abs() < 1e-6, "{volume_before}");
+    assert!((dx_before - 10.0).abs() < 1e-6, "{dx_before}");
+
+    app.set_feature_param(0, "size_x", 20.0)
+        .expect("size_x должен применяться");
+
+    assert!(
+        matches!(app.status(), Status::Ok(_)),
+        "статус: {:?}",
+        app.status()
+    );
+    let volume_after = app.volume().expect("объём после правки");
+    let (dx_after, dy_after, dz_after) = app.bbox_mm().expect("габарит после правки");
+    let max_x_after = app
+        .mesh()
+        .expect("сетка после правки")
+        .positions
+        .iter()
+        .map(|position| position[0])
+        .fold(f32::MIN, f32::max);
+
+    assert!((volume_after - 2000.0).abs() < 1e-6, "{volume_after}");
+    assert!(
+        (dx_after - 20.0).abs() < 1e-6
+            && (dy_after - 10.0).abs() < 1e-6
+            && (dz_after - 10.0).abs() < 1e-6,
+        "габарит: {dx_after}×{dy_after}×{dz_after}"
+    );
+    assert!(
+        (max_x_after - 10.0).abs() < 1e-4,
+        "сетка не пересобрана: max x = {max_x_after}"
+    );
+    assert!(
+        max_x_after > max_x_before + 1.0,
+        "сетка не изменилась: {max_x_before} → {max_x_after}"
+    );
+
+    match app.part().expect("деталь на месте").features[0] {
+        Feature::Box { size, .. } => {
+            assert!((size[0] - 20.0).abs() < 1e-12, "{:?}", size);
+            assert!((size[1] - 10.0).abs() < 1e-12, "{:?}", size);
+        }
+        ref other => panic!("ожидался Box, получено {other:?}"),
+    }
+    assert_eq!(app.selected_feature(), Some(0), "выбрана первая фича");
+}
+
+#[test]
+fn save_part_writes_valid_json() {
+    let dir = scratch_dir("save");
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON)
+        .expect("куб должен загружаться");
+    app.set_feature_param(0, "size_z", 30.0)
+        .expect("size_z должен применяться");
+
+    let path = dir.join("saved part.json");
+    app.save_part(&path).expect("save_part через GUI");
+
+    let text = std::fs::read_to_string(&path).expect("part.json не создан");
+    let part = Part::from_json(&text).expect("сохранённый JSON должен разбираться");
+    assert_eq!(part.name, "куб");
+    match part.features[0] {
+        Feature::Box { size, .. } => {
+            assert!((size[0] - 10.0).abs() < 1e-12, "{:?}", size);
+            assert!((size[2] - 30.0).abs() < 1e-12, "{:?}", size);
+        }
+        ref other => panic!("ожидался Box, получено {other:?}"),
+    }
+    part.evaluate()
+        .expect("сохранённая деталь должна строиться");
+}
+
+#[test]
+fn invalid_radius_sets_error_and_keeps_body() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CYLINDER_JSON)
+        .expect("цилиндр должен загружаться");
+    let volume_before = app.volume().expect("объём до правки");
+    let triangles_before = app.mesh().expect("сетка до правки").triangle_count();
+
+    let err = app
+        .set_feature_param(0, "radius", -5.0)
+        .expect_err("radius=-5 должен отвергаться");
+    println!("ожидаемая ошибка: {err}");
+
+    assert!(
+        matches!(app.status(), Status::Error(_)),
+        "статус: {:?}",
+        app.status()
+    );
+    assert!(app.solid().is_some(), "старое тело должно остаться");
+    assert_eq!(
+        app.mesh().expect("старая сетка").triangle_count(),
+        triangles_before,
+        "сетка не должна меняться"
+    );
+    assert!(
+        (app.volume().expect("старый объём") - volume_before).abs() < 1e-9,
+        "объём не должен меняться"
+    );
+    match app.part().expect("деталь на месте").features[0] {
+        Feature::Cylinder { radius, .. } => {
+            assert!((radius - 10.0).abs() < 1e-12, "{radius}");
+        }
+        ref other => panic!("ожидался Cylinder, получено {other:?}"),
+    }
+}
+
+#[test]
+fn ui_pass_after_edit_does_not_panic() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON)
+        .expect("куб должен загружаться");
+    app.set_feature_param(0, "size_x", 18.0)
+        .expect("size_x должен применяться");
+    app.select_feature(Some(0)).expect("выбор фичи");
+
+    app.ui_pass();
+
+    app.set_feature_param(0, "at_z", 4.0)
+        .expect("at_z должен применяться");
+    app.ui_pass();
 }
