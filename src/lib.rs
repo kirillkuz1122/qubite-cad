@@ -4,6 +4,7 @@
 //! Модульная структура:
 //! - [`kernel`] — примитивы и трансформации;
 //! - [`boolean`] — булевы операции;
+//! - [`fillet`] — скругления и фаски;
 //! - [`io`] — экспорт STEP/STL;
 //! - [`part`] — параметрическая модель детали;
 //! - [`sketch`] — 2D-скетчер с ограничениями;
@@ -11,6 +12,7 @@
 
 pub mod boolean;
 pub mod error;
+pub mod fillet;
 pub mod io;
 pub mod kernel;
 pub mod part;
