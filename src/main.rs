@@ -4,6 +4,7 @@
 //! `info`, `validate`. Без подкоманды запускается демо.
 
 mod cli;
+mod commands;
 
 fn main() -> std::process::ExitCode {
     cli::run_from_env()
