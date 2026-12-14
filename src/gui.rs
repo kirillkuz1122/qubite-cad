@@ -168,7 +168,7 @@ impl FeatureEditor {
         let Some(feature) = feature else {
             return;
         };
-        match *feature {
+        match feature.clone() {
             Feature::Box { size, at, mode } => {
                 self.size = std::array::from_fn(|i| format_value(size[i]));
                 self.at = std::array::from_fn(|i| format_value(at[i]));
@@ -205,6 +205,19 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
+            Feature::Extrude {
+                height, at, mode, ..
+            } => {
+                self.height = format_value(height);
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+            Feature::FilletAll { radius } => {
+                self.radius = format_value(radius);
+            }
+            Feature::ChamferAll { distance } => {
+                self.radius = format_value(distance);
+            }
         }
     }
 
@@ -225,7 +238,7 @@ impl FeatureEditor {
             parse_number("at.z", &self.at[2])?,
         ];
         let mode = self.mode;
-        Ok(match *base {
+        Ok(match base.clone() {
             Feature::Box { .. } => Feature::Box {
                 size: [
                     parse_number("size.x", &self.size[0])?,
@@ -254,6 +267,18 @@ impl FeatureEditor {
                 segments,
                 at,
                 mode,
+            },
+            Feature::Extrude { profile, .. } => Feature::Extrude {
+                profile,
+                height: parse_number("height", &self.height)?,
+                at,
+                mode,
+            },
+            Feature::FilletAll { .. } => Feature::FilletAll {
+                radius: parse_number("radius", &self.radius)?,
+            },
+            Feature::ChamferAll { .. } => Feature::ChamferAll {
+                distance: parse_number("distance", &self.radius)?,
             },
         })
     }
@@ -410,7 +435,7 @@ impl QcApp {
             .or(if count > 0 { Some(0) } else { None });
         let feature = selected
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
-            .copied();
+            .cloned();
         self.editor.select(selected, feature.as_ref());
     }
 
@@ -555,7 +580,7 @@ impl QcApp {
                 .part
                 .as_ref()
                 .and_then(|part| part.features.get(index))
-                .copied()
+                .cloned()
             else {
                 return self.fail(CadError::InvalidParameter(format!(
                     "фича {index}: в детали {} фич(и)",
@@ -586,7 +611,7 @@ impl QcApp {
                 ));
             }
         };
-        let Some(base) = part.features.get(index).copied() else {
+        let Some(base) = part.features.get(index).cloned() else {
             return self.fail(CadError::InvalidParameter(format!(
                 "фича {index}: в детали {} фич(и)",
                 part.features.len()
@@ -606,7 +631,7 @@ impl QcApp {
         let selected = self.editor.selected;
         let feature = selected
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
-            .copied();
+            .cloned();
         self.editor.select(selected, feature.as_ref());
     }
 
@@ -919,7 +944,7 @@ impl QcApp {
                 .part
                 .as_ref()
                 .and_then(|part| part.features.get(index))
-                .copied();
+                .cloned();
             self.editor.select(Some(index), feature.as_ref());
         }
 
@@ -929,7 +954,7 @@ impl QcApp {
         let selected = self.editor.selected;
         let selected_feature = selected
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
-            .copied();
+            .cloned();
         match selected_feature {
             Some(feature) => {
                 let editor_action =
@@ -1365,6 +1390,39 @@ fn set_param(feature: &mut Feature, key: &str, value: f64) -> Result<(), CadErro
             }
             _ => false,
         },
+        Feature::Extrude { height, at, .. } => match key.as_str() {
+            "height" | "h" => {
+                *height = value;
+                true
+            }
+            "at_x" | "at0" => {
+                at[0] = value;
+                true
+            }
+            "at_y" | "at1" => {
+                at[1] = value;
+                true
+            }
+            "at_z" | "at2" => {
+                at[2] = value;
+                true
+            }
+            _ => false,
+        },
+        Feature::FilletAll { radius } => match key.as_str() {
+            "radius" | "r" => {
+                *radius = value;
+                true
+            }
+            _ => false,
+        },
+        Feature::ChamferAll { distance } => match key.as_str() {
+            "distance" | "d" => {
+                *distance = value;
+                true
+            }
+            _ => false,
+        },
     };
     if matched {
         Ok(())
@@ -1382,7 +1440,9 @@ fn set_mode(feature: &mut Feature, mode: Mode) {
         Feature::Box { mode: current, .. }
         | Feature::Cylinder { mode: current, .. }
         | Feature::Sphere { mode: current, .. }
+        | Feature::Extrude { mode: current, .. }
         | Feature::Cone { mode: current, .. } => *current = mode,
+        Feature::FilletAll { .. } | Feature::ChamferAll { .. } => {}
     }
 }
 
@@ -1429,6 +1489,15 @@ fn feature_editor_ui(
                 }
                 Feature::Sphere { .. } => {
                     number_row(ui, "radius", &mut editor.radius);
+                }
+                Feature::Extrude { .. } => {
+                    number_row(ui, "height", &mut editor.height);
+                }
+                Feature::FilletAll { .. } => {
+                    number_row(ui, "radius", &mut editor.radius);
+                }
+                Feature::ChamferAll { .. } => {
+                    number_row(ui, "distance", &mut editor.radius);
                 }
             }
             number_row(ui, "at x", &mut editor.at[0]);
