@@ -10,6 +10,8 @@
 //! - [`threemf`] — экспорт 3MF (минимальный OPC/ZIP);
 //! - [`part`] — параметрическая модель детали;
 //! - [`sketch`] — 2D-скетчер с ограничениями;
+//! - [`gcode`] — потоковый разбор G-code (слои, время, пластик);
+//! - [`slicer`] — обнаружение OrcaSlicer и нарезка через его CLI;
 //! - [`error`] — единый тип ошибок;
 //! - [`viewport`] — offscreen-рендер (feature `viewport`, wgpu/glam/PNG).
 
@@ -17,6 +19,7 @@ pub mod boolean;
 pub mod check;
 pub mod error;
 pub mod fillet;
+pub mod gcode;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod history;
@@ -25,6 +28,7 @@ pub mod kernel;
 pub mod part;
 pub mod shell;
 pub mod sketch;
+pub mod slicer;
 pub mod threemf;
 #[cfg(feature = "viewport")]
 pub mod viewport;
