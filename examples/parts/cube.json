@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "cube",
+  "units": "mm",
+  "features": [
+    {"type": "box", "mode": "add", "name": "body", "size": [20, 20, 20], "at": [0, 0, 0]}
+  ]
+}

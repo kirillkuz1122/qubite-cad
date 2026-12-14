@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "bracket",
+  "units": "mm",
+  "material": {"density_g_cm3": 7.85},
+  "features": [
+    {"type": "box", "mode": "add", "name": "plate", "size": [60, 40, 8], "at": [0.0, 0.0, 4.0]},
+    {"type": "box", "mode": "add", "name": "wall", "size": [8, 40, 50], "at": [26.0, 0.0, 32.0]},
+    {"type": "cylinder", "mode": "cut", "name": "mount_hole_l", "radius": 4.0, "height": 12.0, "at": [-16.0, 0.0, -1.0]},
+    {"type": "cylinder", "mode": "cut", "name": "mount_hole_r", "radius": 4.0, "height": 12.0, "at": [16.0, 0.0, -1.0]}
+  ]
+}
