@@ -144,7 +144,8 @@ struct FeatureEditor {
     at: [String; 3],
     /// Черновик `radius` для `Cylinder`/`Sphere`/`Cone`.
     radius: String,
-    /// Черновик `height` для `Cylinder`/`Cone` (и будущего `Extrude`).
+    /// Черновик `height` для `Cylinder`/`Cone`/`Extrude`/`SketchExtrude`
+    /// и `angle_deg` для `Revolve`.
     height: String,
     /// Черновик режима `add`/`cut`/`intersect`.
     mode: Mode,
@@ -212,6 +213,25 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
+            Feature::SketchExtrude {
+                height, at, mode, ..
+            } => {
+                self.height = format_value(height);
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+            Feature::Revolve {
+                angle_deg,
+                at,
+                mode,
+                ..
+            } => {
+                // Угол живёт в поле `height`: отдельного поля в черновике нет,
+                // а в редакторе это единственный числовой параметр фичи.
+                self.height = format_value(angle_deg);
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
             Feature::FilletAll { radius } => {
                 self.radius = format_value(radius);
             }
@@ -271,6 +291,18 @@ impl FeatureEditor {
             Feature::Extrude { profile, .. } => Feature::Extrude {
                 profile,
                 height: parse_number("height", &self.height)?,
+                at,
+                mode,
+            },
+            Feature::SketchExtrude { sketch, .. } => Feature::SketchExtrude {
+                sketch,
+                height: parse_number("height", &self.height)?,
+                at,
+                mode,
+            },
+            Feature::Revolve { profile, .. } => Feature::Revolve {
+                profile,
+                angle_deg: parse_number("angle_deg", &self.height)?,
                 at,
                 mode,
             },
@@ -1409,6 +1441,44 @@ fn set_param(feature: &mut Feature, key: &str, value: f64) -> Result<(), CadErro
             }
             _ => false,
         },
+        Feature::SketchExtrude { height, at, .. } => match key.as_str() {
+            "height" | "h" => {
+                *height = value;
+                true
+            }
+            "at_x" | "at0" => {
+                at[0] = value;
+                true
+            }
+            "at_y" | "at1" => {
+                at[1] = value;
+                true
+            }
+            "at_z" | "at2" => {
+                at[2] = value;
+                true
+            }
+            _ => false,
+        },
+        Feature::Revolve { angle_deg, at, .. } => match key.as_str() {
+            "angle" | "angle_deg" | "a" => {
+                *angle_deg = value;
+                true
+            }
+            "at_x" | "at0" => {
+                at[0] = value;
+                true
+            }
+            "at_y" | "at1" => {
+                at[1] = value;
+                true
+            }
+            "at_z" | "at2" => {
+                at[2] = value;
+                true
+            }
+            _ => false,
+        },
         Feature::FilletAll { radius } => match key.as_str() {
             "radius" | "r" => {
                 *radius = value;
@@ -1441,6 +1511,8 @@ fn set_mode(feature: &mut Feature, mode: Mode) {
         | Feature::Cylinder { mode: current, .. }
         | Feature::Sphere { mode: current, .. }
         | Feature::Extrude { mode: current, .. }
+        | Feature::SketchExtrude { mode: current, .. }
+        | Feature::Revolve { mode: current, .. }
         | Feature::Cone { mode: current, .. } => *current = mode,
         Feature::FilletAll { .. } | Feature::ChamferAll { .. } => {}
     }
@@ -1457,8 +1529,8 @@ fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
 /// «Сбросить поля» или [`PanelAction::None`].
 ///
 /// Набор полей зависит от типа: `Box` — size x/y/z; `Cylinder`/`Cone` —
-/// radius/height; `Sphere` — radius; у всех — at x/y/z и режим. Будущий
-/// `Extrude` (height/at) компилятор заставит добавить сюда явным образом.
+/// radius/height; `Sphere` — radius; `Extrude`/`SketchExtrude` — height;
+/// `Revolve` — угол (хранится в `height` черновика); у всех — at x/y/z и режим.
 fn feature_editor_ui(
     ui: &mut egui::Ui,
     editor: &mut FeatureEditor,
@@ -1492,6 +1564,12 @@ fn feature_editor_ui(
                 }
                 Feature::Extrude { .. } => {
                     number_row(ui, "height", &mut editor.height);
+                }
+                Feature::SketchExtrude { .. } => {
+                    number_row(ui, "height", &mut editor.height);
+                }
+                Feature::Revolve { .. } => {
+                    number_row(ui, "angle, °", &mut editor.height);
                 }
                 Feature::FilletAll { .. } => {
                     number_row(ui, "radius", &mut editor.radius);
@@ -1534,8 +1612,19 @@ fn feature_kind(feature: &Feature) -> &'static str {
         Feature::Sphere { .. } => "Sphere",
         Feature::Cone { .. } => "Cone",
         Feature::Extrude { .. } => "Extrude",
+        Feature::SketchExtrude { .. } => "SketchExtrude",
+        Feature::Revolve { .. } => "Revolve",
         Feature::FilletAll { .. } => "Fillet",
         Feature::ChamferAll { .. } => "Chamfer",
+    }
+}
+
+/// Название 2D-профиля для списка фич.
+fn profile_kind(profile: &Profile) -> &'static str {
+    match profile {
+        Profile::Circle { .. } => "круг",
+        Profile::Polygon { .. } => "полигон",
+        Profile::Plate { .. } => "пластина",
     }
 }
 
@@ -1565,14 +1654,28 @@ fn feature_params(feature: &Feature) -> String {
             height,
             mode,
             ..
-        } => {
-            let kind = match profile {
-                Profile::Circle { .. } => "круг",
-                Profile::Polygon { .. } => "полигон",
-                Profile::Plate { .. } => "пластина",
-            };
-            (format!("{kind}, h={height:.2}"), Some(*mode))
-        }
+        } => (
+            format!("{}, h={height:.2}", profile_kind(profile)),
+            Some(*mode),
+        ),
+        Feature::SketchExtrude {
+            sketch,
+            height,
+            mode,
+            ..
+        } => (
+            format!("скетч ({} точек), h={height:.2}", sketch.points.len()),
+            Some(*mode),
+        ),
+        Feature::Revolve {
+            profile,
+            angle_deg,
+            mode,
+            ..
+        } => (
+            format!("{}, angle={angle_deg:.2}°", profile_kind(profile)),
+            Some(*mode),
+        ),
         Feature::FilletAll { radius } => (format!("r={radius:.2}"), None),
         Feature::ChamferAll { distance } => (format!("d={distance:.2}"), None),
     };

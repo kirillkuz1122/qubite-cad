@@ -30,6 +30,11 @@
 //! }
 //! ```
 //!
+//! [`Feature::SketchExtrude`] сначала решает 2D-скетч
+//! ([`crate::sketch::Sketch`]), а затем выдавливает его замкнутый контур;
+//! [`Feature::Revolve`] вращает сечение [`Profile::Polygon`],
+//! заданное в полуплоскости `(r, z)`, вокруг вертикальной оси.
+//!
 //! Выдавливание 2D-профиля ([`Feature::Extrude`]) и фичи [`Profile`]:
 //!
 //! ```json
@@ -60,6 +65,7 @@ use crate::boolean;
 use crate::error::CadError;
 use crate::fillet;
 use crate::kernel;
+use crate::sketch::{Constraint, Sketch};
 
 /// Допуск булевых операций при вычислении детали.
 ///
@@ -137,6 +143,55 @@ pub struct Circle2 {
     pub radius: f64,
     /// Центр в координатах профиля (плоскость `XY`).
     pub center: [f64; 2],
+}
+
+/// Описание 2D-скетча для [`Feature::SketchExtrude`]: точки, линии и
+/// ограничения в миллиметрах в локальной плоскости скетча.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SketchSpec {
+    /// Точки скетча `[x, y]`, мм.
+    pub points: Vec<[f64; 2]>,
+    /// Линии — пары индексов точек `[p0, p1]`.
+    pub lines: Vec<[usize; 2]>,
+    /// Ограничения скетча.
+    pub constraints: Vec<ConstraintSpec>,
+}
+
+/// Ограничение скетча в JSON (соответствует [`crate::sketch::Constraint`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ConstraintSpec {
+    /// Точки `a` и `b` совпадают.
+    Coincident {
+        /// Индекс первой точки.
+        a: usize,
+        /// Индекс второй точки.
+        b: usize,
+    },
+    /// Линия `line` горизонтальна.
+    Horizontal {
+        /// Индекс линии.
+        line: usize,
+    },
+    /// Линия `line` вертикальна.
+    Vertical {
+        /// Индекс линии.
+        line: usize,
+    },
+    /// Расстояние между точками `a` и `b` равно `d` мм.
+    Distance {
+        /// Индекс первой точки.
+        a: usize,
+        /// Индекс второй точки.
+        b: usize,
+        /// Целевое расстояние, мм.
+        d: f64,
+    },
+    /// Точка `p` закреплена в исходном положении.
+    FixedPoint {
+        /// Индекс точки.
+        p: usize,
+    },
 }
 
 /// Фича детали в целевых координатах.
@@ -221,6 +276,41 @@ pub enum Feature {
         #[serde(default)]
         mode: Mode,
     },
+    /// Выдавливание контура, построенного решением 2D-скетча.
+    ///
+    /// Скетч решается [`Sketch::solve`], его линии должны образовывать один
+    /// замкнутый цикл; найденные точки выдавливаются вдоль `+Z` из плоскости
+    /// `z = at[2]` и сдвигаются на `(at[0], at[1])`.
+    SketchExtrude {
+        /// Скетч: точки, линии и ограничения.
+        sketch: SketchSpec,
+        /// Высота выдавливания, мм (> 0).
+        height: f64,
+        /// Точка начала координат скетча (`at[2]` — плоскость скетча).
+        #[serde(default)]
+        at: [f64; 3],
+        /// Режим применения.
+        #[serde(default)]
+        mode: Mode,
+    },
+    /// Тело вращения: сечение [`Profile`] в полуплоскости `(r, z)`.
+    ///
+    /// Точка профиля `[x, y]` переводится в 3D как `(x, 0, y)`, то есть
+    /// `r = x, z = y`; требуется `x >= 0`. Сечение вращается вокруг
+    /// вертикальной оси через `(at[0], at[1])` на угол `angle_deg`, затем
+    /// сдвигается на `at`.
+    Revolve {
+        /// Сечение вращения; поддерживается только [`Profile::Polygon`].
+        profile: Profile,
+        /// Угол вращения в градусах: `0 < angle_deg <= 360`.
+        angle_deg: f64,
+        /// Точка на оси вращения (`at[2]` — начало отсчёта `z` профиля).
+        #[serde(default)]
+        at: [f64; 3],
+        /// Режим применения.
+        #[serde(default)]
+        mode: Mode,
+    },
     /// Скругление всех рёбер текущего тела; не имеет `mode`.
     FilletAll {
         /// Радиус скругления, мм (> 0).
@@ -282,7 +372,8 @@ impl Part {
     /// # Errors
     /// - [`CadError::InvalidParameter`] — пустой список фич, первая фича не
     ///   `Add`, первая фича — `FilletAll`/`ChamferAll` или параметры фичи
-    ///   некорректны (проверяют [`kernel`] и [`build_extrude`]);
+    ///   некорректны (проверяют [`kernel`], [`build_extrude`],
+    ///   [`build_sketch_extrude`] и [`build_revolve`]);
     /// - [`CadError::BooleanFailed`] — булева операция не дала одно тело,
     ///   выдавливание не удалось или скругление/фаска не вмещаются в геометрию.
     pub fn evaluate(&self) -> Result<Solid, CadError> {
@@ -396,6 +487,18 @@ fn build_feature(feature: &Feature) -> Result<(Mode, Solid), CadError> {
             at,
             mode,
         } => (*mode, build_extrude(profile, *height, *at)?),
+        Feature::SketchExtrude {
+            sketch,
+            height,
+            at,
+            mode,
+        } => (*mode, build_sketch_extrude(sketch, *height, *at)?),
+        Feature::Revolve {
+            profile,
+            angle_deg,
+            at,
+            mode,
+        } => (*mode, build_revolve(profile, *angle_deg, *at)?),
         Feature::FilletAll { .. } | Feature::ChamferAll { .. } => {
             return Err(CadError::InvalidParameter(
                 "скругление (fillet_all) и фаска (chamfer_all) применяются к готовому телу и не \
@@ -418,6 +521,226 @@ fn build_extrude(profile: &Profile, height: f64, at: [f64; 3]) -> Result<Solid, 
     let edges = profile_edges(profile, at[2])?;
     let solid = Solid::extrude(&edges, DVec3::Z * height).map_err(|_| CadError::BooleanFailed)?;
     Ok(solid.translate(DVec3::new(at[0], at[1], 0.0)))
+}
+
+/// Допуск сшивки концов линий скетча в вершину контура, мм.
+const SKETCH_JOIN_TOL: f64 = 1.0e-6;
+
+/// Строит тело [`Feature::SketchExtrude`]: решает скетч и выдавливает его
+/// замкнутый контур вдоль `+Z`.
+///
+/// Порядок: валидация точек/линий, решение ограничений [`Sketch::solve`],
+/// проверка, что линии образуют один замкнутый цикл, [`Edge::polygon`] в
+/// плоскости `z = at[2]`, [`Solid::extrude`] и сдвиг на `(at[0], at[1])`.
+///
+/// # Errors
+/// - [`CadError::InvalidParameter`] — некорректные `height`/`at`, меньше трёх
+///   точек, битые индексы линий, контур разорван или распадается на несколько
+///   циклов;
+/// - [`CadError::SketchUnsatisfied`] — ограничения скетча несовместны;
+/// - [`CadError::BooleanFailed`] — OpenCASCADE не смог построить тело.
+fn build_sketch_extrude(spec: &SketchSpec, height: f64, at: [f64; 3]) -> Result<Solid, CadError> {
+    let height = positive("height", height)?;
+    kernel::point(at)?;
+
+    if spec.points.len() < 3 {
+        return Err(CadError::InvalidParameter(format!(
+            "sketch.points: для замкнутого контура нужно не меньше 3 точек, получено {}",
+            spec.points.len()
+        )));
+    }
+
+    let mut sketch = Sketch::new();
+    for (index, point) in spec.points.iter().enumerate() {
+        for (axis, value) in ["x", "y"].iter().zip(point.iter()) {
+            if !value.is_finite() {
+                return Err(CadError::InvalidParameter(format!(
+                    "sketch.points[{index}].{axis}: координата должна быть конечным числом, \
+                     получено {value}"
+                )));
+            }
+        }
+        sketch.add_point(point[0], point[1]);
+    }
+
+    for (index, line) in spec.lines.iter().enumerate() {
+        for (end, point) in [("p0", line[0]), ("p1", line[1])] {
+            if point >= spec.points.len() {
+                return Err(CadError::InvalidParameter(format!(
+                    "sketch.lines[{index}].{end}: точка #{point} не существует (всего {})",
+                    spec.points.len()
+                )));
+            }
+        }
+        sketch.add_line(line[0], line[1]);
+    }
+
+    for constraint in &spec.constraints {
+        sketch.add_constraint(match *constraint {
+            ConstraintSpec::Coincident { a, b } => Constraint::Coincident { a, b },
+            ConstraintSpec::Horizontal { line } => Constraint::Horizontal { line },
+            ConstraintSpec::Vertical { line } => Constraint::Vertical { line },
+            ConstraintSpec::Distance { a, b, d } => Constraint::Distance { a, b, d },
+            ConstraintSpec::FixedPoint { p } => Constraint::FixedPoint { p },
+        });
+    }
+
+    // Несовместные ограничения дают SketchUnsatisfied, битые ссылки —
+    // InvalidParameter; паники в решателе нет.
+    sketch.solve()?;
+    let contour = sketch_contour(&sketch)?;
+
+    let vertices: Vec<DVec3> = contour
+        .iter()
+        .map(|point| DVec3::new(point[0], point[1], at[2]))
+        .collect();
+    let edges = Edge::polygon(&vertices).map_err(|_| CadError::BooleanFailed)?;
+    let solid = Solid::extrude(&edges, DVec3::Z * height).map_err(|_| CadError::BooleanFailed)?;
+    Ok(solid.translate(DVec3::new(at[0], at[1], 0.0)))
+}
+
+/// Проверяет, что линии решённого скетча образуют один замкнутый цикл, и
+/// возвращает вершины контура в порядке обхода.
+///
+/// Линии берутся по порядку `sketch.lines()`; каждая следующая должна
+/// начинаться там, где закончилась предыдущая (направление `p0`/`p1` у линии
+/// может быть любым — обход выбирает подходящий конец), а конец последней —
+/// совпадать с началом первой. Разрыв больше [`SKETCH_JOIN_TOL`], повтор
+/// вершины (несколько циклов, «восьмёрка») или вырожденная линия — ошибка
+/// [`CadError::InvalidParameter`].
+fn sketch_contour(sketch: &Sketch) -> Result<Vec<[f64; 2]>, CadError> {
+    let lines = sketch.lines();
+    let points = sketch.points();
+    if lines.len() < 3 {
+        return Err(CadError::InvalidParameter(format!(
+            "sketch.lines: для замкнутого контура нужно не меньше 3 линий, получено {}",
+            lines.len()
+        )));
+    }
+
+    let point_at = |index: usize, what: &str| {
+        points.get(index).copied().ok_or_else(|| {
+            CadError::InvalidParameter(format!(
+                "{what}: точка #{index} не существует (всего {})",
+                points.len()
+            ))
+        })
+    };
+
+    let first = lines[0];
+    let start = point_at(first.p0, "sketch.lines[0].p0")?;
+    let mut current = point_at(first.p1, "sketch.lines[0].p1")?;
+    let mut contour = vec![[start.x, start.y]];
+
+    for (index, line) in lines.iter().enumerate().skip(1) {
+        let a = point_at(line.p0, &format!("sketch.lines[{index}].p0"))?;
+        let b = point_at(line.p1, &format!("sketch.lines[{index}].p1"))?;
+
+        // Линия неориентирована: подходит тот конец, который совпал с текущей
+        // вершиной, вторым концом идём дальше.
+        let (vertex, next) = if a.distance(current) <= SKETCH_JOIN_TOL {
+            (a, b)
+        } else if b.distance(current) <= SKETCH_JOIN_TOL {
+            (b, a)
+        } else {
+            return Err(CadError::InvalidParameter(format!(
+                "sketch.lines: линия #{index} не присоединяется к концу линии #{} — разрыв \
+                 {:.6} мм, контур не замкнут в порядке линий",
+                index - 1,
+                a.distance(current).min(b.distance(current))
+            )));
+        };
+        if vertex.distance(next) <= SKETCH_JOIN_TOL {
+            return Err(CadError::InvalidParameter(format!(
+                "sketch.lines[{index}]: линия вырождена (длина {} мм)",
+                vertex.distance(next)
+            )));
+        }
+        contour.push([vertex.x, vertex.y]);
+        current = next;
+    }
+
+    let gap = current.distance(start);
+    if gap > SKETCH_JOIN_TOL {
+        return Err(CadError::InvalidParameter(format!(
+            "sketch.lines: конец последней линии не совпадает с началом первой — контур не \
+             замкнут (разрыв {gap:.6} мм)"
+        )));
+    }
+
+    // Один цикл: вершины не повторяются (иначе это несколько контуров или
+    // самопересечение по вершинам).
+    for i in 0..contour.len() {
+        for j in (i + 1)..contour.len() {
+            let dx = contour[i][0] - contour[j][0];
+            let dy = contour[i][1] - contour[j][1];
+            if dx.hypot(dy) <= SKETCH_JOIN_TOL {
+                return Err(CadError::InvalidParameter(format!(
+                    "sketch.lines: вершина ({:.6}, {:.6}) встречается дважды (линии #{i} и \
+                     #{j}) — граф не образует один цикл",
+                    contour[i][0], contour[i][1]
+                )));
+            }
+        }
+    }
+
+    validate_polygon("sketch.lines", &contour)?;
+    Ok(contour)
+}
+
+/// Строит тело [`Feature::Revolve`]: полигональное сечение в полуплоскости
+/// `(r, z)` вращается вокруг вертикальной оси через `(at[0], at[1])`.
+///
+/// Точка профиля `[x, y]` — это `(r, z) = (x, y)`, в 3D `(x, 0, y)`.
+/// Отрицательный `x` (сечение заходит за ось) отвергается
+/// [`CadError::InvalidParameter`]. [`Profile::Circle`] и [`Profile::Plate`] не
+/// поддержаны: у них нет явной радиальной координаты центра, и неоднозначно,
+/// на каком расстоянии от оси ставить сечение.
+fn build_revolve(profile: &Profile, angle_deg: f64, at: [f64; 3]) -> Result<Solid, CadError> {
+    if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg > 360.0 {
+        return Err(CadError::InvalidParameter(format!(
+            "angle_deg: ожидается угол в интервале (0, 360], получено {angle_deg}"
+        )));
+    }
+    let origin = kernel::point(at)?;
+
+    let points = match profile {
+        Profile::Polygon { points } => points,
+        Profile::Circle { .. } => {
+            return Err(CadError::InvalidParameter(
+                "profile: тело вращения поддерживает только polygon; у circle нет радиальной \
+                 координаты центра в полуплоскости (r, z)"
+                    .to_string(),
+            ));
+        }
+        Profile::Plate { .. } => {
+            return Err(CadError::InvalidParameter(
+                "profile: тело вращения поддерживает только polygon; plate (внешний контур + \
+                 отверстия) пока не поддержан"
+                    .to_string(),
+            ));
+        }
+    };
+    validate_polygon("profile.points", points)?;
+
+    let mut vertices = Vec::with_capacity(points.len());
+    for (index, point) in points.iter().enumerate() {
+        if point[0] < 0.0 {
+            return Err(CadError::InvalidParameter(format!(
+                "profile.points[{index}].x: радиус сечения не может быть отрицательным \
+                 (x = {}); сечение задаётся в полуплоскости (r, z) с r >= 0",
+                point[0]
+            )));
+        }
+        vertices.push(DVec3::new(point[0], 0.0, point[1]));
+    }
+
+    let edges = Edge::polygon(&vertices).map_err(|_| CadError::BooleanFailed)?;
+    // Ось — вертикальная прямая через начало координат; `at` переносит её
+    // вместе с сечением уже после вращения.
+    let solid = Solid::revolve(&edges, DVec3::ZERO, DVec3::Z, angle_deg.to_radians())
+        .map_err(|_| CadError::BooleanFailed)?;
+    Ok(solid.translate(origin))
 }
 
 /// Разворачивает 2D-профиль в набор рёбер в плоскости `z`.

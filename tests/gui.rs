@@ -238,3 +238,77 @@ fn ui_pass_after_edit_does_not_panic() {
         .expect("at_z должен применяться");
     app.ui_pass();
 }
+
+/// Квадрат 40×40 из решённого скетча, высота 10.
+const SKETCH_EXTRUDE_JSON: &str = r#"{
+    "schema_version": 1,
+    "name": "скетч-квадрат",
+    "units": "mm",
+    "features": [
+        { "type": "sketch_extrude", "height": 10.0, "at": [0.0, 0.0, 0.0], "mode": "add",
+          "sketch": {
+            "points": [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]],
+            "lines": [[0, 1], [1, 2], [2, 3], [3, 0]],
+            "constraints": [
+                {"type": "horizontal", "line": 0},
+                {"type": "vertical", "line": 1},
+                {"type": "horizontal", "line": 2},
+                {"type": "vertical", "line": 3},
+                {"type": "distance", "a": 0, "b": 1, "d": 40.0},
+                {"type": "distance", "a": 1, "b": 2, "d": 40.0},
+                {"type": "fixed_point", "p": 0}
+            ]
+          } }
+    ]
+}"#;
+
+/// Труба r∈[3,5], z∈[0,4], полный оборот.
+const REVOLVE_JSON: &str = r#"{
+    "schema_version": 1,
+    "name": "труба",
+    "units": "mm",
+    "features": [
+        { "type": "revolve", "angle_deg": 360.0, "at": [0.0, 0.0, 0.0], "mode": "add",
+          "profile": { "type": "polygon", "points": [[3.0, 0.0], [5.0, 0.0], [5.0, 4.0], [3.0, 4.0]] } }
+    ]
+}"#;
+
+#[test]
+fn sketch_extrude_and_revolve_load_and_edit_through_gui() {
+    // SketchExtrude: загрузка, правка высоты и полный UI-проход.
+    let mut app = QcApp::new(None);
+    app.load_part_str(SKETCH_EXTRUDE_JSON)
+        .expect("sketch_extrude должен загружаться");
+    assert!((app.volume().expect("объём") - 16000.0).abs() < 1e-6);
+
+    app.set_feature_param(0, "height", 20.0)
+        .expect("height должен применяться");
+    assert!((app.volume().expect("объём после правки") - 32000.0).abs() < 1e-6);
+    match app.part().expect("деталь").features[0] {
+        Feature::SketchExtrude { height, .. } => {
+            assert!((height - 20.0).abs() < 1e-12, "{height}");
+        }
+        ref other => panic!("ожидался SketchExtrude, получено {other:?}"),
+    }
+    app.select_feature(Some(0)).expect("выбор фичи");
+    app.ui_pass();
+
+    // Revolve: загрузка, правка угла и UI-проход.
+    let mut app = QcApp::new(None);
+    app.load_part_str(REVOLVE_JSON)
+        .expect("revolve должен загружаться");
+    let pipe = std::f64::consts::PI * 16.0 * 4.0;
+    assert!((app.volume().expect("объём трубы") - pipe).abs() < pipe * 1e-6);
+
+    app.set_feature_param(0, "angle", 180.0)
+        .expect("angle должен применяться");
+    assert!((app.volume().expect("полуоборот") - pipe / 2.0).abs() < pipe * 1e-6);
+    match app.part().expect("деталь").features[0] {
+        Feature::Revolve { angle_deg, .. } => {
+            assert!((angle_deg - 180.0).abs() < 1e-12, "{angle_deg}");
+        }
+        ref other => panic!("ожидался Revolve, получено {other:?}"),
+    }
+    app.select_feature(Some(0)).expect("выбор фичи");
+    app.ui_pass();
+}

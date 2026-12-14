@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use qubite_cad::error::CadError;
 use qubite_cad::io::export_step;
 use qubite_cad::part::Part;
+use serde_json::{Value, json};
 
 /// Уникальная пустая директория под `CARGO_TARGET_TMPDIR`.
 fn scratch_dir(name: &str) -> PathBuf {
@@ -501,4 +502,411 @@ fn evaluate_manual_part_without_features() {
         part.evaluate().expect_err("empty part must fail"),
         CadError::InvalidParameter(_)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// SketchExtrude и Revolve
+// ---------------------------------------------------------------------------
+
+/// Собирает JSON детали из списка фич.
+fn part_json(features: Vec<Value>) -> String {
+    json!({
+        "schema_version": 1,
+        "name": "тест",
+        "units": "mm",
+        "features": features
+    })
+    .to_string()
+}
+
+/// JSON фичи `sketch_extrude`.
+fn sketch_extrude(
+    points: Value,
+    lines: Value,
+    constraints: Value,
+    height: f64,
+    at: [f64; 3],
+) -> Value {
+    json!({
+        "type": "sketch_extrude",
+        "height": height,
+        "at": at,
+        "mode": "add",
+        "sketch": {
+            "points": points,
+            "lines": lines,
+            "constraints": constraints
+        }
+    })
+}
+
+/// Квадрат 40×40: точки, линии и ограничения (полностью определённый скетч).
+fn square_40() -> (Value, Value, Value) {
+    (
+        json!([[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]),
+        json!([[0, 1], [1, 2], [2, 3], [3, 0]]),
+        json!([
+            {"type": "horizontal", "line": 0},
+            {"type": "vertical", "line": 1},
+            {"type": "horizontal", "line": 2},
+            {"type": "vertical", "line": 3},
+            {"type": "distance", "a": 0, "b": 1, "d": 40.0},
+            {"type": "distance", "a": 1, "b": 2, "d": 40.0},
+            {"type": "fixed_point", "p": 0}
+        ]),
+    )
+}
+
+/// JSON фичи `revolve` с полигональным сечением в полуплоскости `(r, z)`.
+fn revolve(points: Value, angle_deg: f64, at: [f64; 3]) -> Value {
+    json!({
+        "type": "revolve",
+        "angle_deg": angle_deg,
+        "at": at,
+        "mode": "add",
+        "profile": {"type": "polygon", "points": points}
+    })
+}
+
+#[test]
+fn sketch_extrude_square_volume_is_16000() {
+    let (points, lines, constraints) = square_40();
+    let json = part_json(vec![sketch_extrude(
+        points,
+        lines,
+        constraints,
+        10.0,
+        [0.0, 0.0, 0.0],
+    )]);
+
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    let solid = part.evaluate().expect("sketch square must extrude");
+
+    let expected = 40.0 * 40.0 * 10.0;
+    assert!(
+        (solid.volume() - expected).abs() <= expected * 1e-6,
+        "volume {} != expected {expected}",
+        solid.volume()
+    );
+}
+
+#[test]
+fn sketch_extrude_rectangle_with_offset_volume_and_bbox() {
+    // Прямоугольник 40×20, выдавленный на 10 из плоскости z = 2 и сдвинутый
+    // в (5, -3): объём 8000, габарит [5,45] × [-3,17] × [2,12].
+    let points = json!([[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]);
+    let lines = json!([[0, 1], [1, 2], [2, 3], [3, 0]]);
+    let constraints = json!([
+        {"type": "horizontal", "line": 0},
+        {"type": "vertical", "line": 1},
+        {"type": "horizontal", "line": 2},
+        {"type": "vertical", "line": 3},
+        {"type": "distance", "a": 0, "b": 1, "d": 40.0},
+        {"type": "distance", "a": 1, "b": 2, "d": 20.0},
+        {"type": "fixed_point", "p": 0}
+    ]);
+    let json = part_json(vec![sketch_extrude(
+        points,
+        lines,
+        constraints,
+        10.0,
+        [5.0, -3.0, 2.0],
+    )]);
+
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    let solid = part.evaluate().expect("sketch rectangle must extrude");
+
+    let expected = 40.0 * 20.0 * 10.0;
+    assert!(
+        (solid.volume() - expected).abs() <= expected * 1e-6,
+        "volume {} != expected {expected}",
+        solid.volume()
+    );
+
+    let [min, max] = solid.bounding_box();
+    assert!(
+        (min.x - 5.0).abs() < 1e-6 && (max.x - 45.0).abs() < 1e-6,
+        "{min:?} {max:?}"
+    );
+    assert!(
+        (min.y + 3.0).abs() < 1e-6 && (max.y - 17.0).abs() < 1e-6,
+        "{min:?} {max:?}"
+    );
+    assert!(
+        (min.z - 2.0).abs() < 1e-6 && (max.z - 12.0).abs() < 1e-6,
+        "{min:?} {max:?}"
+    );
+}
+
+#[test]
+fn sketch_extrude_solves_perturbed_sketch() {
+    // Стартовые точки далеки от квадрата 40×40: solver обязан довести их до
+    // 40×40, а не просто выдать исходный контур.
+    let points = json!([[0.0, 0.0], [38.0, 1.0], [41.0, 39.0], [1.0, 42.0]]);
+    let lines = json!([[0, 1], [1, 2], [2, 3], [3, 0]]);
+    let constraints = json!([
+        {"type": "horizontal", "line": 0},
+        {"type": "vertical", "line": 1},
+        {"type": "horizontal", "line": 2},
+        {"type": "vertical", "line": 3},
+        {"type": "distance", "a": 0, "b": 1, "d": 40.0},
+        {"type": "distance", "a": 1, "b": 2, "d": 40.0},
+        {"type": "fixed_point", "p": 0}
+    ]);
+    let json = part_json(vec![sketch_extrude(
+        points,
+        lines,
+        constraints,
+        10.0,
+        [0.0, 0.0, 0.0],
+    )]);
+
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    let solid = part.evaluate().expect("perturbed sketch must solve");
+
+    let expected = 16000.0;
+    assert!(
+        (solid.volume() - expected).abs() <= expected * 1e-5,
+        "volume {} != expected {expected}",
+        solid.volume()
+    );
+}
+
+#[test]
+fn revolve_pipe_volume_matches_analytic() {
+    // Прямоугольник r∈[3,5], z∈[0,4] вокруг оси Z: труба объёмом π(25−9)·4.
+    let json = part_json(vec![revolve(
+        json!([[3.0, 0.0], [5.0, 0.0], [5.0, 4.0], [3.0, 4.0]]),
+        360.0,
+        [0.0, 0.0, 0.0],
+    )]);
+
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    let solid = part.evaluate().expect("pipe revolve must build");
+
+    let expected = std::f64::consts::PI * (25.0 - 9.0) * 4.0;
+    let volume = solid.volume();
+    assert!(
+        (volume - expected).abs() <= expected * 0.01,
+        "volume {volume} != expected {expected} (допуск 1%)"
+    );
+    println!("труба: объём {volume}, аналитика {expected}");
+
+    let path = scratch_dir("revolve-pipe").join("pipe.step");
+    export_step(&solid, &path).expect("export_step failed");
+    assert!(path.is_file());
+}
+
+#[test]
+fn revolve_triangle_cone_volume_matches_analytic() {
+    // Треугольник r: 0→4, z: 0→6; сторона от (0,0) до (0,6) лежит на оси.
+    // Полный оборот даёт конус объёмом π·16·6/3.
+    let json = part_json(vec![revolve(
+        json!([[0.0, 0.0], [4.0, 0.0], [0.0, 6.0]]),
+        360.0,
+        [0.0, 0.0, 0.0],
+    )]);
+
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    let solid = part.evaluate().expect("cone revolve must build");
+
+    let expected = std::f64::consts::PI * 16.0 * 6.0 / 3.0;
+    let volume = solid.volume();
+    assert!(
+        (volume - expected).abs() <= expected * 0.01,
+        "volume {volume} != expected {expected} (допуск 1%)"
+    );
+    println!("конус: объём {volume}, аналитика {expected}");
+}
+
+#[test]
+fn revolve_partial_angle_scales_volume() {
+    // Полуоборот трубы r∈[2,4], z∈[0,2]: половина полного объёма 2π(16−4)·2.
+    let json = part_json(vec![revolve(
+        json!([[2.0, 0.0], [4.0, 0.0], [4.0, 2.0], [2.0, 2.0]]),
+        180.0,
+        [0.0, 0.0, 0.0],
+    )]);
+
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    let solid = part.evaluate().expect("half revolve must build");
+
+    let expected = 0.5 * std::f64::consts::PI * (16.0 - 4.0) * 2.0;
+    let volume = solid.volume();
+    assert!(
+        (volume - expected).abs() <= expected * 0.01,
+        "volume {volume} != expected {expected} (допуск 1%)"
+    );
+}
+
+#[test]
+fn sketch_extrude_rejects_invalid_parameters() {
+    let (points, lines, constraints) = square_40();
+
+    // Высота не положительна.
+    for height in [0.0, -5.0] {
+        let json = part_json(vec![sketch_extrude(
+            points.clone(),
+            lines.clone(),
+            constraints.clone(),
+            height,
+            [0.0; 3],
+        )]);
+        let part = Part::from_json(&json).expect("part JSON must parse");
+        let err = part.evaluate().expect_err("height <= 0 must fail");
+        assert!(
+            matches!(err, CadError::InvalidParameter(_)),
+            "height={height}: {err:?}"
+        );
+    }
+
+    // Контур разорван: нет замыкающей линии 3→0.
+    let broken = json!([[0, 1], [1, 2], [2, 3]]);
+    let json = part_json(vec![sketch_extrude(
+        points.clone(),
+        broken,
+        constraints.clone(),
+        10.0,
+        [0.0; 3],
+    )]);
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    assert!(matches!(
+        part.evaluate().expect_err("open contour must fail"),
+        CadError::InvalidParameter(_)
+    ));
+
+    // Лишняя диагональ: линии не образуют один цикл.
+    let extra = json!([[0, 1], [1, 2], [2, 3], [3, 0], [0, 2]]);
+    let json = part_json(vec![sketch_extrude(
+        points.clone(),
+        extra,
+        constraints.clone(),
+        10.0,
+        [0.0; 3],
+    )]);
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    assert!(matches!(
+        part.evaluate().expect_err("extra edge must fail"),
+        CadError::InvalidParameter(_)
+    ));
+
+    // Ссылка на несуществующую точку.
+    let bad_ref = json!([[0, 1], [1, 2], [2, 9], [3, 0]]);
+    let json = part_json(vec![sketch_extrude(
+        points.clone(),
+        bad_ref,
+        constraints.clone(),
+        10.0,
+        [0.0; 3],
+    )]);
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    assert!(matches!(
+        part.evaluate().expect_err("dangling point ref must fail"),
+        CadError::InvalidParameter(_)
+    ));
+
+    // Несовместные ограничения: одно и то же расстояние 40 и 50.
+    let contradictory = json!([
+        {"type": "horizontal", "line": 0},
+        {"type": "vertical", "line": 1},
+        {"type": "horizontal", "line": 2},
+        {"type": "vertical", "line": 3},
+        {"type": "distance", "a": 0, "b": 1, "d": 40.0},
+        {"type": "distance", "a": 0, "b": 1, "d": 50.0},
+        {"type": "fixed_point", "p": 0}
+    ]);
+    let json = part_json(vec![sketch_extrude(
+        points,
+        lines,
+        contradictory,
+        10.0,
+        [0.0; 3],
+    )]);
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    assert!(matches!(
+        part.evaluate().expect_err("contradictory sketch must fail"),
+        CadError::SketchUnsatisfied(_)
+    ));
+}
+
+#[test]
+fn revolve_rejects_invalid_parameters() {
+    let pipe = json!([[3.0, 0.0], [5.0, 0.0], [5.0, 4.0], [3.0, 4.0]]);
+
+    // Угол вне (0, 360].
+    for angle in [0.0, -90.0, 360.1] {
+        let json = part_json(vec![revolve(pipe.clone(), angle, [0.0; 3])]);
+        let part = Part::from_json(&json).expect("part JSON must parse");
+        let err = part.evaluate().expect_err("bad angle must fail");
+        assert!(
+            matches!(err, CadError::InvalidParameter(_)),
+            "angle={angle}: {err:?}"
+        );
+    }
+
+    // Сечение заходит за ось вращения (r < 0).
+    let json = part_json(vec![revolve(
+        json!([[-1.0, 0.0], [5.0, 0.0], [5.0, 4.0], [-1.0, 4.0]]),
+        360.0,
+        [0.0; 3],
+    )]);
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    assert!(matches!(
+        part.evaluate().expect_err("negative radius must fail"),
+        CadError::InvalidParameter(_)
+    ));
+
+    // Вырожденный профиль (коллинеарные точки).
+    let json = part_json(vec![revolve(
+        json!([[3.0, 0.0], [4.0, 1.0], [5.0, 2.0]]),
+        360.0,
+        [0.0; 3],
+    )]);
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    assert!(matches!(
+        part.evaluate().expect_err("degenerate profile must fail"),
+        CadError::InvalidParameter(_)
+    ));
+
+    // Circle и Plate для тела вращения не поддержаны — явная ошибка, не паника.
+    for profile in [
+        json!({"type": "circle", "radius": 5.0}),
+        json!({"type": "plate", "outer": [[3.0, 0.0], [5.0, 0.0], [5.0, 4.0], [3.0, 4.0]], "holes": []}),
+    ] {
+        let json = part_json(vec![json!({
+            "type": "revolve",
+            "angle_deg": 360.0,
+            "at": [0.0, 0.0, 0.0],
+            "mode": "add",
+            "profile": profile
+        })]);
+        let part = Part::from_json(&json).expect("part JSON must parse");
+        let err = part.evaluate().expect_err("unsupported profile must fail");
+        assert!(
+            matches!(err, CadError::InvalidParameter(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn sketch_extrude_and_revolve_json_roundtrip() {
+    let (points, lines, constraints) = square_40();
+    let features = vec![
+        sketch_extrude(points, lines, constraints, 10.0, [0.0, 0.0, 0.0]),
+        revolve(
+            json!([[3.0, 0.0], [5.0, 0.0], [5.0, 4.0], [3.0, 4.0]]),
+            360.0,
+            [0.0, 0.0, 12.0],
+        ),
+    ];
+    let json = part_json(features);
+    let part = Part::from_json(&json).expect("part JSON must parse");
+    let encoded = part.to_json().expect("to_json failed");
+    let decoded = Part::from_json(&encoded).expect("re-serialized JSON must parse");
+    assert_eq!(part, decoded);
+
+    assert!(encoded.contains("\"type\":\"sketch_extrude\""), "{encoded}");
+    assert!(encoded.contains("\"type\":\"fixed_point\""), "{encoded}");
+    assert!(encoded.contains("\"type\":\"revolve\""), "{encoded}");
 }
