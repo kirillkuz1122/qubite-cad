@@ -1,10 +1,11 @@
 //! Окно Qubite CAD на eframe 0.38 (feature `gui`).
 //!
 //! Поверх offscreen-вьюпорта ([`crate::viewport`]) добавлен оконный слой:
-//! верхнее меню (открыть/сохранить part.json, экспорт STEP/STL, Reload),
-//! боковая панель (список фич, редактор параметров выбранной фичи, панель
-//! «Печать» с фоновой нарезкой через OrcaSlicer CLI, статистика)
-//! и центральная панель с 3D-вьюпортом (орбита, зум, F — вписать).
+//! главное меню (Файл/Правка/Вид/Печать/Справка), тулбар, статус-бар,
+//! боковая панель (таймлайн фич, редактор параметров выбранной фичи, панель
+//! «Печать» с фоновой нарезкой через OrcaSlicer CLI), стартовый экран с
+//! встроенными примерами, undo/redo (снимки `Part` + выбор + камера) и
+//! центральная панель с 3D-вьюпортом (орбита, зум, F — вписать).
 //!
 //! # Почему не каждый кадр
 //! На headless-сервере рендер идёт через lavapipe/llvmpipe и один кадр
@@ -63,6 +64,25 @@ const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(150);
 /// Допуск тесселяции по умолчанию, мм (нижняя граница для мелких деталей).
 const DEFAULT_TESSELLATION: f64 = 0.05;
 
+/// Предел глубины стека отмены (число снимков).
+pub const UNDO_LIMIT: usize = 64;
+
+/// Встроенные примеры деталей (`examples/parts/<name>.json`) для стартового
+/// экрана.
+pub const EXAMPLE_PARTS: &[&str] = &[
+    "cube",
+    "flange",
+    "bracket",
+    "plate_hole",
+    "l_beam",
+    "rounded_plate",
+    "rounded_block",
+    "flange_rounded",
+];
+
+/// Размер стола проверки перед печатью по умолчанию, мм (как `qc check-print`).
+const CHECK_BED_MM: [f64; 3] = [250.0, 210.0, 210.0];
+
 /// UV-прямоугольник полного изображения для [`egui::Painter::image`].
 const FULL_UV: egui::Rect = egui::Rect {
     min: egui::Pos2 { x: 0.0, y: 0.0 },
@@ -78,6 +98,104 @@ pub enum Status {
     Ok(String),
     /// Последняя операция завершилась ошибкой.
     Error(String),
+}
+
+/// Действие горячей клавиши GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    /// Ctrl+O — открыть part.json.
+    Open,
+    /// Ctrl+S — сохранить.
+    Save,
+    /// Ctrl+E — экспорт STEP.
+    ExportStep,
+    /// Ctrl+Z — отменить.
+    Undo,
+    /// Ctrl+Y / Ctrl+Shift+Z — повторить.
+    Redo,
+    /// F — вписать деталь в кадр.
+    Fit,
+    /// Delete — удалить выбранную фичу.
+    Delete,
+    /// F5 — перечитать файл.
+    Reload,
+    /// F1 — окно горячих клавиш.
+    Help,
+    /// Ctrl+Q — выход.
+    Quit,
+}
+
+/// Разрешает горячую клавишу по имени, модификаторам и фокусу.
+///
+/// Пока клавиатурный фокус в текстовом поле (`wants_keyboard_input`), ни одна
+/// горячая клавиша не перехватывается: иначе набор «f» в пути сбрасывал бы
+/// камеру, а Ctrl+Z отменял бы документ вместо текста поля.
+pub fn resolve_shortcut(
+    key: &str,
+    ctrl: bool,
+    shift: bool,
+    wants_keyboard_input: bool,
+) -> Option<Shortcut> {
+    if wants_keyboard_input {
+        return None;
+    }
+    let upper = key.trim().to_ascii_uppercase();
+    match (upper.as_str(), ctrl, shift) {
+        ("F", false, false) => Some(Shortcut::Fit),
+        ("F1", false, false) => Some(Shortcut::Help),
+        ("F5", false, false) => Some(Shortcut::Reload),
+        ("DELETE", false, false) => Some(Shortcut::Delete),
+        ("S", true, false) => Some(Shortcut::Save),
+        ("O", true, false) => Some(Shortcut::Open),
+        ("E", true, false) => Some(Shortcut::ExportStep),
+        ("Z", true, false) => Some(Shortcut::Undo),
+        ("Y", true, false) => Some(Shortcut::Redo),
+        ("Z", true, true) => Some(Shortcut::Redo),
+        ("Q", true, false) => Some(Shortcut::Quit),
+        _ => None,
+    }
+}
+
+/// Пресет камеры из меню «Вид».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewPreset {
+    /// Изометрия (ракурс по умолчанию).
+    Iso,
+    /// Вид спереди (камера со стороны −Y).
+    Front,
+    /// Вид сверху (камера над +Z).
+    Top,
+    /// Вид справа (камера со стороны +X).
+    Right,
+}
+
+impl ViewPreset {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Iso => "Изометрия",
+            Self::Front => "Спереди",
+            Self::Top => "Сверху",
+            Self::Right => "Справа",
+        }
+    }
+
+    /// Единичное направление от цели к камере.
+    fn direction(self) -> [f32; 3] {
+        match self {
+            Self::Iso => [0.612_372_4, 0.612_372_4, 0.5],
+            Self::Front => [0.0, -1.0, 0.0],
+            Self::Top => [0.0, 0.0, 1.0],
+            Self::Right => [1.0, 0.0, 0.0],
+        }
+    }
+
+    /// Вектор «вверх» для вида.
+    fn up(self) -> [f32; 3] {
+        match self {
+            Self::Top => [0.0, 1.0, 0.0],
+            Self::Iso | Self::Front | Self::Right => [0.0, 0.0, 1.0],
+        }
+    }
 }
 
 /// Статистика загруженной детали: считается один раз при загрузке, чтобы не
@@ -120,8 +238,114 @@ impl ModelStats {
     }
 }
 
-/// Действие кнопки панели/меню. Выполняется после построения виджетов,
-/// чтобы не держать заём на `self` во время их отрисовки.
+/// Снимок состояния для undo/redo: деталь, выбранная фича, камера и подпись
+/// операции (для пунктов меню «Отменить: …» / «Повторить: …»).
+#[derive(Debug, Clone)]
+struct Snapshot {
+    part: Part,
+    selected: Option<usize>,
+    camera: Camera,
+    label: String,
+}
+
+/// Стек снимков отмены/повтора с ограничением глубины.
+#[derive(Debug)]
+struct UndoStack {
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    limit: usize,
+}
+
+impl UndoStack {
+    fn new(limit: usize) -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn push(&mut self, snapshot: Snapshot) {
+        self.undo.push(snapshot);
+        if self.undo.len() > self.limit {
+            let excess = self.undo.len() - self.limit;
+            self.undo.drain(0..excess);
+        }
+        self.redo.clear();
+    }
+
+    /// Достаёт снимок для отмены, перенося текущее состояние в redo.
+    fn pop_undo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        let target = self.undo.pop()?;
+        let mut future = current;
+        future.label = target.label.clone();
+        self.redo.push(future);
+        Some(target)
+    }
+
+    /// Достаёт снимок для повтора, возвращая текущее состояние в undo.
+    fn pop_redo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        let target = self.redo.pop()?;
+        let mut past = current;
+        past.label = target.label.clone();
+        self.undo.push(past);
+        if self.undo.len() > self.limit {
+            let excess = self.undo.len() - self.limit;
+            self.undo.drain(0..excess);
+        }
+        Some(target)
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    fn undo_label(&self) -> Option<&str> {
+        self.undo.last().map(|snapshot| snapshot.label.as_str())
+    }
+
+    fn redo_label(&self) -> Option<&str> {
+        self.redo.last().map(|snapshot| snapshot.label.as_str())
+    }
+
+    fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+/// Окно-диалог или информационное окно поверх основного интерфейса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    None,
+    Open,
+    SaveAs,
+    ExportStep,
+    ExportStl,
+    Export3mf,
+    Hotkeys,
+    About,
+    CheckPrint,
+}
+
+/// Действие кнопки панели/меню/тулбара/диалога. Выполняется после построения
+/// виджетов, чтобы не держать заём на `self` во время их отрисовки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelAction {
     None,
@@ -133,7 +357,23 @@ enum PanelAction {
     ResetDraft,
     ExportStep,
     ExportStl,
+    Export3mf,
     Slice,
+    Undo,
+    Redo,
+    DeleteSelected,
+    NewPart,
+    OpenDialog,
+    SaveAsDialog,
+    ExportStepDialog,
+    ExportStlDialog,
+    Export3mfDialog,
+    HotkeysDialog,
+    AboutDialog,
+    CheckPrint,
+    SetView(ViewPreset),
+    OpenExample(&'static str),
+    Quit,
 }
 
 /// Действие таймлайна, накопленное во время отрисовки.
@@ -516,6 +756,14 @@ pub struct QcApp {
     slice_result: Option<String>,
     /// Текст последней ошибки нарезки.
     slice_error: Option<String>,
+    /// Путь экспорта 3MF.
+    threemf_path: String,
+    /// Стек снимков для отмены/повтора.
+    undo_stack: UndoStack,
+    /// Открытое диалоговое/информационное окно.
+    dialog: Dialog,
+    /// Текст отчёта проверки перед печатью (для окна `Dialog::CheckPrint`).
+    check_report: String,
 }
 
 impl QcApp {
@@ -558,6 +806,10 @@ impl QcApp {
             slice_rx: None,
             slice_result: None,
             slice_error: None,
+            threemf_path: "part.3mf".to_string(),
+            undo_stack: UndoStack::new(UNDO_LIMIT),
+            dialog: Dialog::None,
+            check_report: String::new(),
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
@@ -594,6 +846,7 @@ impl QcApp {
             .unwrap_or_else(|| Path::new("."));
         self.step_path = dir.join(format!("{stem}.step")).display().to_string();
         self.stl_path = dir.join(format!("{stem}.stl")).display().to_string();
+        self.threemf_path = dir.join(format!("{stem}.3mf")).display().to_string();
         self.slice_output = dir.join(format!("{stem}.gcode")).display().to_string();
         Ok(())
     }
@@ -621,6 +874,8 @@ impl QcApp {
         if let Some(stats) = self.stats {
             self.camera.fit(stats.bbox);
         }
+        // Открытие новой детали начинает историю отмены заново.
+        self.undo_stack.clear();
         self.status = Status::Ok(self.report_summary("Загружено"));
         Ok(())
     }
@@ -698,13 +953,31 @@ impl QcApp {
     /// Пересобирает деталь: тело строится до первой ошибки/маркера, статусы
     /// фич обновляются. Геометрическая ошибка не откатывает модель — она
     /// попадает в статус и в таймлайн, а на экране остаётся тело-префикс.
-    fn commit_part(&mut self, part: Part) -> Result<(), CadError> {
+    ///
+    /// Перед успешной мутацией в стек отмены кладётся снимок прежнего
+    /// состояния (`Part` + выбранная фича + камера) с подписью `label`.
+    fn commit_part(&mut self, part: Part, label: &str) -> Result<(), CadError> {
+        let snapshot = self.snapshot(label);
         let report = part.evaluate_report();
         self.part = Some(part);
         self.apply_report(report)?;
+        if let Some(snapshot) = snapshot {
+            self.undo_stack.push(snapshot);
+        }
         self.refresh_commit_status();
         // Камера не сбрасывается: правка параметров не должна менять ракурс.
         Ok(())
+    }
+
+    /// Снимок текущего состояния для undo/redo; `None`, если деталь не
+    /// загружена.
+    fn snapshot(&self, label: impl Into<String>) -> Option<Snapshot> {
+        self.part.as_ref().map(|part| Snapshot {
+            part: part.clone(),
+            selected: self.editor.selected,
+            camera: self.camera,
+            label: label.into(),
+        })
     }
 
     /// Статус после применения команды: ошибка построения или сводка.
@@ -797,7 +1070,8 @@ impl QcApp {
         if let Err(err) = validate_kind(&feature.kind) {
             return self.fail(err);
         }
-        self.commit_part(part)
+        let label = format!("изменить {key}");
+        self.commit_part(part, &label)
     }
 
     /// Меняет режим применения фичи (`add`/`cut`/`intersect`) и пересобирает
@@ -823,7 +1097,7 @@ impl QcApp {
             )));
         };
         feature.set_mode(mode);
-        self.commit_part(part)
+        self.commit_part(part, "изменить режим")
     }
 
     /// Выбирает фичу для редактора. `None` снимает выбор.
@@ -881,7 +1155,7 @@ impl QcApp {
             return self.fail(err);
         }
         part.features[index] = edited;
-        self.commit_part(part)
+        self.commit_part(part, "изменить параметры фичи")
     }
 
     /// Возвращает поля редактора к значениям модели (несохранённые правки
@@ -908,7 +1182,7 @@ impl QcApp {
             TimelineAction::ToggleEnabled(index) => {
                 if let Some(feature) = part.features.get(index) {
                     let enabled = !feature.enabled;
-                    self.apply_history(HistoryCommand::SetEnabled {
+                    let _ = self.apply_history(HistoryCommand::SetEnabled {
                         position: index,
                         enabled,
                     });
@@ -919,13 +1193,13 @@ impl QcApp {
             }
             TimelineAction::Delete(index) => {
                 self.confirm_delete = None;
-                self.apply_history(HistoryCommand::Delete { position: index });
+                let _ = self.apply_history(HistoryCommand::Delete { position: index });
             }
             TimelineAction::RollbackTo(built) => {
-                self.apply_history(HistoryCommand::SetRollback { built });
+                let _ = self.apply_history(HistoryCommand::SetRollback { built });
             }
             TimelineAction::RollbackEnd => {
-                self.apply_history(HistoryCommand::SetRollback { built: len });
+                let _ = self.apply_history(HistoryCommand::SetRollback { built: len });
             }
             TimelineAction::Rename(index, name) => {
                 let name = if name.trim().is_empty() {
@@ -933,7 +1207,7 @@ impl QcApp {
                 } else {
                     Some(name)
                 };
-                self.apply_history(HistoryCommand::Rename {
+                let _ = self.apply_history(HistoryCommand::Rename {
                     position: index,
                     name,
                 });
@@ -942,27 +1216,54 @@ impl QcApp {
     }
 
     /// Применяет команду истории к текущей детали и пересобирает отчёт.
-    fn apply_history(&mut self, command: HistoryCommand) {
+    /// Перед успешной мутацией кладёт снимок в стек отмены.
+    fn apply_history(&mut self, command: HistoryCommand) -> Result<(), CadError> {
         let Some(mut part) = self.part.clone() else {
-            return;
+            return self.fail(CadError::InvalidParameter(
+                "нет загруженной детали — загрузите part.json".to_string(),
+            ));
         };
+        let snapshot = self.snapshot(history_label(&command));
         match history::apply_with_previous(&mut part, command, &mut self.last_report) {
             Ok(change) => {
                 self.part = Some(part);
                 if change.geometry_changed {
                     match self.apply_report(change.report) {
                         Ok(()) => self.refresh_commit_status(),
-                        Err(err) => self.status = Status::Error(err.to_string()),
+                        Err(err) => {
+                            self.status = Status::Error(err.to_string());
+                            return Err(err);
+                        }
                     }
                 } else {
                     self.apply_report_metadata(change.report);
                     self.refresh_commit_status();
                 }
+                if let Some(snapshot) = snapshot {
+                    self.undo_stack.push(snapshot);
+                }
+                Ok(())
             }
             Err(err) => {
                 self.status = Status::Error(err.to_string());
+                Err(err)
             }
         }
+    }
+
+    /// Удаляет выбранную в таймлайне фичу (нельзя последнюю; undo вернёт).
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если фича не выбрана или удаление
+    /// запрещено (последняя фича).
+    pub fn delete_selected_feature(&mut self) -> Result<(), CadError> {
+        let Some(index) = self.editor.selected else {
+            return self.fail(CadError::InvalidParameter(
+                "не выбрана фича для удаления".to_string(),
+            ));
+        };
+        self.confirm_delete = None;
+        self.apply_history(HistoryCommand::Delete { position: index })
     }
 
     /// Сохраняет текущую деталь в JSON (через [`Part::to_json`]).
@@ -1016,6 +1317,336 @@ impl QcApp {
             self.dirty = true;
             self.status = Status::Ok("Камера вписана в деталь".to_string());
         }
+    }
+
+    /// Ставит камеру в один из стандартных видов (изометрия/спереди/сверху/
+    /// справа) и вписывает деталь в кадр.
+    pub fn set_view(&mut self, view: ViewPreset) {
+        let target = self.camera.target;
+        let offset = [
+            self.camera.eye[0] - target[0],
+            self.camera.eye[1] - target[1],
+            self.camera.eye[2] - target[2],
+        ];
+        let mut distance =
+            (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+        if !distance.is_finite() || distance <= 1e-3 {
+            distance = 10.0;
+        }
+        let direction = view.direction();
+        self.camera.up = view.up();
+        self.camera.eye = [
+            target[0] + direction[0] * distance,
+            target[1] + direction[1] * distance,
+            target[2] + direction[2] * distance,
+        ];
+        if let Some(stats) = self.stats {
+            self.camera.fit(stats.bbox);
+        }
+        self.dirty = true;
+        self.status = Status::Ok(format!("Вид: {}", view.label()));
+    }
+
+    /// Создаёт новую деталь (заготовка-куб 20×20×20) и открывает её.
+    ///
+    /// # Errors
+    /// Ошибки построения/тесселяции новой детали.
+    pub fn new_part(&mut self) -> Result<(), CadError> {
+        let part = crate::template::build_part(
+            "Деталь",
+            vec![FeatureKind::Box {
+                size: [20.0, 20.0, 20.0],
+                at: [0.0, 0.0, 0.0],
+                mode: Mode::Add,
+            }],
+        );
+        self.path_input = "part.json".to_string();
+        self.save_path = "part.json".to_string();
+        self.step_path = "part.step".to_string();
+        self.stl_path = "part.stl".to_string();
+        self.threemf_path = "part.3mf".to_string();
+        self.slice_output = "part.gcode".to_string();
+        let report = part.evaluate_report();
+        self.part = Some(part);
+        self.editor.selected = None;
+        if let Err(err) = self.apply_report(report) {
+            self.status = Status::Error(err.to_string());
+            return Err(err);
+        }
+        if let Some(stats) = self.stats {
+            self.camera.fit(stats.bbox);
+        }
+        self.undo_stack.clear();
+        self.status = Status::Ok(self.report_summary("Новая деталь"));
+        Ok(())
+    }
+
+    /// Открывает встроенный пример из `examples/parts/<name>.json`
+    /// (в текущем каталоге или рядом с бинарём).
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если имя не из [`EXAMPLE_PARTS`] или
+    /// файл примера не найден; иначе — ошибки загрузки файла.
+    pub fn open_example(&mut self, name: &str) -> Result<(), CadError> {
+        if !EXAMPLE_PARTS.contains(&name) {
+            return self.fail(CadError::InvalidParameter(format!(
+                "неизвестный встроенный пример «{name}»"
+            )));
+        }
+        let Some(path) = example_path(name) else {
+            return self.fail(CadError::InvalidParameter(format!(
+                "пример «{name}» не найден: нет examples/parts/{name}.json"
+            )));
+        };
+        self.load_part(&path)
+    }
+
+    /// Обрабатывает файлы, перетащенные в окно: первый `.json` открывается
+    /// как деталь, иначе статус получает понятную ошибку.
+    pub fn handle_dropped_paths(&mut self, paths: &[PathBuf]) {
+        let mut json_path = None;
+        for path in paths {
+            let is_json = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+            if is_json {
+                json_path = Some(path.clone());
+                break;
+            }
+        }
+        match json_path {
+            Some(path) => {
+                let _ = self.load_part(&path);
+            }
+            None => {
+                let shown = paths
+                    .first()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "(без пути)".to_string());
+                self.status = Status::Error(format!(
+                    "нельзя открыть «{shown}»: перетащите файл .json с деталью"
+                ));
+            }
+        }
+    }
+
+    // ---- undo/redo ----
+
+    /// Можно ли отменить последнее действие.
+    pub fn can_undo(&self) -> bool {
+        self.undo_stack.can_undo()
+    }
+
+    /// Можно ли повторить отменённое действие.
+    pub fn can_redo(&self) -> bool {
+        self.undo_stack.can_redo()
+    }
+
+    /// Глубина стека отмены (число доступных шагов).
+    pub fn undo_count(&self) -> usize {
+        self.undo_stack.undo_len()
+    }
+
+    /// Глубина стека повтора (число доступных шагов).
+    pub fn redo_count(&self) -> usize {
+        self.undo_stack.redo_len()
+    }
+
+    /// Отменяет последнее изменение (деталь, выбранная фича и камера).
+    /// Возвращает `false`, если отменять нечего.
+    pub fn undo(&mut self) -> bool {
+        let Some(current) = self.snapshot("") else {
+            return false;
+        };
+        let Some(target) = self.undo_stack.pop_undo(current) else {
+            return false;
+        };
+        let label = target.label.clone();
+        self.restore_snapshot(target, "Отменено", &label);
+        true
+    }
+
+    /// Повторяет последнее отменённое изменение. Возвращает `false`, если
+    /// повторять нечего.
+    pub fn redo(&mut self) -> bool {
+        let Some(current) = self.snapshot("") else {
+            return false;
+        };
+        let Some(target) = self.undo_stack.pop_redo(current) else {
+            return false;
+        };
+        let label = target.label.clone();
+        self.restore_snapshot(target, "Повторено", &label);
+        true
+    }
+
+    /// Восстанавливает снимок, пересобирая тело и сетку.
+    fn restore_snapshot(&mut self, snapshot: Snapshot, verb: &str, label: &str) {
+        let report = snapshot.part.evaluate_report();
+        self.part = Some(snapshot.part);
+        self.editor.selected = snapshot.selected;
+        self.camera = snapshot.camera;
+        if let Err(err) = self.apply_report(report) {
+            self.status = Status::Error(err.to_string());
+            return;
+        }
+        self.dirty = true;
+        if self.failed_at.is_some() {
+            self.refresh_commit_status();
+        } else {
+            self.status = Status::Ok(format!("{verb}: {label}"));
+        }
+    }
+
+    /// Проверка перед печатью (аналог `qc check-print`): манифолд, объём и
+    /// габарит относительно стола 250×210×210 мм. Результат показывается в
+    /// окне и дублируется строкой статуса.
+    fn run_check_print(&mut self) {
+        let Some(name) = self.part.as_ref().map(|part| part.name.clone()) else {
+            self.status = Status::Error("нет загруженной детали для проверки".to_string());
+            return;
+        };
+        let tolerance = self
+            .stats
+            .map_or(DEFAULT_TESSELLATION, |stats| stats.tolerance);
+        let outcome: Result<(String, String), (String, String)> = match self.require_solid() {
+            Ok(solid) => match io::tessellate_mesh(solid, tolerance) {
+                Ok(mesh) => {
+                    let report = crate::check::check_mesh(
+                        &mesh.positions,
+                        &mesh.indices,
+                        Some(solid.volume()),
+                    );
+                    let mut errors = report.problems();
+                    let (min, max) = if mesh.positions.is_empty() {
+                        ([0.0; 3], [0.0; 3])
+                    } else {
+                        crate::check::mesh_bounds(&mesh.positions)
+                    };
+                    let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+                    if size[0] > CHECK_BED_MM[0] + 1e-6
+                        || size[1] > CHECK_BED_MM[1] + 1e-6
+                        || size[2] > CHECK_BED_MM[2] + 1e-6
+                    {
+                        errors.push(format!(
+                            "не помещается в стол {}×{}×{} мм: габарит {:.1}×{:.1}×{:.1} мм",
+                            CHECK_BED_MM[0],
+                            CHECK_BED_MM[1],
+                            CHECK_BED_MM[2],
+                            size[0],
+                            size[1],
+                            size[2]
+                        ));
+                    }
+                    let mut text = format!(
+                        "{name}\nСетка: {} треугольников, {} вершин\nОбъём: {:.3} мм³ (расхождение с B-rep {:.2} %)\nМанифолд: {}\nГабарит: {:.1}×{:.1}×{:.1} мм",
+                        report.triangles,
+                        report.vertices,
+                        report.mesh_volume_mm3,
+                        report.volume_error_percent.unwrap_or(0.0),
+                        if report.ok { "да" } else { "нет" },
+                        size[0],
+                        size[1],
+                        size[2]
+                    );
+                    if errors.is_empty() {
+                        text.push_str("\n\nВердикт: OK — можно печатать.");
+                        Ok((
+                            format!(
+                                "Проверка перед печатью: OK — {} треугольников",
+                                report.triangles
+                            ),
+                            text,
+                        ))
+                    } else {
+                        text.push_str("\n\nВердикт: FAIL\n");
+                        for error in &errors {
+                            text.push_str(&format!("• {error}\n"));
+                        }
+                        Err((
+                            format!("Проверка перед печатью: FAIL — {}", errors[0]),
+                            text,
+                        ))
+                    }
+                }
+                Err(err) => {
+                    let line = format!("Проверка перед печатью: ошибка тесселяции — {err}");
+                    Err((line.clone(), format!("{name}\n{line}")))
+                }
+            },
+            Err(err) => {
+                let line = format!("Проверка перед печатью: {err}");
+                Err((line.clone(), format!("{name}\n{line}")))
+            }
+        };
+        match outcome {
+            Ok((summary, text)) => {
+                self.status = Status::Ok(summary);
+                self.check_report = text;
+            }
+            Err((summary, text)) => {
+                self.status = Status::Error(summary);
+                self.check_report = text;
+            }
+        }
+        self.dialog = Dialog::CheckPrint;
+    }
+
+    /// Разрешает нажатые горячие клавиши кадра в одно действие.
+    fn shortcut_action(&self, ctx: &egui::Context) -> PanelAction {
+        let Some(shortcut) = self.poll_shortcut(ctx) else {
+            return PanelAction::None;
+        };
+        if self.part.is_none()
+            && !matches!(shortcut, Shortcut::Open | Shortcut::Help | Shortcut::Quit)
+        {
+            return PanelAction::None;
+        }
+        match shortcut {
+            Shortcut::Open => PanelAction::OpenDialog,
+            Shortcut::Save => PanelAction::Save,
+            Shortcut::ExportStep => PanelAction::ExportStep,
+            Shortcut::Undo => PanelAction::Undo,
+            Shortcut::Redo => PanelAction::Redo,
+            Shortcut::Fit => PanelAction::ResetCamera,
+            Shortcut::Delete => PanelAction::DeleteSelected,
+            Shortcut::Reload => PanelAction::Reload,
+            Shortcut::Help => PanelAction::HotkeysDialog,
+            Shortcut::Quit => PanelAction::Quit,
+        }
+    }
+
+    /// Читает состояние клавиатуры кадра и возвращает горячую клавишу, если
+    /// фокус не в текстовом поле.
+    fn poll_shortcut(&self, ctx: &egui::Context) -> Option<Shortcut> {
+        let wants_keyboard_input = ctx.egui_wants_keyboard_input();
+        let modifiers = ctx.input(|input| input.modifiers);
+        if modifiers.alt {
+            return None;
+        }
+        let ctrl = modifiers.ctrl || modifiers.command;
+        let shift = modifiers.shift;
+        let keys = [
+            (egui::Key::F, "F"),
+            (egui::Key::F1, "F1"),
+            (egui::Key::F5, "F5"),
+            (egui::Key::Delete, "Delete"),
+            (egui::Key::S, "S"),
+            (egui::Key::O, "O"),
+            (egui::Key::E, "E"),
+            (egui::Key::Z, "Z"),
+            (egui::Key::Y, "Y"),
+            (egui::Key::Q, "Q"),
+        ];
+        for (key, name) in keys {
+            if ctx.input(|input| input.key_pressed(key))
+                && let Some(shortcut) = resolve_shortcut(name, ctrl, shift, wants_keyboard_input)
+            {
+                return Some(shortcut);
+            }
+        }
+        None
     }
 
     /// Открывает нативное окно eframe (wgpu-бэкенд).
@@ -1087,6 +1718,16 @@ impl QcApp {
         self.editor.selected
     }
 
+    /// Текущая камера вьюпорта.
+    pub fn camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    /// Показан ли стартовый экран (деталь ещё не открыта).
+    pub fn is_start_screen(&self) -> bool {
+        self.part.is_none()
+    }
+
     /// Описание wgpu-адаптера вьюпорта (если рендерер уже создан).
     pub fn adapter_info(&self) -> Option<&str> {
         self.renderer
@@ -1118,120 +1759,248 @@ impl QcApp {
 
     // ---- UI ----
 
-    /// Строит всё окно: верхнее меню, панель слева, вьюпорт по центру.
+    /// Строит всё окно: меню, тулбар, статус-бар, панель слева, вьюпорт или
+    /// стартовый экран по центру и диалоговые окна.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let mut action = PanelAction::None;
         self.poll_slice();
 
+        // Drag&drop: перетащенные файлы открываются как деталь.
+        let dropped: Vec<PathBuf> = ui.ctx().input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.handle_dropped_paths(&dropped);
+        }
+
         egui::Panel::top("qc-top-menu").show(ui, |ui| {
-            let top_action = self.top_menu(ui);
+            let top_action = self.main_menu(ui);
             if top_action != PanelAction::None {
                 action = top_action;
             }
         });
 
-        egui::Panel::left("qc-side-panel")
-            .resizable(true)
-            .default_size(330.0)
-            .show(ui, |ui| {
-                let side_action = self.side_panel(ui);
-                if side_action != PanelAction::None {
-                    action = side_action;
-                }
-            });
-        egui::CentralPanel::default().show(ui, |ui| self.viewport_panel(ui));
+        egui::Panel::top("qc-toolbar").show(ui, |ui| {
+            let toolbar_action = self.toolbar(ui);
+            if toolbar_action != PanelAction::None {
+                action = toolbar_action;
+            }
+        });
+
+        egui::Panel::bottom("qc-status-bar").show(ui, |ui| self.status_bar(ui));
+
+        if self.part.is_some() {
+            egui::Panel::left("qc-side-panel")
+                .resizable(true)
+                .default_size(330.0)
+                .show(ui, |ui| {
+                    let side_action = self.side_panel(ui);
+                    if side_action != PanelAction::None {
+                        action = side_action;
+                    }
+                });
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            let central_action = self.viewport_panel(ui);
+            if central_action != PanelAction::None {
+                action = central_action;
+            }
+        });
+
+        let dialog_action = self.dialog_ui(ui.ctx());
+        if dialog_action != PanelAction::None {
+            action = dialog_action;
+        }
+        let shortcut_action = self.shortcut_action(ui.ctx());
+        if shortcut_action != PanelAction::None {
+            action = shortcut_action;
+        }
 
         // Действия выполняются после отрисовки, чтобы не держать заём на self
         // внутри виджетов. Статус нового действия виден со следующего кадра.
-        self.run_action(action);
+        self.run_action(action, ui.ctx());
         if self.slice_rx.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
     }
 
-    /// Верхнее меню: открыть/сохранить part.json, экспорт STEP/STL, Reload,
-    /// сброс камеры и FPS/время кадра.
-    fn top_menu(&mut self, ui: &mut egui::Ui) -> PanelAction {
+    /// Главное меню: Файл/Правка/Вид/Печать/Справка и FPS справа.
+    fn main_menu(&self, ui: &mut egui::Ui) -> PanelAction {
         let mut action = PanelAction::None;
+        let has_part = self.part.is_some();
+        let can_export = self.solid().is_some();
+        let can_slice = has_part
+            && can_export
+            && self.slice_rx.is_none()
+            && !self.slice_output.trim().is_empty();
+        let can_view = self.stats.is_some();
+        let can_delete = self.editor.selected.is_some();
 
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Файл", |ui| {
-                ui.set_min_width(400.0);
-
-                ui.label("Open part.json");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.path_input)
-                            .hint_text("examples/parts/cube.json")
-                            .desired_width(280.0),
-                    );
-                    if ui.button("Открыть").clicked() {
-                        action = PanelAction::Load;
-                        ui.close();
-                    }
-                });
-
+                ui.set_min_width(260.0);
+                if ui.button("Открыть…  Ctrl+O").clicked() {
+                    action = PanelAction::OpenDialog;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_part, egui::Button::new("Сохранить  Ctrl+S"))
+                    .clicked()
+                {
+                    action = PanelAction::Save;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_part, egui::Button::new("Сохранить как…"))
+                    .clicked()
+                {
+                    action = PanelAction::SaveAsDialog;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_part, egui::Button::new("Перечитать с диска  F5"))
+                    .clicked()
+                {
+                    action = PanelAction::Reload;
+                    ui.close();
+                }
                 ui.separator();
-                ui.label("Save as part.json");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.save_path)
-                            .hint_text("part.json")
-                            .desired_width(280.0),
-                    );
-                    if ui.button("Сохранить").clicked() {
-                        action = PanelAction::Save;
-                        ui.close();
-                    }
-                });
-
-                ui.separator();
-                ui.label("Export STEP");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.step_path).desired_width(280.0));
+                ui.menu_button("Экспорт", |ui| {
                     if ui
-                        .add_enabled(self.solid().is_some(), egui::Button::new("Экспорт STEP"))
+                        .add_enabled(can_export, egui::Button::new("STEP…  Ctrl+E"))
                         .clicked()
                     {
-                        action = PanelAction::ExportStep;
+                        action = PanelAction::ExportStepDialog;
                         ui.close();
                     }
-                });
-
-                ui.label("Export STL");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.stl_path).desired_width(280.0));
                     if ui
-                        .add_enabled(self.solid().is_some(), egui::Button::new("Экспорт STL"))
+                        .add_enabled(can_export, egui::Button::new("STL…"))
                         .clicked()
                     {
-                        action = PanelAction::ExportStl;
+                        action = PanelAction::ExportStlDialog;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(can_export, egui::Button::new("3MF…"))
+                        .clicked()
+                    {
+                        action = PanelAction::Export3mfDialog;
                         ui.close();
                     }
                 });
+                ui.separator();
+                if ui
+                    .add_enabled(can_slice, egui::Button::new("Нарезать в G-code…"))
+                    .clicked()
+                {
+                    action = PanelAction::Slice;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Выход  Ctrl+Q").clicked() {
+                    action = PanelAction::Quit;
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Правка", |ui| {
+                ui.set_min_width(260.0);
+                let undo_text = match self.undo_stack.undo_label() {
+                    Some(label) => format!("Отменить: {label}  Ctrl+Z"),
+                    None => "Отменить  Ctrl+Z".to_string(),
+                };
+                if ui
+                    .add_enabled(self.undo_stack.can_undo(), egui::Button::new(undo_text))
+                    .clicked()
+                {
+                    action = PanelAction::Undo;
+                    ui.close();
+                }
+                let redo_text = match self.undo_stack.redo_label() {
+                    Some(label) => format!("Повторить: {label}  Ctrl+Y"),
+                    None => "Повторить  Ctrl+Y".to_string(),
+                };
+                if ui
+                    .add_enabled(self.undo_stack.can_redo(), egui::Button::new(redo_text))
+                    .clicked()
+                {
+                    action = PanelAction::Redo;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        can_delete,
+                        egui::Button::new("Удалить выбранную фичу  Delete"),
+                    )
+                    .clicked()
+                {
+                    action = PanelAction::DeleteSelected;
+                    ui.close();
+                }
             });
 
             ui.menu_button("Вид", |ui| {
-                if ui.button("Сбросить камеру (F)").clicked() {
+                for view in [
+                    ViewPreset::Iso,
+                    ViewPreset::Front,
+                    ViewPreset::Top,
+                    ViewPreset::Right,
+                ] {
+                    if ui
+                        .add_enabled(can_view, egui::Button::new(view.label()))
+                        .clicked()
+                    {
+                        action = PanelAction::SetView(view);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(can_view, egui::Button::new("Вписать  F"))
+                    .clicked()
+                {
                     action = PanelAction::ResetCamera;
                     ui.close();
                 }
             });
 
             ui.menu_button("Печать", |ui| {
-                let can_slice = self.solid().is_some() && self.slice_rx.is_none();
                 if ui
-                    .add_enabled(can_slice, egui::Button::new("Нарезать (OrcaSlicer)"))
+                    .add_enabled(can_slice, egui::Button::new("Нарезать… (OrcaSlicer)"))
                     .clicked()
                 {
                     action = PanelAction::Slice;
                     ui.close();
                 }
+                if ui
+                    .add_enabled(
+                        can_export,
+                        egui::Button::new("Проверка перед печатью (check-print)"),
+                    )
+                    .clicked()
+                {
+                    action = PanelAction::CheckPrint;
+                    ui.close();
+                }
             });
 
-            if ui.button("Reload").clicked() {
-                action = PanelAction::Reload;
-            }
+            ui.menu_button("Справка", |ui| {
+                if ui.button("Горячие клавиши  F1").clicked() {
+                    action = PanelAction::HotkeysDialog;
+                    ui.close();
+                }
+                if ui.button("О программе").clicked() {
+                    action = PanelAction::AboutDialog;
+                    ui.close();
+                }
+            });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dt = ui.ctx().input(|input| input.stable_dt);
@@ -1245,6 +2014,415 @@ impl QcApp {
             });
         });
 
+        action
+    }
+
+    /// Тулбар под меню: Открыть/Сохранить/Экспорт/Нарезать, Undo/Redo и
+    /// «Вписать»; недоступные действия задизейблены.
+    fn toolbar(&self, ui: &mut egui::Ui) -> PanelAction {
+        let mut action = PanelAction::None;
+        let has_part = self.part.is_some();
+        let can_export = self.solid().is_some();
+        let can_slice = has_part
+            && can_export
+            && self.slice_rx.is_none()
+            && !self.slice_output.trim().is_empty();
+        let can_view = self.stats.is_some();
+
+        ui.horizontal(|ui| {
+            if ui
+                .button("Открыть")
+                .on_hover_text("Открыть part.json (Ctrl+O)")
+                .clicked()
+            {
+                action = PanelAction::OpenDialog;
+            }
+            if ui
+                .add_enabled(has_part, egui::Button::new("Сохранить"))
+                .on_hover_text("Сохранить part.json (Ctrl+S)")
+                .clicked()
+            {
+                action = PanelAction::Save;
+            }
+            ui.menu_button("Экспорт", |ui| {
+                if ui
+                    .add_enabled(can_export, egui::Button::new("STEP…"))
+                    .clicked()
+                {
+                    action = PanelAction::ExportStepDialog;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_export, egui::Button::new("STL…"))
+                    .clicked()
+                {
+                    action = PanelAction::ExportStlDialog;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_export, egui::Button::new("3MF…"))
+                    .clicked()
+                {
+                    action = PanelAction::Export3mfDialog;
+                    ui.close();
+                }
+            });
+            if ui
+                .add_enabled(can_slice, egui::Button::new("Нарезать"))
+                .on_hover_text("Нарезать в G-code (OrcaSlicer)")
+                .clicked()
+            {
+                action = PanelAction::Slice;
+            }
+            ui.separator();
+            let undo_hover = self
+                .undo_stack
+                .undo_label()
+                .map(|label| format!("Отменить: {label} (Ctrl+Z)"))
+                .unwrap_or_else(|| "Отменить (Ctrl+Z)".to_string());
+            if ui
+                .add_enabled(self.undo_stack.can_undo(), egui::Button::new("↶ Отменить"))
+                .on_hover_text(undo_hover)
+                .clicked()
+            {
+                action = PanelAction::Undo;
+            }
+            let redo_hover = self
+                .undo_stack
+                .redo_label()
+                .map(|label| format!("Повторить: {label} (Ctrl+Y)"))
+                .unwrap_or_else(|| "Повторить (Ctrl+Y)".to_string());
+            if ui
+                .add_enabled(self.undo_stack.can_redo(), egui::Button::new("↷ Повторить"))
+                .on_hover_text(redo_hover)
+                .clicked()
+            {
+                action = PanelAction::Redo;
+            }
+            ui.separator();
+            if ui
+                .add_enabled(can_view, egui::Button::new("Вписать"))
+                .on_hover_text("Вписать деталь в кадр (F)")
+                .clicked()
+            {
+                action = PanelAction::ResetCamera;
+            }
+        });
+
+        action
+    }
+
+    /// Статус-бар внизу: имя детали, число фич, объём/габарит, выбранная
+    /// фича, статус последнего действия и счётчик undo/redo.
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match &self.part {
+                Some(part) => {
+                    ui.label(
+                        egui::RichText::new(format!("{} · фич {}", part.name, part.features.len()))
+                            .strong(),
+                    );
+                }
+                None => {
+                    ui.weak("Деталь не загружена");
+                }
+            }
+            ui.separator();
+            if let Some(stats) = self.stats {
+                let (dx, dy, dz) = stats.size_mm();
+                ui.label(format!("Объём {:.2} мм³", stats.volume));
+                ui.separator();
+                ui.label(format!("Габарит {:.1}×{:.1}×{:.1} мм", dx, dy, dz));
+                ui.separator();
+                ui.label(format!("Граней {}", stats.faces));
+            } else {
+                ui.weak("Объём —");
+                ui.separator();
+                ui.weak("Габарит —");
+            }
+            ui.separator();
+            let selected = self
+                .editor
+                .selected
+                .and_then(|index| {
+                    self.part
+                        .as_ref()
+                        .and_then(|part| part.features.get(index))
+                        .map(|feature| format!("{} {}", index + 1, feature.display_name()))
+                })
+                .unwrap_or_else(|| "—".to_string());
+            ui.label(format!("Выбрано: {selected}"));
+        });
+        ui.horizontal(|ui| {
+            match &self.status {
+                Status::Empty => {
+                    ui.weak("Готово к загрузке.");
+                }
+                Status::Ok(message) => {
+                    ui.colored_label(egui::Color32::from_rgb(90, 200, 120), message);
+                }
+                Status::Error(message) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 110, 100),
+                        format!("Ошибка: {message}"),
+                    );
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(format!(
+                    "Отмены: {}/{} · повторы: {}",
+                    self.undo_stack.undo_len(),
+                    self.undo_stack.limit(),
+                    self.undo_stack.redo_len()
+                ));
+                if let Some(frame) = self.last_frame {
+                    ui.separator();
+                    ui.weak(format!("кадр {} мс", frame.as_millis()));
+                }
+                if let Some(info) = self.adapter_info() {
+                    ui.separator();
+                    ui.weak(info);
+                }
+            });
+        });
+    }
+
+    /// Центральный стартовый экран, пока деталь не открыта: заголовок,
+    /// «Новая деталь», «Открыть…» и список встроенных примеров.
+    fn start_screen(&self, ui: &mut egui::Ui) -> PanelAction {
+        let mut action = PanelAction::None;
+        ui.vertical_centered(|ui| {
+            ui.add_space(28.0);
+            ui.heading(egui::RichText::new("Qubite CAD").size(38.0));
+            ui.label("Параметрический CAD для Linux — откройте деталь или начните новую");
+            ui.add_space(18.0);
+            if ui
+                .add_sized([240.0, 34.0], egui::Button::new("Новая деталь"))
+                .clicked()
+            {
+                action = PanelAction::NewPart;
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_sized([240.0, 34.0], egui::Button::new("Открыть…"))
+                .clicked()
+            {
+                action = PanelAction::OpenDialog;
+            }
+            ui.add_space(16.0);
+            ui.separator();
+            ui.label(egui::RichText::new("Встроенные примеры").strong());
+            ui.add_space(6.0);
+            egui::Grid::new("qc-start-examples")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    for (position, name) in EXAMPLE_PARTS.iter().enumerate() {
+                        if ui
+                            .add_sized([180.0, 28.0], egui::Button::new(*name))
+                            .clicked()
+                        {
+                            action = PanelAction::OpenExample(name);
+                        }
+                        if position % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                    if !EXAMPLE_PARTS.len().is_multiple_of(2) {
+                        ui.end_row();
+                    }
+                });
+        });
+        action
+    }
+
+    /// Диалоговые и информационные окна (`Открыть`, `Сохранить как`,
+    /// экспорт, горячие клавиши, «О программе», проверка перед печатью).
+    fn dialog_ui(&mut self, ctx: &egui::Context) -> PanelAction {
+        let dialog = self.dialog;
+        if dialog == Dialog::None {
+            return PanelAction::None;
+        }
+        let mut action = PanelAction::None;
+        let mut close = false;
+        let window = |title: &str| {
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        };
+
+        match dialog {
+            Dialog::None => {}
+            Dialog::Open => {
+                window("Открыть part.json").show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.label("Путь к файлу детали:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.path_input)
+                            .desired_width(400.0)
+                            .hint_text("examples/parts/cube.json"),
+                    );
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button("Открыть").clicked() || enter {
+                            action = PanelAction::Load;
+                            close = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::SaveAs => {
+                window("Сохранить как").show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.label("Путь для сохранения part.json:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.save_path)
+                            .desired_width(400.0)
+                            .hint_text("part.json"),
+                    );
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить").clicked() || enter {
+                            action = PanelAction::Save;
+                            close = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::ExportStep => {
+                window("Экспорт STEP").show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.label("Путь для файла STEP:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.step_path)
+                            .desired_width(400.0)
+                            .hint_text("part.step"),
+                    );
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button("Экспортировать").clicked() || enter {
+                            action = PanelAction::ExportStep;
+                            close = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::ExportStl => {
+                window("Экспорт STL").show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.label("Путь для файла STL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.stl_path)
+                            .desired_width(400.0)
+                            .hint_text("part.stl"),
+                    );
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button("Экспортировать").clicked() || enter {
+                            action = PanelAction::ExportStl;
+                            close = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::Export3mf => {
+                window("Экспорт 3MF").show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.label("Путь для файла 3MF:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.threemf_path)
+                            .desired_width(400.0)
+                            .hint_text("part.3mf"),
+                    );
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button("Экспортировать").clicked() || enter {
+                            action = PanelAction::Export3mf;
+                            close = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::Hotkeys => {
+                window("Горячие клавиши").show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    for line in [
+                        "F — вписать деталь в кадр",
+                        "Ctrl+O — открыть part.json",
+                        "Ctrl+S — сохранить",
+                        "Ctrl+Z — отменить",
+                        "Ctrl+Y / Ctrl+Shift+Z — повторить",
+                        "Ctrl+E — экспорт STEP",
+                        "Delete — удалить выбранную фичу",
+                        "F5 — перечитать файл с диска",
+                        "F1 — горячие клавиши",
+                        "Ctrl+Q — выход",
+                        "Esc — закрыть окно",
+                    ] {
+                        ui.monospace(line);
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                });
+            }
+            Dialog::About => {
+                window("О программе").show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.heading("Qubite CAD");
+                    ui.label(format!("Версия {}", env!("CARGO_PKG_VERSION")));
+                    ui.label("Параметрический CAD для Linux");
+                    ui.label("Лицензия: MIT");
+                    ui.separator();
+                    ui.label("Ядро: cadrum / OpenCASCADE 8.0.2");
+                    ui.label("GUI: eframe / egui, wgpu");
+                    ui.label("CLI: clap");
+                    ui.add_space(8.0);
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                });
+            }
+            Dialog::CheckPrint => {
+                window("Проверка перед печатью").show(ctx, |ui| {
+                    ui.set_min_width(440.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("qc-check-report")
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.monospace(&self.check_report);
+                        });
+                    ui.add_space(8.0);
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                });
+            }
+        }
+
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.dialog = Dialog::None;
+        }
         action
     }
 
@@ -1460,71 +2638,13 @@ impl QcApp {
             }
         }
 
-        ui.separator();
-        ui.label(egui::RichText::new("Параметры детали").strong());
-        let window = ui.ctx().content_rect().size();
-        egui::Grid::new("qc-stats")
-            .num_columns(2)
-            .spacing([10.0, 2.0])
-            .show(ui, |ui| {
-                ui.label("Окно");
-                ui.label(format!("{:.0} × {:.0} px", window.x, window.y));
-                ui.end_row();
-                if let Some(stats) = &self.stats {
-                    let (dx, dy, dz) = stats.size_mm();
-                    ui.label("Габарит");
-                    ui.label(format!("{dx:.2} × {dy:.2} × {dz:.2} мм"));
-                    ui.end_row();
-                    ui.label("Объём");
-                    ui.label(format!("{:.2} мм³", stats.volume));
-                    ui.end_row();
-                    ui.label("Граней");
-                    ui.label(stats.faces.to_string());
-                    ui.end_row();
-                }
-                if let Some(mesh) = &self.mesh {
-                    ui.label("Треугольников");
-                    ui.label(mesh.triangle_count().to_string());
-                    ui.end_row();
-                }
-                ui.label("Кадр вьюпорта");
-                ui.label(match self.last_frame {
-                    Some(duration) => format!("{} мс", duration.as_millis()),
-                    None => "—".to_string(),
-                });
-                ui.end_row();
-                if let Some(info) = self
-                    .renderer
-                    .as_ref()
-                    .map(|renderer| renderer.adapter_info())
-                {
-                    ui.label("Адаптер");
-                    ui.weak(info);
-                    ui.end_row();
-                }
-            });
-
-        ui.separator();
-        match &self.status {
-            Status::Empty => {
-                ui.weak("Готово к загрузке.");
-            }
-            Status::Ok(message) => {
-                ui.colored_label(egui::Color32::from_rgb(90, 200, 120), message);
-            }
-            Status::Error(message) => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 110, 100),
-                    format!("Ошибка: {message}"),
-                );
-            }
-        }
+        // Статистика детали и строка статуса вынесены в нижний статус-бар.
 
         action
     }
 
-    /// Выполняет действие, накопленное панелями.
-    fn run_action(&mut self, action: PanelAction) {
+    /// Выполняет действие, накопленное панелями, меню, тулбаром и диалогами.
+    fn run_action(&mut self, action: PanelAction, ctx: &egui::Context) {
         match action {
             PanelAction::None => {}
             PanelAction::Load => {
@@ -1562,27 +2682,97 @@ impl QcApp {
             PanelAction::ResetDraft => self.reset_feature_edit(),
             PanelAction::ExportStep => {
                 let path = PathBuf::from(self.step_path.trim());
-                match self.export_step(&path) {
-                    Ok(()) => {
-                        let size = file_size(&path);
-                        self.status =
-                            Status::Ok(format!("STEP записан: {} — {size} байт", path.display()));
+                if path.as_os_str().is_empty() {
+                    self.status = Status::Error("путь STEP пуст".to_string());
+                } else {
+                    match self.export_step(&path) {
+                        Ok(()) => {
+                            let size = file_size(&path);
+                            self.status = Status::Ok(format!(
+                                "STEP записан: {} — {size} байт",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => self.status = Status::Error(err.to_string()),
                     }
-                    Err(err) => self.status = Status::Error(err.to_string()),
                 }
             }
             PanelAction::ExportStl => {
                 let path = PathBuf::from(self.stl_path.trim());
-                match self.export_stl(&path) {
-                    Ok(()) => {
-                        let size = file_size(&path);
-                        self.status =
-                            Status::Ok(format!("STL записан: {} — {size} байт", path.display()));
+                if path.as_os_str().is_empty() {
+                    self.status = Status::Error("путь STL пуст".to_string());
+                } else {
+                    match self.export_stl(&path) {
+                        Ok(()) => {
+                            let size = file_size(&path);
+                            self.status = Status::Ok(format!(
+                                "STL записан: {} — {size} байт",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => self.status = Status::Error(err.to_string()),
                     }
-                    Err(err) => self.status = Status::Error(err.to_string()),
+                }
+            }
+            PanelAction::Export3mf => {
+                let path = PathBuf::from(self.threemf_path.trim());
+                if path.as_os_str().is_empty() {
+                    self.status = Status::Error("путь 3MF пуст".to_string());
+                } else {
+                    let name = self
+                        .part
+                        .as_ref()
+                        .map(|part| part.name.clone())
+                        .unwrap_or_else(|| "part".to_string());
+                    let tolerance = self
+                        .stats
+                        .map_or(DEFAULT_TESSELLATION, |stats| stats.tolerance);
+                    let outcome: Result<crate::threemf::ThreeMfStats, CadError> =
+                        match self.require_solid() {
+                            Ok(solid) => crate::threemf::export_3mf(solid, &name, &path, tolerance),
+                            Err(err) => Err(err),
+                        };
+                    match outcome {
+                        Ok(stats) => {
+                            self.status = Status::Ok(format!(
+                                "3MF записан: {} — {} байт, {} треугольников",
+                                path.display(),
+                                stats.bytes,
+                                stats.triangles
+                            ));
+                        }
+                        Err(err) => self.status = Status::Error(err.to_string()),
+                    }
                 }
             }
             PanelAction::Slice => self.start_slice(),
+            PanelAction::Undo => {
+                let _ = self.undo();
+            }
+            PanelAction::Redo => {
+                let _ = self.redo();
+            }
+            PanelAction::DeleteSelected => {
+                let _ = self.delete_selected_feature();
+            }
+            PanelAction::NewPart => {
+                let _ = self.new_part();
+            }
+            PanelAction::OpenDialog => self.dialog = Dialog::Open,
+            PanelAction::SaveAsDialog => self.dialog = Dialog::SaveAs,
+            PanelAction::ExportStepDialog => self.dialog = Dialog::ExportStep,
+            PanelAction::ExportStlDialog => self.dialog = Dialog::ExportStl,
+            PanelAction::Export3mfDialog => self.dialog = Dialog::Export3mf,
+            PanelAction::HotkeysDialog => self.dialog = Dialog::Hotkeys,
+            PanelAction::AboutDialog => self.dialog = Dialog::About,
+            PanelAction::CheckPrint => self.run_check_print(),
+            PanelAction::SetView(view) => self.set_view(view),
+            PanelAction::OpenExample(name) => {
+                let _ = self.open_example(name);
+            }
+            PanelAction::Quit => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
     }
 
@@ -1727,11 +2917,15 @@ impl QcApp {
         });
     }
 
-    fn viewport_panel(&mut self, ui: &mut egui::Ui) {
+    fn viewport_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
+        if self.part.is_none() {
+            return self.start_screen(ui);
+        }
+
         let available = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
-            return;
+            return PanelAction::None;
         }
 
         // Орбита: ЛКМ-перетаскивание. `drag_delta` — смещение за последний
@@ -1752,15 +2946,6 @@ impl QcApp {
                 self.camera.zoom((-scroll * ZOOM_SPEED).exp());
                 self.dirty = true;
             }
-        }
-
-        // F — вписать деталь в кадр по габариту. Не срабатывает, пока
-        // клавиатурный фокус в текстовом поле (иначе «f» в пути к файлу
-        // сбрасывала бы камеру).
-        if !ui.ctx().egui_wants_keyboard_input()
-            && ui.input(|state| state.key_pressed(egui::Key::F))
-        {
-            self.reset_camera();
         }
 
         self.render_if_needed(ui.ctx(), rect);
@@ -1797,6 +2982,7 @@ impl QcApp {
             egui::FontId::proportional(12.0),
             egui::Color32::from_gray(150),
         );
+        PanelAction::None
     }
 
     /// Считает кадр, если он помечен грязным, и заливает его в единственную
@@ -1904,6 +3090,43 @@ fn format_slice_outcome(
 /// (например, на headless-сервере без X11/Wayland).
 pub fn run(initial: Option<PathBuf>) -> eframe::Result<()> {
     QcApp::run(initial)
+}
+
+/// Ищет файл встроенного примера `examples/parts/<name>.json`: сначала в
+/// текущем каталоге, затем рядом с бинарём и в родительском каталоге
+/// (раскладка `bin/qc-gui` + `examples/`).
+fn example_path(name: &str) -> Option<PathBuf> {
+    let file = format!("{name}.json");
+    let mut candidates = vec![PathBuf::from("examples/parts").join(&file)];
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(dir) = executable.parent()
+    {
+        candidates.push(dir.join("examples/parts").join(&file));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("examples/parts").join(&file));
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// Подпись операции для меню «Правка → Отменить/Повторить».
+fn history_label(command: &HistoryCommand) -> &'static str {
+    match command {
+        HistoryCommand::Add { .. } => "добавить фичу",
+        HistoryCommand::Update { .. } => "изменить фичу",
+        HistoryCommand::Delete { .. } => "удалить фичу",
+        HistoryCommand::Move { .. } => "переместить фичу",
+        HistoryCommand::Rename { .. } => "переименовать фичу",
+        HistoryCommand::SetEnabled { enabled, .. } => {
+            if *enabled {
+                "включить фичу"
+            } else {
+                "подавить фичу"
+            }
+        }
+        HistoryCommand::Duplicate { .. } => "дублировать фичу",
+        HistoryCommand::SetRollback { .. } => "изменить откат истории",
+    }
 }
 
 /// Строка «режим» для выпадающего списка и списка фич.
