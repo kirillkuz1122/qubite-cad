@@ -3,11 +3,12 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [0.7.0] — 2026-12-14
 
 ### Added
 - **Трансформации тела (волна 5):** фичи `scale` (равномерный масштаб `factor > 0`, `center?` — по умолчанию центр габарита), `split` (разрез плоскостью `point`/`normal`, `keep: positive|negative`; плоскость мимо тела или по грани — `InvalidParameter`) и `offset` (отступ всех граней `distance > 0` наружу / `< 0` внутрь; самопересечение — `BooleanFailed`). Операции над текущим телом без `mode`; доступны в CLI и MCP.
 - Примеры `examples/parts/{split_half,scale_double}.json`; тесты `tests/transform.rs` (объёмы/габариты, ошибки валидации, STEP и JSON round-trip).
+- **GUI:** редактор и таймлайн понимают `thread`, `scale`, `split`, `offset` (иконка, параметры строкой, поля at/режим).
 - **Резьба `thread`:** внешняя (`kind: "external"` — первая фича или `union`) и внутренняя (`kind: "internal"` — только `cut` по уже построенному телу, `clearance` по умолчанию 0.1 мм; для FDM 0.2–0.3). Размер задаётся `standard` (`M3`…`M20` — шаг из таблицы ISO 261, или `M10x1.5`) либо парой `diameter` + `pitch`; поддерживаются `length`, `at`, `axis` (`x|y|z`) и `handedness` (`right|left`). Геометрия — винтовой sweep треугольника ISO 68-1 (`H = √3/2·P`) со стержнем и срезом по наружному диаметру; валидация параметров и невалидного `standard` при чтении JSON. Пример `examples/parts/thread_m10.json`, тесты `tests/thread.rs` (объём/габариты, стандарты, внутренняя резьба, STEP и JSON round-trip).
 
 ## [0.6.0] — 2026-12-14
