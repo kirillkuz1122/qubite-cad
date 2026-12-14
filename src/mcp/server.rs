@@ -1,0 +1,249 @@
+//! Цикл stdio и диспетчеризация JSON-RPC 2.0.
+//!
+//! stdout — только протокол (одно сообщение = одна строка UTF-8), логи — stderr.
+//! Паника внутри инструмента ловится `catch_unwind` и превращается в `E_INTERNAL`,
+//! цикл продолжает работу.
+
+use std::io::{BufRead, BufReader, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use serde_json::{Value, json};
+
+use super::model::{DocStore, E_INTERNAL, ToolError};
+use super::protocol::{
+    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, PROTOCOL_VERSION, SERVER_NAME,
+    error, success,
+};
+use super::sandbox::Sandbox;
+use super::tools;
+
+/// Максимум одного сообщения, байт.
+pub const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Состояние сервера: sandbox и открытые документы.
+pub struct Server {
+    /// Корневой каталог.
+    pub sandbox: Sandbox,
+    /// Документы сессии.
+    pub store: DocStore,
+}
+
+impl Server {
+    /// Новый сервер.
+    pub fn new(sandbox: Sandbox, max_docs: usize) -> Self {
+        Self {
+            sandbox,
+            store: DocStore::new(max_docs),
+        }
+    }
+
+    /// Основной цикл stdio: читает запросы построчно, отвечает одной строкой.
+    pub fn serve_stdio(&mut self) {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+        loop {
+            let mut buffer = Vec::new();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("qc-mcp: ошибка чтения stdin: {err}");
+                    break;
+                }
+            }
+            if buffer.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            if buffer.len() as u64 > MAX_MESSAGE_BYTES {
+                let response = error(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    format!(
+                        "сообщение больше предела {} МиБ",
+                        MAX_MESSAGE_BYTES / (1024 * 1024)
+                    ),
+                );
+                if write_response(&mut writer, response).is_err() {
+                    break;
+                }
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&buffer) else {
+                let response = error(Value::Null, PARSE_ERROR, "сообщение не является UTF-8");
+                if write_response(&mut writer, response).is_err() {
+                    break;
+                }
+                continue;
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(response) = handle_line(self, text)
+                && write_response(&mut writer, response).is_err()
+            {
+                eprintln!("qc-mcp: ошибка записи в stdout");
+                break;
+            }
+        }
+    }
+}
+
+/// Обрабатывает одну строку JSON-RPC.
+pub fn handle_line(server: &mut Server, line: &str) -> Option<Value> {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(err) => {
+            return Some(error(
+                Value::Null,
+                PARSE_ERROR,
+                format!("не удалось разобрать JSON: {err}"),
+            ));
+        }
+    };
+    handle_request(server, &request)
+}
+
+fn handle_request(server: &mut Server, request: &Value) -> Option<Value> {
+    let Some(obj) = request.as_object() else {
+        return Some(error(
+            Value::Null,
+            INVALID_REQUEST,
+            "JSON-RPC-запрос должен быть объектом",
+        ));
+    };
+    let id = obj.get("id").cloned();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return id.map(|id| error(id, INVALID_REQUEST, "в запросе не указан method"));
+    };
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    let Some(id) = id else {
+        // Уведомления без id не получают ответа.
+        return None;
+    };
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    match method {
+        "initialize" => Some(success(id, initialize_result())),
+        "ping" => Some(success(id, json!({}))),
+        "tools/list" => Some(success(id, json!({ "tools": tools::list_tools() }))),
+        "resources/list" => Some(success(id, json!({ "resources": [] }))),
+        "resources/templates/list" => Some(success(id, json!({ "resourceTemplates": [] }))),
+        "prompts/list" => Some(success(id, json!({ "prompts": [] }))),
+        "tools/call" => Some(handle_tools_call(server, id, &params)),
+        other => Some(error(
+            id,
+            METHOD_NOT_FOUND,
+            format!("метод «{other}» не поддерживается"),
+        )),
+    }
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": {},
+            "resources": {},
+            "prompts": {},
+        },
+        "serverInfo": {
+            "name": SERVER_NAME,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "instructions": "qc-mcp — MCP-сервер Qubite CAD. Создайте деталь (new_part), \
+                         добавляйте фичи (add_feature), проверяйте геометрию (evaluate, \
+                         measure, validate), смотрите превью (render_snapshot) и \
+                         экспортируйте STEP/STL.",
+    })
+}
+
+fn handle_tools_call(server: &mut Server, id: Value, params: &Value) -> Value {
+    let Some(params_obj) = params.as_object() else {
+        return error(
+            id,
+            INVALID_PARAMS,
+            "params: ожидается объект {name, arguments}",
+        );
+    };
+    let Some(name) = params_obj.get("name").and_then(Value::as_str) else {
+        return error(
+            id,
+            INVALID_PARAMS,
+            "params.name: ожидается строка с именем инструмента",
+        );
+    };
+    if !tools::is_known_tool(name) {
+        return error(
+            id,
+            INVALID_PARAMS,
+            format!("неизвестный инструмент: {name}"),
+        );
+    }
+    let arguments = match params_obj.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => {
+            return error(
+                id,
+                INVALID_PARAMS,
+                "params.arguments: ожидается JSON-объект",
+            );
+        }
+    };
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        tools::call_tool(server, name, &arguments)
+    }));
+    match outcome {
+        Ok(Ok(output)) => {
+            let mut content = vec![json!({ "type": "text", "text": output.text })];
+            if let Some((mime, data)) = output.image {
+                content.push(json!({
+                    "type": "image",
+                    "data": data,
+                    "mimeType": mime,
+                }));
+            }
+            success(
+                id,
+                json!({
+                    "content": content,
+                    "structuredContent": output.structured,
+                    "isError": false,
+                }),
+            )
+        }
+        Ok(Err(err)) => tool_error_response(id, &err),
+        Err(_) => tool_error_response(
+            id,
+            &ToolError::new(E_INTERNAL, "внутренняя ошибка: паника в инструменте")
+                .with_retryable(false),
+        ),
+    }
+}
+
+fn tool_error_response(id: Value, err: &ToolError) -> Value {
+    success(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": err.message }],
+            "structuredContent": err.to_json(),
+            "isError": true,
+        }),
+    )
+}
+
+fn write_response(writer: &mut impl Write, value: Value) -> std::io::Result<()> {
+    let line = serde_json::to_string(&value).unwrap_or_else(|_| {
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\
+         \"ошибка сериализации ответа\"}}"
+            .to_string()
+    });
+    writer.write_all(line.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}

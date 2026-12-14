@@ -1,0 +1,513 @@
+//! Интеграционный тест MCP-сервера `qc-mcp` (feature `mcp`).
+//!
+//! Запускает бинарь с `--root <временный каталог>` и гоняет реальный JSON-RPC
+//! по stdio: initialize → ping → tools/list → new_part → add_feature → evaluate →
+//! list_features → export_step → export_stl → render_snapshot → ошибка и откат.
+//! GUI не требуется; если wgpu-адаптера нет, шаг рендера честно пропускается.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+/// Уникальный временный каталог в `std::env::temp_dir()`.
+fn scratch_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("время до эпохи")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("qc-mcp-{name}-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("создать временный каталог");
+    dir
+}
+
+struct Client {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Client {
+    fn spawn(root: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_qc-mcp"))
+            .arg("--root")
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("запустить qc-mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin открыт");
+        writeln!(stdin, "{line}").expect("записать запрос");
+        stdin.flush().expect("flush stdin");
+    }
+
+    fn read_response(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).expect("прочитать ответ");
+        assert!(read > 0, "сервер закрыл stdout до ответа");
+        serde_json::from_str(&line)
+            .unwrap_or_else(|err| panic!("ответ не JSON: {err}; строка: {line}"))
+    }
+
+    fn send_raw(&mut self, request: &Value) -> Value {
+        let line = serde_json::to_string(request).expect("сериализовать запрос");
+        self.write_line(&line);
+        self.read_response()
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }))
+        .expect("сериализовать уведомление");
+        self.write_line(&line);
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let response = self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert_eq!(
+            response["jsonrpc"], "2.0",
+            "ответ не JSON-RPC 2.0: {response}"
+        );
+        assert!(
+            response.get("error").is_none(),
+            "tools/call {name} вернул JSON-RPC-ошибку: {response}"
+        );
+        response["result"].clone()
+    }
+
+    fn shutdown(mut self) {
+        self.stdin.take();
+        let status = self.child.wait().expect("дождаться qc-mcp");
+        assert!(status.success(), "qc-mcp завершился с ошибкой: {status}");
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn structured(result: &Value) -> &Value {
+    result
+        .get("structuredContent")
+        .unwrap_or_else(|| panic!("нет structuredContent: {result}"))
+}
+
+#[test]
+fn mcp_tools_cover_required_names() {
+    let dir = scratch_dir("dump");
+    let output = Command::new(env!("CARGO_BIN_EXE_qc-mcp"))
+        .arg("--dump-tools")
+        .output()
+        .expect("запустить qc-mcp --dump-tools");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("--dump-tools печатает JSON");
+    let tools = value["tools"].as_array().expect("tools — массив");
+    assert!(
+        tools.len() >= 15,
+        "ожидалось >=15 tools, получено {}",
+        tools.len()
+    );
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for required in [
+        "new_part",
+        "open_part",
+        "save_part",
+        "add_feature",
+        "list_features",
+        "get_feature",
+        "evaluate",
+        "info",
+        "validate",
+        "export_step",
+        "export_stl",
+        "measure",
+        "render_snapshot",
+        "list_examples",
+        "get_example",
+    ] {
+        assert!(names.contains(&required), "нет инструмента {required}");
+    }
+    for tool in tools {
+        assert!(tool["title"].as_str().is_some(), "нет title: {tool}");
+        assert!(
+            tool["description"].as_str().is_some(),
+            "нет description: {tool}"
+        );
+        assert!(tool["inputSchema"].is_object(), "нет inputSchema: {tool}");
+        assert!(
+            tool["inputSchema"]["required"].is_array(),
+            "нет required в inputSchema: {tool}"
+        );
+        assert!(
+            tool["annotations"]["readOnlyHint"].is_boolean(),
+            "нет readOnlyHint: {tool}"
+        );
+        assert!(
+            tool["annotations"]["destructiveHint"].is_boolean(),
+            "нет destructiveHint: {tool}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_stdio_full_cycle() {
+    let root = scratch_dir("cycle");
+    let mut client = Client::spawn(&root);
+
+    // 1. initialize
+    let init = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "qc-mcp-test", "version": "0.1" },
+        }),
+    );
+    let result = &init["result"];
+    assert_eq!(result["protocolVersion"], "2025-06-18", "ответ: {init}");
+    assert_eq!(result["serverInfo"]["name"], "qc-mcp");
+    assert!(result["capabilities"]["tools"].is_object());
+    assert!(result["capabilities"]["resources"].is_object());
+    assert!(result["capabilities"]["prompts"].is_object());
+    client.notify("notifications/initialized", json!({}));
+
+    // 2. ping — после уведомления идёт первым ответом.
+    let pong = client.request("ping", json!({}));
+    assert!(pong["result"].is_object(), "ping вернул: {pong}");
+
+    // 3. tools/list
+    let list = client.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().expect("tools — массив");
+    assert!(tools.len() >= 15, "tools: {}", tools.len());
+    for tool in tools {
+        assert!(tool["name"].is_string());
+        assert!(tool["inputSchema"].is_object());
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean());
+        assert!(tool["annotations"]["destructiveHint"].is_boolean());
+    }
+
+    // 4. new_part
+    let created = client.call("new_part", json!({ "name": "mcp_test" }));
+    assert_eq!(created["isError"], false, "new_part: {created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    assert_eq!(structured(&created)["feature_count"], 0);
+    assert_eq!(structured(&created)["revision"], 0);
+
+    // 5. add_feature: box 80×40×6 at [0,0,3] → 19200 мм³
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": {
+                "type": "box",
+                "name": "plate",
+                "size": [80, 40, 6],
+                "at": [0, 0, 3],
+            },
+        }),
+    );
+    assert_eq!(added["isError"], false, "add_feature: {added}");
+    let added_sc = structured(&added);
+    assert_eq!(added_sc["index"], 0);
+    assert_eq!(added_sc["feature_count"], 1);
+    assert_eq!(added_sc["evaluation"]["ok"], true);
+    let volume = added_sc["evaluation"]["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume в evaluation");
+    assert!((volume - 19200.0).abs() < 1e-3, "объём после box: {volume}");
+
+    // 6. evaluate
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(evaluated["isError"], false, "evaluate: {evaluated}");
+    let eval_sc = structured(&evaluated);
+    assert_eq!(eval_sc["ok"], true);
+    assert_eq!(eval_sc["active_features"], 1);
+    let volume = eval_sc["geometry"]["volume_mm3"].as_f64().expect("volume");
+    assert!((volume - 19200.0).abs() < 1e-3, "объём evaluate: {volume}");
+    let size = eval_sc["geometry"]["size_mm"].as_array().expect("size_mm");
+    assert!((size[0].as_f64().unwrap() - 80.0).abs() < 1e-6);
+    assert!((size[1].as_f64().unwrap() - 40.0).abs() < 1e-6);
+    assert!((size[2].as_f64().unwrap() - 6.0).abs() < 1e-6);
+
+    // 7. list_features
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(listed["isError"], false, "list_features: {listed}");
+    let features = structured(&listed)["features"]
+        .as_array()
+        .expect("features");
+    assert_eq!(features.len(), 1);
+    assert_eq!(features[0]["type"], "box");
+    assert_eq!(features[0]["active"], true);
+    assert!(features[0]["summary"].as_str().is_some());
+
+    // 8. export_step
+    let step = client.call(
+        "export_step",
+        json!({ "part_id": part_id, "path": "out/a.step" }),
+    );
+    assert_eq!(step["isError"], false, "export_step: {step}");
+    let step_sc = structured(&step);
+    assert_eq!(step_sc["format"], "step");
+    assert_eq!(step_sc["path"], "out/a.step");
+    assert!(step_sc["bytes"].as_u64().unwrap_or(0) > 100);
+    let step_path = root.join("out/a.step");
+    let step_meta = std::fs::metadata(&step_path).expect("out/a.step существует");
+    assert!(step_meta.len() > 100, "STEP подозрительно мал");
+    assert_eq!(step_meta.len(), step_sc["bytes"].as_u64().unwrap());
+
+    // 9. export_stl
+    let stl = client.call(
+        "export_stl",
+        json!({ "part_id": part_id, "path": "out/a.stl" }),
+    );
+    assert_eq!(stl["isError"], false, "export_stl: {stl}");
+    let stl_sc = structured(&stl);
+    assert_eq!(stl_sc["format"], "stl");
+    assert!(stl_sc["triangles"].as_u64().unwrap_or(0) > 0);
+    let stl_path = root.join("out/a.stl");
+    assert!(std::fs::metadata(&stl_path).expect("out/a.stl").len() > 84);
+
+    // 10. render_snapshot (PNG); без wgpu-адаптера шаг пропускается.
+    let render = client.call(
+        "render_snapshot",
+        json!({ "part_id": part_id, "view": "iso" }),
+    );
+    if render["isError"] == true {
+        let error = &structured(&render)["error"];
+        let message = error["message"].as_str().unwrap_or("");
+        assert_eq!(
+            error["code"], "E_RENDER",
+            "render_snapshot упал не из-за рендера: {render}"
+        );
+        assert!(
+            message.contains("no adapter") || message.contains("адаптер"),
+            "неожиданная ошибка рендера: {render}"
+        );
+        eprintln!("skip render: {message}");
+    } else {
+        let render_sc = structured(&render);
+        assert_eq!(render_sc["mime"], "image/png");
+        assert_eq!(render_sc["width"], 800);
+        assert_eq!(render_sc["height"], 600);
+        let content = render["content"].as_array().expect("content");
+        assert!(content.len() >= 2, "ожидался text + image: {render}");
+        let image = content
+            .iter()
+            .find(|item| item["type"] == "image")
+            .expect("image в content");
+        assert_eq!(image["mimeType"], "image/png");
+        let data = image["data"].as_str().expect("base64 data");
+        assert!(
+            data.starts_with("iVBORw0KGgo"),
+            "base64 не PNG: {}",
+            &data[..16.min(data.len())]
+        );
+        let preview = root.join(render_sc["path"].as_str().expect("path"));
+        let bytes = std::fs::read(&preview).expect("PNG-файл существует");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "нет сигнатуры PNG");
+        assert!(bytes.len() > 1000, "PNG подозрительно мал: {}", bytes.len());
+        assert_eq!(bytes.len() as u64, render_sc["bytes"].as_u64().unwrap());
+    }
+
+    // 11. Невалидная фича: ошибка E_*, откат, evaluate всё ещё ok.
+    let bad = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [80, -1, 6] },
+        }),
+    );
+    assert_eq!(bad["isError"], true, "ожидалась ошибка: {bad}");
+    let bad_error = &structured(&bad)["error"];
+    let bad_code = bad_error["code"].as_str().expect("код ошибки");
+    assert!(bad_code.starts_with("E_"), "код не E_*: {bad_code}");
+    assert_eq!(bad_code, "E_ARG");
+    assert!(bad_error["message"].as_str().is_some_and(|m| !m.is_empty()));
+    assert!(bad_error["path"].is_string(), "нет пути поля: {bad_error}");
+
+    // Ошибка ядра (фаска 5 мм на плите 6 мм) тоже откатывается.
+    let chamfer = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "chamfer_all", "distance": 5 },
+        }),
+    );
+    assert_eq!(
+        chamfer["isError"], true,
+        "chamfer 5 должен не влезать: {chamfer}"
+    );
+    let chamfer_error = &structured(&chamfer)["error"];
+    let chamfer_code = chamfer_error["code"].as_str().expect("код ошибки");
+    assert!(chamfer_code.starts_with("E_"), "код не E_*: {chamfer_code}");
+    assert_eq!(
+        chamfer_code, "E_KERNEL",
+        "ожидалась E_KERNEL: {chamfer_error}"
+    );
+    assert_eq!(chamfer_error["feature_index"], 1);
+
+    let after = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(after["isError"], false, "evaluate после ошибки: {after}");
+    let after_sc = structured(&after);
+    assert_eq!(after_sc["ok"], true);
+    assert_eq!(after_sc["active_features"], 1);
+    let volume = after_sc["geometry"]["volume_mm3"].as_f64().expect("volume");
+    assert!(
+        (volume - 19200.0).abs() < 1e-3,
+        "объём после отката: {volume}"
+    );
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(
+        structured(&listed)["features"]
+            .as_array()
+            .expect("features")
+            .len(),
+        1,
+        "откат не сработал: {listed}"
+    );
+
+    // 12. save_part + open_part (тот же путь — тот же part_id).
+    let saved = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "path": "saved/part.json" }),
+    );
+    assert_eq!(saved["isError"], false, "save_part: {saved}");
+    let saved_sc = structured(&saved);
+    assert_eq!(saved_sc["dirty"], false);
+    assert_eq!(saved_sc["path"], "saved/part.json");
+    assert!(root.join("saved/part.json").is_file());
+    let opened = client.call("open_part", json!({ "path": "saved/part.json" }));
+    assert_eq!(opened["isError"], false, "open_part: {opened}");
+    assert_eq!(
+        structured(&opened)["part_id"],
+        part_id,
+        "тот же путь должен давать тот же part_id"
+    );
+    assert_eq!(structured(&opened)["feature_count"], 1);
+    assert_eq!(structured(&opened)["name"], "mcp_test");
+
+    // 13. measure, info, validate, примеры.
+    let measured = client.call(
+        "measure",
+        json!({
+            "part_id": part_id,
+            "density_g_cm3": 7.85,
+            "between": [[0, 0, 0], [3, 4, 0]],
+        }),
+    );
+    assert_eq!(measured["isError"], false, "measure: {measured}");
+    let measured_sc = structured(&measured);
+    let mass = measured_sc["mass_g"].as_f64().expect("mass_g");
+    let expected_mass = 19200.0 / 1000.0 * 7.85;
+    assert!((mass - expected_mass).abs() < 1e-6, "масса: {mass}");
+    assert!((measured_sc["distance_mm"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+
+    let validated = client.call("validate", json!({ "part_id": part_id }));
+    assert_eq!(validated["isError"], false, "validate: {validated}");
+    assert_eq!(structured(&validated)["verdict"], "ok");
+
+    let info = client.call("info", json!({ "part_id": part_id }));
+    assert_eq!(info["isError"], false, "info: {info}");
+    assert_eq!(structured(&info)["feature_count"], 1);
+
+    let examples = client.call("list_examples", json!({ "tag": "flange" }));
+    assert_eq!(examples["isError"], false, "list_examples: {examples}");
+    let names: Vec<&str> = structured(&examples)["examples"]
+        .as_array()
+        .expect("examples")
+        .iter()
+        .filter_map(|example| example["name"].as_str())
+        .collect();
+    assert!(names.contains(&"flange"), "нет примера flange: {names:?}");
+    assert!(
+        names.contains(&"flange_rounded"),
+        "нет flange_rounded: {names:?}"
+    );
+    let example = client.call("get_example", json!({ "name": "cube", "open": true }));
+    assert_eq!(example["isError"], false, "get_example: {example}");
+    assert!(structured(&example)["part_id"].is_string());
+
+    // 14. Sandbox: путь наружу отклоняется.
+    let escape = client.call("open_part", json!({ "path": "../../etc/passwd" }));
+    assert_eq!(escape["isError"], true, "побег из sandbox: {escape}");
+    assert_eq!(structured(&escape)["error"]["code"], "E_PATH");
+
+    // 15. Протокольные ошибки.
+    let broken = client.send_raw(&json!({
+        "jsonrpc": "2.0",
+        "id": 900,
+        "method": "ping"
+    }));
+    assert_eq!(broken["result"], json!({}));
+    let unknown = client.request("no/such/method", json!({}));
+    assert_eq!(unknown["error"]["code"], -32601);
+    let bad_params = client.request("tools/call", json!({ "arguments": {} }));
+    assert_eq!(bad_params["error"]["code"], -32602);
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_broken_json_returns_parse_error() {
+    let root = scratch_dir("broken");
+    let mut client = Client::spawn(&root);
+    let response = {
+        client.write_line("{ это не json");
+        client.read_response()
+    };
+    assert_eq!(response["error"]["code"], -32700, "ответ: {response}");
+    assert_eq!(response["jsonrpc"], "2.0");
+    // Цикл продолжает работать.
+    let pong = client.request("ping", json!({}));
+    assert!(pong["result"].is_object());
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -13,6 +13,8 @@ viewport = ["dep:wgpu", "dep:glam", "dep:bytemuck", "dep:pollster", "dep:png"]
 # `default_fonts` обязательна: без неё egui паникует с «No fonts loaded»
 # при первой же раскладке текста.
 gui = ["viewport", "dep:eframe"]
+# MCP-сервер qc-mcp (stdio JSON-RPC 2.0) поверх `viewport`; см. `src/mcp/`.
+mcp = ["viewport"]
 
 [dependencies]
 cadrum = "0.9.3"
@@ -58,4 +60,14 @@ required-features = ["gui"]
 name = "gui"
 path = "tests/gui.rs"
 required-features = ["gui"]
+
+[[bin]]
+name = "qc-mcp"
+path = "src/bin/qc-mcp.rs"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp"
+path = "tests/mcp.rs"
+required-features = ["mcp"]
 

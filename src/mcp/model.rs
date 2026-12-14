@@ -1,0 +1,1041 @@
+//! Состояние документов MCP-сервера, доменные ошибки и работа с фичами.
+//!
+//! `PartDoc` — сессионная оболочка над [`qubite_cad::part::Part`]: ревизия,
+//! dirty-флаг, кэш построенного тела и rollback-граница. Мутации увеличивают
+//! `revision` и сбрасывают кэш; `evaluate` ленивый.
+
+use std::path::{Path, PathBuf};
+
+use qubite_cad::Solid;
+use qubite_cad::error::CadError;
+use qubite_cad::part::{Feature, Mode, Part};
+use serde_json::{Map, Value, json};
+
+/// Коды доменных ошибок (см. `docs/ideas/mcp-server.md`, §2).
+pub const E_ARG: &str = "E_ARG";
+pub const E_SCHEMA: &str = "E_SCHEMA";
+pub const E_NOT_FOUND: &str = "E_NOT_FOUND";
+pub const E_PATH: &str = "E_PATH";
+pub const E_LIMIT: &str = "E_LIMIT";
+pub const E_IO: &str = "E_IO";
+pub const E_MODEL: &str = "E_MODEL";
+pub const E_KERNEL: &str = "E_KERNEL";
+pub const E_SKETCH: &str = "E_SKETCH";
+pub const E_RENDER: &str = "E_RENDER";
+pub const E_STATE: &str = "E_STATE";
+pub const E_CONFLICT: &str = "E_CONFLICT";
+pub const E_INTERNAL: &str = "E_INTERNAL";
+
+/// Максимум фич в детали.
+pub const MAX_FEATURES: usize = 500;
+/// Максимум точек скетча.
+pub const MAX_SKETCH_POINTS: usize = 2000;
+/// Максимум линий скетча.
+pub const MAX_SKETCH_LINES: usize = 4000;
+/// Максимум символов в имени.
+pub const MAX_NAME_LEN: usize = 128;
+/// Предел модуля координат/размеров, мм.
+pub const MAX_COORD: f64 = 1.0e6;
+
+/// Доменная ошибка инструмента: превращается в `isError:true` + `structuredContent`.
+#[derive(Debug, Clone)]
+pub struct ToolError {
+    /// Машиночитаемый код `E_*`.
+    pub code: &'static str,
+    /// Русское сообщение.
+    pub message: String,
+    /// Путь к полю/фиче, если известен.
+    pub path: Option<String>,
+    /// Индекс проблемной фичи.
+    pub feature_index: Option<usize>,
+    /// Подсказка, что поправить.
+    pub hint: Option<String>,
+    /// Можно ли повторить вызов после исправления.
+    pub retryable: Option<bool>,
+}
+
+impl ToolError {
+    /// Новая ошибка с кодом и сообщением.
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            path: None,
+            feature_index: None,
+            hint: None,
+            retryable: None,
+        }
+    }
+
+    /// Ошибка аргумента.
+    pub fn arg(message: impl Into<String>) -> Self {
+        Self::new(E_ARG, message)
+    }
+
+    /// Добавляет путь к полю.
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Добавляет индекс фичи.
+    pub fn with_feature_index(mut self, index: usize) -> Self {
+        self.feature_index = Some(index);
+        self
+    }
+
+    /// Добавляет подсказку.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// Задаёт признак повторяемости.
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = Some(retryable);
+        self
+    }
+
+    /// JSON-представление `{"error":{...}}` для `structuredContent`.
+    pub fn to_json(&self) -> Value {
+        let mut err = Map::new();
+        err.insert("code".to_string(), json!(self.code));
+        err.insert("message".to_string(), json!(self.message));
+        if let Some(path) = &self.path {
+            err.insert("path".to_string(), json!(path));
+        }
+        if let Some(index) = self.feature_index {
+            err.insert("feature_index".to_string(), json!(index));
+        }
+        if let Some(hint) = &self.hint {
+            err.insert("hint".to_string(), json!(hint));
+        }
+        if let Some(retryable) = self.retryable {
+            err.insert("retryable".to_string(), json!(retryable));
+        }
+        json!({ "error": Value::Object(err) })
+    }
+}
+
+// ==================== Ошибки ядра ====================
+
+/// Маппит [`CadError`] в доменную ошибку MCP-сервера.
+pub fn cad_error_tool(err: &CadError) -> ToolError {
+    match err {
+        CadError::Json(source) => {
+            ToolError::new(E_SCHEMA, format!("ошибка JSON: {source}")).with_retryable(false)
+        }
+        CadError::InvalidParameter(message) => {
+            let mut tool = ToolError::new(E_MODEL, message.clone()).with_retryable(false);
+            if let Some(path) = message
+                .strip_prefix("features[")
+                .and_then(|rest| rest.split_once(']'))
+            {
+                tool = tool.with_path(format!("/features/{}", path.0));
+                if let Ok(index) = path.0.parse::<usize>() {
+                    tool = tool.with_feature_index(index);
+                }
+            } else if message.starts_with("features:") {
+                tool = tool.with_path("/features");
+            } else if let Some(path) = parameter_path(message) {
+                tool = tool.with_path(path);
+            }
+            tool
+        }
+        CadError::BooleanFailed => ToolError::new(
+            E_KERNEL,
+            "геометрическая операция не удалась: тело пустое или вырожденное \
+             (булева операция, скругление или фаска не вмещаются)",
+        )
+        .with_hint("проверьте размеры и взаимное положение фич")
+        .with_retryable(true),
+        CadError::Io { path, source } => ToolError::new(
+            E_IO,
+            format!("ошибка ввода-вывода {}: {source}", path.display()),
+        )
+        .with_retryable(false),
+        CadError::StepValidation(message) => ToolError::new(
+            E_KERNEL,
+            format!("STEP не прошёл обратный разбор: {message}"),
+        )
+        .with_retryable(false),
+        CadError::SketchUnsatisfied(message) => ToolError::new(
+            E_SKETCH,
+            format!("ограничения скетча несовместны: {message}"),
+        )
+        .with_retryable(true),
+        CadError::Viewport(message) => {
+            ToolError::new(E_RENDER, format!("ошибка рендера: {message}"))
+                .with_hint("проверьте Vulkan/GL: на headless-сервере нужен lavapipe/llvmpipe")
+                .with_retryable(true)
+        }
+    }
+}
+
+/// Извлекает имя параметра из сообщения вида `radius: ожидается ...`.
+fn parameter_path(message: &str) -> Option<String> {
+    let prefix = message.split(':').next()?.trim();
+    if prefix.is_empty() || prefix.len() > 64 {
+        return None;
+    }
+    let ok = prefix
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']'));
+    ok.then(|| format!("/feature/{prefix}"))
+}
+
+/// Индекс фичи из сообщения `features[N]...`.
+fn parse_feature_index(message: &str) -> Option<usize> {
+    let rest = message.split("features[").nth(1)?;
+    let end = rest.find(']')?;
+    rest[..end].parse().ok()
+}
+
+/// Ищет первую падающую фичу перебором префиксов (только для коротких деталей).
+fn find_failing_index(part: &Part) -> Option<usize> {
+    if part.features.len() < 2 || part.features.len() > 32 {
+        return None;
+    }
+    for count in 1..part.features.len() {
+        let prefix = Part {
+            schema_version: part.schema_version,
+            name: part.name.clone(),
+            units: part.units.clone(),
+            features: part.features[..count].to_vec(),
+        };
+        if prefix.evaluate().is_err() {
+            return Some(count - 1);
+        }
+    }
+    None
+}
+
+/// Строит тело детали, обогащая ошибку номером фичи.
+pub fn build_solid(part: &Part) -> Result<Solid, ToolError> {
+    match part.evaluate() {
+        Ok(solid) => Ok(solid),
+        Err(err) => {
+            let message = err.to_string();
+            let mut tool = cad_error_tool(&err);
+            if tool.feature_index.is_none() {
+                tool.feature_index =
+                    parse_feature_index(&message).or_else(|| find_failing_index(part));
+            }
+            Err(tool)
+        }
+    }
+}
+
+// ==================== Геометрия ====================
+
+/// Геометрия тела в JSON-форме (`Geometry` из ТЗ).
+pub fn geometry_value(solid: &Solid) -> Value {
+    let [min, max] = solid.bounding_box();
+    let size = [max.x - min.x, max.y - min.y, max.z - min.z];
+    json!({
+        "volume_mm3": solid.volume(),
+        "surface_area_mm2": solid.area(),
+        "bbox": {
+            "min": [min.x, min.y, min.z],
+            "max": [max.x, max.y, max.z],
+        },
+        "size_mm": size,
+        "faces": solid.iter_face().count(),
+        "edges": solid.iter_edge().count(),
+    })
+}
+
+// ==================== Проверка фич ====================
+
+fn finite_number(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|v| v.is_finite())
+}
+
+fn number_array<const N: usize>(
+    obj: &Map<String, Value>,
+    key: &str,
+    base: &str,
+) -> Result<[f64; N], ToolError> {
+    let path = format!("{base}/{key}");
+    let Some(raw) = obj.get(key) else {
+        return Err(ToolError::new(E_ARG, format!("поле {key} обязательно")).with_path(path));
+    };
+    let Some(array) = raw.as_array() else {
+        return Err(
+            ToolError::new(E_ARG, format!("{key}: ожидается массив из {N} чисел")).with_path(path),
+        );
+    };
+    if array.len() != N {
+        return Err(ToolError::new(
+            E_ARG,
+            format!("{key}: ожидается {N} чисел, получено {}", array.len()),
+        )
+        .with_path(path));
+    }
+    let mut out = [0.0; N];
+    for (index, item) in array.iter().enumerate() {
+        let item_path = format!("{base}/{key}/{index}");
+        let Some(num) = finite_number(item) else {
+            return Err(
+                ToolError::new(E_ARG, format!("{key}[{index}]: ожидается конечное число"))
+                    .with_path(item_path),
+            );
+        };
+        if num.abs() > MAX_COORD {
+            return Err(ToolError::new(
+                E_LIMIT,
+                format!("{key}[{index}]: значение {num} выходит за предел ±{MAX_COORD} мм"),
+            )
+            .with_path(item_path));
+        }
+        out[index] = num;
+    }
+    Ok(out)
+}
+
+fn positive_number(obj: &Map<String, Value>, key: &str, base: &str) -> Result<f64, ToolError> {
+    let path = format!("{base}/{key}");
+    let Some(raw) = obj.get(key) else {
+        return Err(ToolError::new(E_ARG, format!("поле {key} обязательно")).with_path(path));
+    };
+    let Some(num) = finite_number(raw) else {
+        return Err(
+            ToolError::new(E_ARG, format!("{key}: ожидается конечное число")).with_path(path),
+        );
+    };
+    if num.abs() > MAX_COORD {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!("{key}: значение {num} выходит за предел ±{MAX_COORD} мм"),
+        )
+        .with_path(path));
+    }
+    if num <= 0.0 {
+        return Err(ToolError::new(
+            E_ARG,
+            format!("{key}: ожидается положительное число, получено {num}"),
+        )
+        .with_path(path));
+    }
+    Ok(num)
+}
+
+fn optional_at(obj: &Map<String, Value>, base: &str) -> Result<(), ToolError> {
+    if obj.contains_key("at") {
+        number_array::<3>(obj, "at", base)?;
+    }
+    Ok(())
+}
+
+fn optional_segments(obj: &Map<String, Value>, base: &str) -> Result<(), ToolError> {
+    let Some(raw) = obj.get("segments") else {
+        return Ok(());
+    };
+    let Some(value) = raw.as_u64() else {
+        return Err(ToolError::new(E_ARG, "segments: ожидается целое число")
+            .with_path(format!("{base}/segments")));
+    };
+    if !(3..=1024).contains(&value) {
+        return Err(ToolError::new(
+            E_ARG,
+            format!("segments: допустимо 3..=1024, получено {value}"),
+        )
+        .with_path(format!("{base}/segments")));
+    }
+    Ok(())
+}
+
+fn validate_points2(value: &Value, base: &str, min: usize, max: usize) -> Result<usize, ToolError> {
+    let Some(array) = value.as_array() else {
+        return Err(ToolError::new(E_SCHEMA, "points: ожидается массив точек").with_path(base));
+    };
+    if array.len() < min {
+        return Err(ToolError::new(
+            E_ARG,
+            format!("нужно не меньше {min} точек, получено {}", array.len()),
+        )
+        .with_path(base));
+    }
+    if array.len() > max {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!("точек больше предела {max}: получено {}", array.len()),
+        )
+        .with_path(base));
+    }
+    for (index, point) in array.iter().enumerate() {
+        let point_path = format!("{base}/{index}");
+        let Some(pair) = point.as_array().filter(|p| p.len() == 2) else {
+            return Err(ToolError::new(E_ARG, "точка: ожидается [x, y]").with_path(point_path));
+        };
+        for (axis, raw) in pair.iter().enumerate() {
+            let Some(num) = finite_number(raw) else {
+                return Err(
+                    ToolError::new(E_ARG, "координата: ожидается конечное число")
+                        .with_path(format!("{point_path}/{axis}")),
+                );
+            };
+            if num.abs() > MAX_COORD {
+                return Err(ToolError::new(
+                    E_LIMIT,
+                    format!("координата {num} выходит за предел ±{MAX_COORD} мм"),
+                )
+                .with_path(format!("{point_path}/{axis}")));
+            }
+        }
+    }
+    Ok(array.len())
+}
+
+fn validate_profile(profile: &Value, base: &str) -> Result<(), ToolError> {
+    let Some(obj) = profile.as_object() else {
+        return Err(ToolError::new(E_SCHEMA, "profile: ожидается объект").with_path(base));
+    };
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return Err(
+            ToolError::new(E_SCHEMA, "profile.type: не указан тип профиля")
+                .with_path(format!("{base}/type")),
+        );
+    };
+    match kind {
+        "circle" => {
+            positive_number(obj, "radius", base)?;
+            Ok(())
+        }
+        "polygon" => {
+            let Some(points) = obj.get("points") else {
+                return Err(ToolError::new(E_ARG, "поле points обязательно")
+                    .with_path(format!("{base}/points")));
+            };
+            validate_points2(points, &format!("{base}/points"), 3, MAX_SKETCH_POINTS)?;
+            Ok(())
+        }
+        "plate" => {
+            let Some(outer) = obj.get("outer") else {
+                return Err(ToolError::new(E_ARG, "поле outer обязательно")
+                    .with_path(format!("{base}/outer")));
+            };
+            validate_points2(outer, &format!("{base}/outer"), 3, MAX_SKETCH_POINTS)?;
+            if let Some(holes) = obj.get("holes") {
+                let Some(holes) = holes.as_array() else {
+                    return Err(ToolError::new(E_ARG, "holes: ожидается массив")
+                        .with_path(format!("{base}/holes")));
+                };
+                if holes.len() > MAX_FEATURES {
+                    return Err(ToolError::new(
+                        E_LIMIT,
+                        format!("отверстий больше предела {MAX_FEATURES}"),
+                    )
+                    .with_path(format!("{base}/holes")));
+                }
+                for (index, hole) in holes.iter().enumerate() {
+                    let hole_base = format!("{base}/holes/{index}");
+                    let Some(hole_obj) = hole.as_object() else {
+                        return Err(ToolError::new(E_ARG, "отверстие: ожидается объект")
+                            .with_path(hole_base));
+                    };
+                    positive_number(hole_obj, "radius", &hole_base)?;
+                    number_array::<2>(hole_obj, "center", &hole_base)?;
+                }
+            }
+            Ok(())
+        }
+        other => Err(ToolError::new(
+            E_SCHEMA,
+            format!("неизвестный тип профиля «{other}»; допустимы circle, polygon, plate"),
+        )
+        .with_path(format!("{base}/type"))),
+    }
+}
+
+fn validate_sketch(sketch: &Value, base: &str) -> Result<(), ToolError> {
+    let Some(obj) = sketch.as_object() else {
+        return Err(ToolError::new(E_SCHEMA, "sketch: ожидается объект").with_path(base));
+    };
+    let Some(points) = obj.get("points") else {
+        return Err(
+            ToolError::new(E_ARG, "поле points обязательно").with_path(format!("{base}/points"))
+        );
+    };
+    let point_count = validate_points2(points, &format!("{base}/points"), 3, MAX_SKETCH_POINTS)?;
+
+    let Some(lines) = obj.get("lines").and_then(Value::as_array) else {
+        return Err(
+            ToolError::new(E_ARG, "lines: ожидается массив пар индексов")
+                .with_path(format!("{base}/lines")),
+        );
+    };
+    if lines.len() > MAX_SKETCH_LINES {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!(
+                "линий больше предела {MAX_SKETCH_LINES}: получено {}",
+                lines.len()
+            ),
+        )
+        .with_path(format!("{base}/lines")));
+    }
+    for (index, line) in lines.iter().enumerate() {
+        let line_path = format!("{base}/lines/{index}");
+        let Some(pair) = line.as_array().filter(|p| p.len() == 2) else {
+            return Err(ToolError::new(E_ARG, "линия: ожидается [p0, p1]").with_path(line_path));
+        };
+        for (end, raw) in pair.iter().enumerate() {
+            let Some(point) = raw.as_u64() else {
+                return Err(ToolError::new(E_ARG, "индекс точки: ожидается целое")
+                    .with_path(format!("{line_path}/{end}")));
+            };
+            if point as usize >= point_count {
+                return Err(ToolError::new(
+                    E_ARG,
+                    format!("точка #{point} не существует (всего {point_count})"),
+                )
+                .with_path(format!("{line_path}/{end}")));
+            }
+        }
+    }
+
+    if let Some(constraints) = obj.get("constraints") {
+        let Some(array) = constraints.as_array() else {
+            return Err(ToolError::new(E_ARG, "constraints: ожидается массив")
+                .with_path(format!("{base}/constraints")));
+        };
+        if array.len() > MAX_SKETCH_LINES {
+            return Err(ToolError::new(
+                E_LIMIT,
+                format!("ограничений больше предела {MAX_SKETCH_LINES}"),
+            )
+            .with_path(format!("{base}/constraints")));
+        }
+        for (index, constraint) in array.iter().enumerate() {
+            let constraint_path = format!("{base}/constraints/{index}");
+            let Some(kind) = constraint.get("type").and_then(Value::as_str) else {
+                return Err(ToolError::new(E_SCHEMA, "constraint.type: не указан тип")
+                    .with_path(format!("{constraint_path}/type")));
+            };
+            match kind {
+                "coincident" | "horizontal" | "vertical" | "distance" | "fixed_point" => {}
+                other => {
+                    return Err(ToolError::new(
+                        E_SCHEMA,
+                        format!(
+                            "неизвестный тип ограничения «{other}»; допустимы coincident, \
+                             horizontal, vertical, distance, fixed_point"
+                        ),
+                    )
+                    .with_path(format!("{constraint_path}/type")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Проверяет JSON-поля фичи и лимиты; индексы/пути — в стиле `/feature/...`.
+pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
+    const BASE: &str = "/feature";
+    let Some(obj) = value.as_object() else {
+        return Err(ToolError::new(E_SCHEMA, "фича должна быть JSON-объектом").with_path(BASE));
+    };
+    if let Some(name) = obj.get("name") {
+        let valid = name
+            .as_str()
+            .is_some_and(|text| !text.is_empty() && text.chars().count() <= MAX_NAME_LEN);
+        if !valid {
+            return Err(ToolError::new(
+                E_ARG,
+                format!("name: ожидается непустая строка до {MAX_NAME_LEN} символов"),
+            )
+            .with_path(format!("{BASE}/name")));
+        }
+    }
+    if let Some(mode) = obj.get("mode") {
+        let valid = matches!(mode.as_str(), Some("add" | "cut" | "intersect"));
+        if !valid {
+            return Err(
+                ToolError::new(E_ARG, "mode: допустимо add, cut или intersect")
+                    .with_path(format!("{BASE}/mode")),
+            );
+        }
+    }
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return Err(
+            ToolError::new(E_SCHEMA, "не указано поле type").with_path(format!("{BASE}/type"))
+        );
+    };
+    match kind {
+        "box" => {
+            let size = number_array::<3>(obj, "size", BASE)?;
+            for (index, value) in size.iter().enumerate() {
+                if *value <= 0.0 {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!(
+                            "size[{index}]: размер должен быть положительным, получено {value}"
+                        ),
+                    )
+                    .with_path(format!("{BASE}/size/{index}")));
+                }
+            }
+            optional_at(obj, BASE)?;
+        }
+        "cylinder" => {
+            positive_number(obj, "radius", BASE)?;
+            positive_number(obj, "height", BASE)?;
+            optional_at(obj, BASE)?;
+            optional_segments(obj, BASE)?;
+        }
+        "sphere" => {
+            positive_number(obj, "radius", BASE)?;
+            optional_at(obj, BASE)?;
+            optional_segments(obj, BASE)?;
+        }
+        "cone" => {
+            positive_number(obj, "radius", BASE)?;
+            positive_number(obj, "height", BASE)?;
+            optional_at(obj, BASE)?;
+            optional_segments(obj, BASE)?;
+        }
+        "extrude" => {
+            positive_number(obj, "height", BASE)?;
+            optional_at(obj, BASE)?;
+            let Some(profile) = obj.get("profile") else {
+                return Err(ToolError::new(E_ARG, "поле profile обязательно")
+                    .with_path(format!("{BASE}/profile")));
+            };
+            validate_profile(profile, &format!("{BASE}/profile"))?;
+        }
+        "sketch_extrude" => {
+            positive_number(obj, "height", BASE)?;
+            optional_at(obj, BASE)?;
+            let Some(sketch) = obj.get("sketch") else {
+                return Err(ToolError::new(E_ARG, "поле sketch обязательно")
+                    .with_path(format!("{BASE}/sketch")));
+            };
+            validate_sketch(sketch, &format!("{BASE}/sketch"))?;
+        }
+        "revolve" => {
+            let angle = positive_number(obj, "angle_deg", BASE)?;
+            if angle > 360.0 {
+                return Err(ToolError::new(
+                    E_ARG,
+                    format!("angle_deg: допустимо (0, 360], получено {angle}"),
+                )
+                .with_path(format!("{BASE}/angle_deg")));
+            }
+            optional_at(obj, BASE)?;
+            let Some(profile) = obj.get("profile") else {
+                return Err(ToolError::new(E_ARG, "поле profile обязательно")
+                    .with_path(format!("{BASE}/profile")));
+            };
+            validate_profile(profile, &format!("{BASE}/profile"))?;
+            if profile.get("type").and_then(Value::as_str) != Some("polygon") {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "profile: тело вращения поддерживает только polygon",
+                )
+                .with_path(format!("{BASE}/profile/type")));
+            }
+        }
+        "fillet_all" => {
+            positive_number(obj, "radius", BASE)?;
+        }
+        "chamfer_all" => {
+            positive_number(obj, "distance", BASE)?;
+        }
+        other => {
+            return Err(ToolError::new(
+                E_SCHEMA,
+                format!(
+                    "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
+                     extrude, sketch_extrude, revolve, fillet_all, chamfer_all"
+                ),
+            )
+            .with_path(format!("{BASE}/type")));
+        }
+    }
+    Ok(())
+}
+
+/// Разбирает JSON фичи в [`Feature`] и возвращает её имя, если задано.
+pub fn parse_feature(value: &Value) -> Result<(Feature, Option<String>), ToolError> {
+    validate_feature_value(value)?;
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let feature: Feature = serde_json::from_value(value.clone()).map_err(|err| {
+        ToolError::new(E_SCHEMA, format!("не удалось разобрать фичу: {err}"))
+            .with_path("/feature")
+            .with_retryable(false)
+    })?;
+    Ok((feature, name))
+}
+
+// ==================== Сериализация фич ====================
+
+/// Имя типа фичи (как в JSON).
+pub fn feature_type_name(feature: &Feature) -> &'static str {
+    match feature {
+        Feature::Box { .. } => "box",
+        Feature::Cylinder { .. } => "cylinder",
+        Feature::Sphere { .. } => "sphere",
+        Feature::Cone { .. } => "cone",
+        Feature::Extrude { .. } => "extrude",
+        Feature::SketchExtrude { .. } => "sketch_extrude",
+        Feature::Revolve { .. } => "revolve",
+        Feature::FilletAll { .. } => "fillet_all",
+        Feature::ChamferAll { .. } => "chamfer_all",
+    }
+}
+
+/// Режим фичи (у `fillet_all`/`chamfer_all` его нет).
+pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
+    match feature {
+        Feature::Box { mode, .. }
+        | Feature::Cylinder { mode, .. }
+        | Feature::Sphere { mode, .. }
+        | Feature::Cone { mode, .. }
+        | Feature::Extrude { mode, .. }
+        | Feature::SketchExtrude { mode, .. }
+        | Feature::Revolve { mode, .. } => Some(mode_name(*mode)),
+        Feature::FilletAll { .. } | Feature::ChamferAll { .. } => None,
+    }
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Add => "add",
+        Mode::Cut => "cut",
+        Mode::Intersect => "intersect",
+    }
+}
+
+fn num(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-9 {
+        format!("{}", value.round() as i64)
+    } else {
+        let text = format!("{value:.4}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn vec3_text(at: [f64; 3]) -> String {
+    format!("[{}, {}, {}]", num(at[0]), num(at[1]), num(at[2]))
+}
+
+/// Короткое описание фичи для `list_features`.
+pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
+    let body = match feature {
+        Feature::Box { size, at, .. } => format!(
+            "box {}×{}×{} @ {}",
+            num(size[0]),
+            num(size[1]),
+            num(size[2]),
+            vec3_text(*at)
+        ),
+        Feature::Cylinder {
+            radius, height, at, ..
+        } => format!(
+            "cylinder r={} h={} @ {}",
+            num(*radius),
+            num(*height),
+            vec3_text(*at)
+        ),
+        Feature::Sphere { radius, at, .. } => {
+            format!("sphere r={} @ {}", num(*radius), vec3_text(*at))
+        }
+        Feature::Cone {
+            radius, height, at, ..
+        } => format!(
+            "cone r={} h={} @ {}",
+            num(*radius),
+            num(*height),
+            vec3_text(*at)
+        ),
+        Feature::Extrude {
+            profile,
+            height,
+            at,
+            ..
+        } => format!(
+            "extrude h={} profile={} @ {}",
+            num(*height),
+            profile_name(profile),
+            vec3_text(*at)
+        ),
+        Feature::SketchExtrude {
+            sketch, height, at, ..
+        } => format!(
+            "sketch_extrude h={} точек={} линий={} @ {}",
+            num(*height),
+            sketch.points.len(),
+            sketch.lines.len(),
+            vec3_text(*at)
+        ),
+        Feature::Revolve {
+            profile,
+            angle_deg,
+            at,
+            ..
+        } => format!(
+            "revolve angle={}° profile={} @ {}",
+            num(*angle_deg),
+            profile_name(profile),
+            vec3_text(*at)
+        ),
+        Feature::FilletAll { radius } => format!("fillet_all r={}", num(*radius)),
+        Feature::ChamferAll { distance } => format!("chamfer_all d={}", num(*distance)),
+    };
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => format!("{name}: {body}"),
+        None => body,
+    }
+}
+
+fn profile_name(profile: &qubite_cad::part::Profile) -> &'static str {
+    match profile {
+        qubite_cad::part::Profile::Circle { .. } => "circle",
+        qubite_cad::part::Profile::Polygon { .. } => "polygon",
+        qubite_cad::part::Profile::Plate { .. } => "plate",
+    }
+}
+
+/// JSON фичи с восстановленным полем `name`.
+pub fn feature_value(feature: &Feature, name: Option<&str>) -> Value {
+    let mut value = serde_json::to_value(feature).unwrap_or(Value::Null);
+    if let (Some(obj), Some(name)) = (value.as_object_mut(), name)
+        && !name.is_empty()
+    {
+        obj.insert("name".to_string(), json!(name));
+    }
+    value
+}
+
+/// Полный `part.json` документа: фичи в порядке истории, с именами и material.
+pub fn part_value(doc: &PartDoc) -> Value {
+    let features = doc
+        .part
+        .features
+        .iter()
+        .enumerate()
+        .map(|(index, feature)| {
+            feature_value(
+                feature,
+                doc.feature_names
+                    .get(index)
+                    .and_then(|name| name.as_deref()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut map = Map::new();
+    map.insert("schema_version".to_string(), json!(doc.part.schema_version));
+    map.insert("name".to_string(), json!(doc.part.name));
+    map.insert("units".to_string(), json!(doc.part.units));
+    if let Some(material) = &doc.material {
+        map.insert("material".to_string(), material.clone());
+    }
+    map.insert("features".to_string(), Value::Array(features));
+    Value::Object(map)
+}
+
+// ==================== Документы ====================
+
+/// Документ детали в памяти сессии.
+pub struct PartDoc {
+    /// Идентификатор документа (`p1`, `p2`, …).
+    pub id: String,
+    /// Абсолютный путь внутри sandbox, если деталь привязана к файлу.
+    pub path: Option<PathBuf>,
+    /// Путь относительно `--root` (то, что показываем клиенту).
+    pub rel_path: Option<String>,
+    /// Можно ли перезаписывать `path` без `overwrite` (документ открыт из файла
+    /// или уже сохранялся).
+    pub path_owned: bool,
+    /// Параметрическая модель.
+    pub part: Part,
+    /// Ревизия: растёт на каждой мутации.
+    pub revision: u64,
+    /// Есть ли несохранённые изменения.
+    pub dirty: bool,
+    /// Кэш построенного тела для `(revision, active_count)`.
+    pub cached: Option<Solid>,
+    /// Ключ кэша.
+    pub cached_key: Option<(u64, usize)>,
+    /// Rollback-граница: сколько первых фич активно (`None` — все).
+    pub rollback: Option<usize>,
+    /// Имена фич (модель `Feature` имён не хранит).
+    pub feature_names: Vec<Option<String>>,
+    /// Необязательный блок `material` из `part.json`.
+    pub material: Option<Value>,
+    /// Текст последней ошибки построения.
+    pub last_error: Option<String>,
+}
+
+impl PartDoc {
+    /// Новый документ.
+    pub fn new(id: String, part: Part, path: Option<PathBuf>, rel_path: Option<String>) -> Self {
+        let feature_names = vec![None; part.features.len()];
+        Self {
+            id,
+            path,
+            rel_path,
+            path_owned: false,
+            part,
+            revision: 0,
+            dirty: false,
+            cached: None,
+            cached_key: None,
+            rollback: None,
+            feature_names,
+            material: None,
+            last_error: None,
+        }
+    }
+
+    /// Сколько фич активно с учётом rollback.
+    pub fn active_count(&self) -> usize {
+        self.rollback
+            .unwrap_or(self.part.features.len())
+            .min(self.part.features.len())
+    }
+
+    /// Последний активный индекс (0-based) или `None` для пустой детали.
+    pub fn active_through(&self) -> Option<usize> {
+        self.active_count().checked_sub(1)
+    }
+
+    /// Имя фичи по индексу.
+    pub fn feature_name(&self, index: usize) -> Option<&str> {
+        self.feature_names
+            .get(index)
+            .and_then(|name| name.as_deref())
+    }
+
+    /// Мутация: новая ревизия, dirty, сброс кэша.
+    pub fn mark_dirty(&mut self) {
+        self.revision += 1;
+        self.dirty = true;
+        self.cached = None;
+        self.cached_key = None;
+        self.last_error = None;
+    }
+
+    /// Синхронизирует длину массива имён с числом фич.
+    pub fn sync_names(&mut self) {
+        let len = self.part.features.len();
+        self.feature_names.resize(len, None);
+    }
+
+    /// Префикс детали из первых `count` фич.
+    pub fn prefix_part(&self, count: usize) -> Part {
+        Part {
+            schema_version: self.part.schema_version,
+            name: self.part.name.clone(),
+            units: self.part.units.clone(),
+            features: self.part.features.iter().take(count).cloned().collect(),
+        }
+    }
+
+    /// Строит (или берёт из кэша) тело из первых `count` фич.
+    pub fn ensure_solid(&mut self, count: usize) -> Result<(), ToolError> {
+        let key = (self.revision, count);
+        if self.cached.is_some() && self.cached_key == Some(key) {
+            return Ok(());
+        }
+        let part = self.prefix_part(count);
+        match build_solid(&part) {
+            Ok(solid) => {
+                self.cached = Some(solid);
+                self.cached_key = Some(key);
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.cached = None;
+                self.cached_key = None;
+                self.last_error = Some(err.message.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Построенное тело из кэша.
+    pub fn solid(&self) -> Option<&Solid> {
+        self.cached.as_ref()
+    }
+}
+
+/// Хранилище открытых документов.
+pub struct DocStore {
+    docs: Vec<PartDoc>,
+    next_id: u64,
+    max_docs: usize,
+}
+
+impl DocStore {
+    /// Пустое хранилище с лимитом документов.
+    pub fn new(max_docs: usize) -> Self {
+        Self {
+            docs: Vec::new(),
+            next_id: 1,
+            max_docs,
+        }
+    }
+
+    /// Добавляет документ и выдаёт `part_id`.
+    pub fn insert(
+        &mut self,
+        part: Part,
+        path: Option<PathBuf>,
+        rel_path: Option<String>,
+        feature_names: Vec<Option<String>>,
+        material: Option<Value>,
+    ) -> Result<String, ToolError> {
+        if self.docs.len() >= self.max_docs {
+            return Err(ToolError::new(
+                E_LIMIT,
+                format!("открыто максимум {} документов", self.max_docs),
+            )
+            .with_hint("сохраните и перезапустите сервер или увеличьте --max-docs")
+            .with_retryable(false));
+        }
+        let id = format!("p{}", self.next_id);
+        self.next_id += 1;
+        let mut doc = PartDoc::new(id.clone(), part, path, rel_path);
+        doc.feature_names = feature_names;
+        doc.sync_names();
+        doc.material = material;
+        self.docs.push(doc);
+        Ok(id)
+    }
+
+    /// Документ по идентификатору.
+    pub fn get(&self, id: &str) -> Result<&PartDoc, ToolError> {
+        self.docs
+            .iter()
+            .find(|doc| doc.id == id)
+            .ok_or_else(|| not_found_doc(id))
+    }
+
+    /// Документ по идентификатору (изменяемый).
+    pub fn get_mut(&mut self, id: &str) -> Result<&mut PartDoc, ToolError> {
+        self.docs
+            .iter_mut()
+            .find(|doc| doc.id == id)
+            .ok_or_else(|| not_found_doc(id))
+    }
+
+    /// Документ, привязанный к абсолютному пути.
+    pub fn find_by_path(&self, path: &Path) -> Option<&PartDoc> {
+        self.docs
+            .iter()
+            .find(|doc| doc.path.as_deref() == Some(path))
+    }
+}
+
+fn not_found_doc(id: &str) -> ToolError {
+    ToolError::new(E_NOT_FOUND, format!("деталь «{id}» не найдена"))
+        .with_hint("вызовите open_part или new_part и используйте выданный part_id")
+        .with_retryable(false)
+}
