@@ -10,10 +10,12 @@
 - **Выдавливание из 2D (`extrude`):** профили `circle`, `polygon` и `plate` (пластина с круглыми отверстиями) вдоль `+Z`.
 - **Эскиз → 3D (`sketch_extrude`):** 2D-скетчер с ограничениями (coincident, horizontal, vertical, distance, fixed_point) и LM-решателем → замкнутый контур → тело.
 - **Тело вращения (`revolve`):** сечение `(r, z)` вокруг оси Z на угол 0…360°.
-- **Скругления и фаски:** `fillet_all` и `chamfer_all` — скругление/фаска всех рёбер текущего тела.
+- **Скругления и фаски:** `fillet_all` и `chamfer_all` — все рёбра; `fillet_edges`/`chamfer_edges` — выбранные рёбра (`indices`/`at`/`dir`).
+- **Отверстия, оболочка, массивы:** `hole` (сквозное/глухое), `shell` (тонкостенная оболочка), `linear_pattern`, `mirror`.
 - **Параметрический `part.json` (schema v2):** история фич с `id`, `name`, `enabled`; `rollback` (откат до шага); старые v1-файлы читаются.
 - **Таймлайн:** `qc timeline`, `qc feature add|edit|remove|move|enable|disable|rename|duplicate`, `qc rollback N`; в GUI — список истории с подавлением, переименованием, удалением и маркером отката.
-- **MCP-сервер `qc-mcp`:** 15 инструментов для ИИ-агента — `new_part`, `open_part`, `save_part`, `add_feature`, `list_features`, `get_feature`, `evaluate`, `info`, `validate`, `export_step`, `export_stl`, `measure`, `render_snapshot` (PNG-превью), `list_examples`, `get_example`. См. [docs/MCP.md](docs/MCP.md).
+- **MCP-сервер `qc-mcp`:** 20 инструментов для ИИ-агента (строит и правит модель: `add_feature`, `update_feature`, `delete_feature`, `reorder_feature`, `freeze_feature`, `evaluate`, `export_*`, `render_snapshot`…). См. [docs/MCP.md](docs/MCP.md).
+- **Печать:** 3MF (`-f 3mf`, `--parts`, `--place-on-bed`), `qc check-print` (манифолд, объём, габариты, стол), `qc slice` через OrcaSlicer CLI, `qc gcode-info` (слои, время, пластик, цена).
 - **Редактируемый GUI:** окно на eframe/egui — правка параметров фич и сохранение обратно в `part.json`, 3D-вьюпорт и экспорт STEP/STL.
 - **Экспорт:** STEP и STL с обратной проверкой объёма.
 

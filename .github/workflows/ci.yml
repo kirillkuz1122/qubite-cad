@@ -88,3 +88,31 @@ jobs:
           ./target/release/qc-mcp --dump-tools | head -c 200
           echo
           ./target/release/qc-mcp --dump-tools | grep -c '"name"'
+
+  viewport:
+    # Offscreen-рендер (wgpu): тесты камеры и рендера.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (viewport)
+        run: cargo clippy --features viewport --all-targets -- -D warnings
+      - name: Test viewport
+        run: cargo test --features viewport --test viewport
+
+  gui:
+    # Окно eframe/egui: headless-тесты логики и сборка окна.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (gui)
+        run: cargo clippy --features gui --all-targets -- -D warnings
+      - name: Test gui
+        run: cargo test --features gui --test gui

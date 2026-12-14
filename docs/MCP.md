@@ -40,7 +40,7 @@ mcp_servers:
 
 Для других MCP-клиентов (Claude Desktop и т.п.) — тот же блок `command` + `args`.
 
-## Инструменты (15)
+## Инструменты (20)
 
 | Инструмент | Что делает |
 |---|---|
@@ -48,6 +48,10 @@ mcp_servers:
 | `open_part` | открыть `part.json` из песочницы |
 | `save_part` | атомарно сохранить (v2, с `id`/`name`) |
 | `add_feature` | добавить фичу + сразу проверить, что тело строится (откат при ошибке) |
+| `update_feature` | изменить параметры фичи (merge patch, `type` менять нельзя), с проверкой и откатом |
+| `delete_feature` | удалить фичу (нельзя последнюю) |
+| `reorder_feature` | переставить фичу (`from` → `to`) с проверкой истории |
+| `freeze_feature` | rollback-бар: считать активными первые N фич (`through: null` — снять) |
 | `list_features` | компактный список истории |
 | `get_feature` | полный JSON одной фичи |
 | `evaluate` | построить тело → объём, габариты, грани, рёбра |
@@ -55,13 +59,15 @@ mcp_servers:
 | `validate` | проверка схемы и геометрии |
 | `export_step` | STEP (с обратным разбором) |
 | `export_stl` | бинарный STL |
+| `export_3mf` | 3MF для слайсеров (в т.ч. несколько копий: `parts`, `place_on_bed`) |
 | `measure` | геометрия, масса по плотности, расстояние между точками |
 | `render_snapshot` | PNG-превью (iso/front/top/right) — картинка возвращается в `content` как base64 |
 | `list_examples` | встроенные примеры |
 | `get_example` | JSON примера (опционально сразу открыть) |
 
 Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`,
-`revolve`, `fillet_all`, `chamfer_all`.
+`revolve`, `hole`, `shell`, `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`,
+`linear_pattern`, `mirror` (15 типов).
 
 ## Пример сессии
 
