@@ -3,14 +3,27 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [0.3.0] — 2026-12-14
 
 ### Added
-- Шаблоны печати: `enclosure` (корпус + крышка), `gridfinity-box`; `qc template list/expand/check`, `qc plate` (несколько деталей в один 3MF).
-- Исправления по итогам ревью `docs/REVIEW.md` (3MF `place_on_bed`, MCP-модель без дублей, лимиты).
+- **Шаблоны печати:** `enclosure` (корпус + крышка, 36.4 + 17.5 см³), `gridfinity-box`; `qc template list|info|expand|check`; `qc plate` — несколько разных деталей в один 3MF.
+- **OrcaSlicer:** `qc slice` (внешний процесс OrcaSlicer CLI), `qc gcode-info` (слои/время/пластик/цена), панель «Печать» в GUI.
+- **MCP:** ещё 5 инструментов — `update_feature`, `delete_feature`, `reorder_feature`, `freeze_feature`, `export_3mf` (всего 20).
+- **Тесты устойчивости:** `tests/fuzz_part.rs` — 500 случайных/граничных входов без паник, регрессии, round-trip примеров.
+- `CHANGELOG.md`, `docs/REVIEW.md` (независимое ревью), `docs/MCP.md`, `examples/mcp_demo.py`.
+- CI: джобы `viewport`, `gui`, `mcp`.
 
-### Fixed
-- `qc check-print`: базовые проверки манифолда, габаритов и объёма.
+### Changed
+- `src/cli.rs` разнесён по `src/commands/*.rs` (14 файлов; 2328 → 138 строк) — параллельные агенты больше не конфликтуют в одном файле.
+
+### Fixed (по итогам ревью)
+- 3MF `--place-on-bed` сдвигал деталь по X (должна только по Z) — исправлено + регрессионный тест.
+- MCP терял `rollback` и `next_feature_id` при сохранении, держал дубли имён/rollback — исправлено, round-trip тест MCP↔CLI.
+- MCP запрещает сохранение пустой детали; `find_failing_index` заменён на `evaluate_report().failed_at`.
+- Атомарная и конкурентная запись: `src/atomic.rs` (lock через `create_new`, уникальные temp, `tmp+rename` для STEP/STL/GUI/MCP), тест параллельных мутаций.
+- Лимиты: `linear_pattern.count`, 3MF `parts`, sketch в MCP, `MAX_FEATURES` на `open_part`, ограниченное чтение строки stdin в MCP.
+- Паники на пустых/невалидных входах (`check_mesh`, `mesh_bounds`, `point_in_polygon`).
+- GUI: убран двойной пересчёт геометрии (rename/enable без пересборки).
 
 ## [0.2.0] — 2026-12-14
 
