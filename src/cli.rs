@@ -24,9 +24,10 @@ use serde_json::{Value, json};
 use qubite_cad::Solid;
 use qubite_cad::boolean::difference;
 use qubite_cad::error::CadError;
+use qubite_cad::history::{self, HistoryCommand, default_kind};
 use qubite_cad::io::{export_step, export_stl};
 use qubite_cad::kernel::{make_box, make_cylinder};
-use qubite_cad::part::Part;
+use qubite_cad::part::{EvalReport, FeatureKind, FeatureStatus, Part};
 
 /// Допуск булевой операции демо (валидируется, но OpenCASCADE его не использует).
 const BOOLEAN_TOL: f64 = 1.0e-6;
@@ -79,6 +80,12 @@ pub enum Command {
     Info(InfoArgs),
     /// Проверить деталь: разбор JSON и построение тела без записи файлов.
     Validate(ValidateArgs),
+    /// Показать историю построения (таймлайн) и статусы фич.
+    Timeline(TimelineArgs),
+    /// Изменить историю: добавить/править/удалить/переставить фичу.
+    Feature(FeatureArgs),
+    /// Построить первые N фич или снять маркер конца истории.
+    Rollback(RollbackArgs),
 }
 
 /// Параметры демо.
@@ -168,6 +175,169 @@ pub struct ValidateArgs {
     pub part: PathBuf,
 }
 
+/// Параметры `qc timeline`.
+#[derive(Debug, Args)]
+pub struct TimelineArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+}
+
+/// Параметры `qc rollback`.
+#[derive(Debug, Args)]
+pub struct RollbackArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    /// Сколько первых фич строить (0..=len).
+    #[arg(value_name = "N", conflicts_with = "end")]
+    pub n: Option<usize>,
+
+    /// Снять маркер — строить всю историю.
+    #[arg(long = "end")]
+    pub end: bool,
+}
+
+/// Выбор фичи по стабильному `id` или по позиции (1-based).
+#[derive(Debug, Args)]
+pub struct Selector {
+    /// Стабильный id фичи.
+    #[arg(long, value_name = "ID", conflicts_with = "index")]
+    pub id: Option<u32>,
+    /// Позиция фичи в таймлайне, 1-based.
+    #[arg(long, value_name = "K")]
+    pub index: Option<usize>,
+}
+
+/// Подкоманды `qc feature`.
+#[derive(Debug, Args)]
+pub struct FeatureArgs {
+    #[command(subcommand)]
+    pub command: FeatureCommand,
+}
+
+/// Команды над историей фич.
+#[derive(Debug, Subcommand)]
+pub enum FeatureCommand {
+    /// Добавить фичу (по умолчанию в позицию маркера, иначе в конец).
+    Add(FeatureAddArgs),
+    /// Изменить параметры/имя/режим фичи (тип не меняется).
+    Edit(FeatureEditArgs),
+    /// Удалить фичу (последнюю нельзя).
+    Remove(FeatureSelectArgs),
+    /// Переставить фичу в позицию `--to-index` (1-based).
+    Move(FeatureMoveArgs),
+    /// Включить фичу.
+    Enable(FeatureSelectArgs),
+    /// Подавить фичу.
+    Disable(FeatureSelectArgs),
+    /// Переименовать фичу.
+    Rename(FeatureRenameArgs),
+    /// Дублировать фичу (копия сразу после оригинала, новый id).
+    Duplicate(FeatureSelectArgs),
+}
+
+/// Аргументы `qc feature add`.
+#[derive(Debug, Args)]
+pub struct FeatureAddArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    /// Тип фичи: box, cylinder, sphere, cone, extrude, revolve, fillet_all, chamfer_all.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub kind_type: Option<String>,
+
+    /// Фича целиком как JSON (альтернатива --type/--param).
+    #[arg(long = "feature-json", value_name = "JSON")]
+    pub feature_json: Option<String>,
+
+    /// Подпись фичи.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Вставить перед позицией K (1-based); по умолчанию — маркер/конец.
+    #[arg(long, value_name = "K")]
+    pub before: Option<usize>,
+
+    /// Параметр `ключ=значение` (можно несколько раз).
+    #[arg(long = "param", value_name = "K=V")]
+    pub params: Vec<String>,
+
+    /// Режим применения: add, cut, intersect.
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+}
+
+/// Аргументы `qc feature edit`.
+#[derive(Debug, Args)]
+pub struct FeatureEditArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    #[command(flatten)]
+    pub selector: Selector,
+
+    /// Новая подпись (пустая строка сбрасывает).
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Режим применения: add, cut, intersect.
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+
+    /// Параметр `ключ=значение` (можно несколько раз).
+    #[arg(long = "param", value_name = "K=V")]
+    pub params: Vec<String>,
+
+    /// Новое тело фичи как JSON (тот же тип).
+    #[arg(long = "feature-json", value_name = "JSON")]
+    pub feature_json: Option<String>,
+}
+
+/// Аргументы команд с выбором фичи.
+#[derive(Debug, Args)]
+pub struct FeatureSelectArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    #[command(flatten)]
+    pub selector: Selector,
+}
+
+/// Аргументы `qc feature move`.
+#[derive(Debug, Args)]
+pub struct FeatureMoveArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    #[command(flatten)]
+    pub selector: Selector,
+
+    /// Новая позиция, 1-based.
+    #[arg(long = "to-index", value_name = "K")]
+    pub to_index: usize,
+}
+
+/// Аргументы `qc feature rename`.
+#[derive(Debug, Args)]
+pub struct FeatureRenameArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    #[command(flatten)]
+    pub selector: Selector,
+
+    /// Новая подпись (пустая строка сбрасывает).
+    #[arg(long, value_name = "NAME")]
+    pub name: String,
+}
+
 /// Формат экспорта.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -191,7 +361,7 @@ impl Format {
 pub fn run_from_env() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(err) => {
             report_error(&cli, &err);
             ExitCode::from(exit_code(&err))
@@ -200,14 +370,19 @@ pub fn run_from_env() -> ExitCode {
 }
 
 /// Выполняет выбранную команду; без команды — демо по умолчанию.
-fn dispatch(cli: &Cli) -> Result<(), CadError> {
+/// Возвращает код выхода (обычно 0; 3 — геометрическая ошибка при штатной
+/// записи файла).
+fn dispatch(cli: &Cli) -> Result<u8, CadError> {
     match &cli.command {
-        Some(Command::Demo(args)) => cmd_demo(cli, args),
-        Some(Command::Build(args)) => cmd_build(cli, args),
-        Some(Command::Export(args)) => cmd_export(cli, args),
-        Some(Command::Info(args)) => cmd_info(cli, args),
-        Some(Command::Validate(args)) => cmd_validate(cli, args),
-        None => cmd_demo(cli, &DemoArgs::default()),
+        Some(Command::Demo(args)) => cmd_demo(cli, args).map(|()| 0),
+        Some(Command::Build(args)) => cmd_build(cli, args).map(|()| 0),
+        Some(Command::Export(args)) => cmd_export(cli, args).map(|()| 0),
+        Some(Command::Info(args)) => cmd_info(cli, args).map(|()| 0),
+        Some(Command::Validate(args)) => cmd_validate(cli, args).map(|()| 0),
+        Some(Command::Timeline(args)) => cmd_timeline(cli, args),
+        Some(Command::Feature(args)) => cmd_feature(cli, args),
+        Some(Command::Rollback(args)) => cmd_rollback(cli, args),
+        None => cmd_demo(cli, &DemoArgs::default()).map(|()| 0),
     }
 }
 
@@ -438,6 +613,420 @@ fn cmd_validate(cli: &Cli, args: &ValidateArgs) -> Result<(), CadError> {
     }
 
     Ok(())
+}
+
+/// `qc timeline`: показать историю и статусы, ничего не меняя.
+///
+/// Код выхода: 0 без ошибок, 3 при геометрической ошибке.
+fn cmd_timeline(cli: &Cli, args: &TimelineArgs) -> Result<u8, CadError> {
+    let part = read_part(&args.part)?;
+    let report = part.evaluate_report();
+
+    if cli.json {
+        let mut value = timeline_json(&part, &report);
+        value["command"] = json!("timeline");
+        print_json(&value)?;
+    } else if !cli.quiet {
+        print!("{}", timeline_text(&part, &report));
+    }
+
+    Ok(if report.failed_at.is_some() {
+        EXIT_KERNEL
+    } else {
+        0
+    })
+}
+
+/// `qc feature ...`: мутации истории с атомарной записью.
+fn cmd_feature(cli: &Cli, args: &FeatureArgs) -> Result<u8, CadError> {
+    let (part_path, command, name) = build_feature_command(&args.command)?;
+    mutate_and_report(cli, &part_path, command, name, "feature")
+}
+
+/// `qc rollback`: поставить/снять маркер конца истории.
+fn cmd_rollback(cli: &Cli, args: &RollbackArgs) -> Result<u8, CadError> {
+    let part = read_part(&args.part)?;
+    let built = if args.end {
+        part.features.len()
+    } else {
+        args.n.ok_or_else(|| {
+            CadError::InvalidParameter("rollback: укажите N или --end".to_string())
+        })?
+    };
+    mutate_and_report(
+        cli,
+        &args.part,
+        HistoryCommand::SetRollback { built },
+        None,
+        "rollback",
+    )
+}
+
+/// Разбирает [`FeatureCommand`] в путь, [`HistoryCommand`] и опциональное
+/// имя (для `add`/`edit`, применяется как `Rename` после основной команды).
+fn build_feature_command(
+    command: &FeatureCommand,
+) -> Result<(PathBuf, HistoryCommand, Option<String>), CadError> {
+    match command {
+        FeatureCommand::Add(args) => {
+            let part = read_part(&args.part)?;
+            let mut kind = if let Some(json_text) = &args.feature_json {
+                serde_json::from_str::<FeatureKind>(json_text)?
+            } else {
+                let type_name = args.kind_type.as_deref().ok_or_else(|| {
+                    CadError::InvalidParameter("add: укажите --type или --feature-json".to_string())
+                })?;
+                default_kind(type_name)?
+            };
+            if let Some(mode) = &args.mode {
+                kind_set_mode(&mut kind, parse_mode(mode)?);
+            }
+            apply_params(&mut kind, &args.params)?;
+            let at = match args.before {
+                Some(k) => before_to_at(&part, k)?,
+                None => part.rollback.unwrap_or(part.features.len()),
+            };
+            Ok((
+                args.part.clone(),
+                HistoryCommand::Add { kind, at },
+                args.name.clone(),
+            ))
+        }
+        FeatureCommand::Edit(args) => {
+            let part = read_part(&args.part)?;
+            let position = resolve_selector(&part, &args.selector)?;
+            let current = part.features[position].kind.clone();
+            let mut kind = if let Some(json_text) = &args.feature_json {
+                serde_json::from_str::<FeatureKind>(json_text)?
+            } else {
+                current
+            };
+            if let Some(mode) = &args.mode {
+                kind_set_mode(&mut kind, parse_mode(mode)?);
+            }
+            apply_params(&mut kind, &args.params)?;
+            Ok((
+                args.part.clone(),
+                HistoryCommand::Update { position, kind },
+                args.name.clone(),
+            ))
+        }
+        FeatureCommand::Remove(args) => {
+            let part = read_part(&args.part)?;
+            let position = resolve_selector(&part, &args.selector)?;
+            Ok((args.part.clone(), HistoryCommand::Delete { position }, None))
+        }
+        FeatureCommand::Move(args) => {
+            let part = read_part(&args.part)?;
+            let from = resolve_selector(&part, &args.selector)?;
+            let to = args.to_index.checked_sub(1).ok_or_else(|| {
+                CadError::InvalidParameter("--to-index: позиции нумеруются с 1".to_string())
+            })?;
+            Ok((args.part.clone(), HistoryCommand::Move { from, to }, None))
+        }
+        FeatureCommand::Enable(args) => {
+            let part = read_part(&args.part)?;
+            let position = resolve_selector(&part, &args.selector)?;
+            Ok((
+                args.part.clone(),
+                HistoryCommand::SetEnabled {
+                    position,
+                    enabled: true,
+                },
+                None,
+            ))
+        }
+        FeatureCommand::Disable(args) => {
+            let part = read_part(&args.part)?;
+            let position = resolve_selector(&part, &args.selector)?;
+            Ok((
+                args.part.clone(),
+                HistoryCommand::SetEnabled {
+                    position,
+                    enabled: false,
+                },
+                None,
+            ))
+        }
+        FeatureCommand::Rename(args) => {
+            let part = read_part(&args.part)?;
+            let position = resolve_selector(&part, &args.selector)?;
+            Ok((
+                args.part.clone(),
+                HistoryCommand::Rename {
+                    position,
+                    name: Some(args.name.clone()),
+                },
+                None,
+            ))
+        }
+        FeatureCommand::Duplicate(args) => {
+            let part = read_part(&args.part)?;
+            let position = resolve_selector(&part, &args.selector)?;
+            Ok((
+                args.part.clone(),
+                HistoryCommand::Duplicate { position },
+                None,
+            ))
+        }
+    }
+}
+
+/// Читает деталь, применяет команду, пишет файл атомарно и печатает отчёт.
+fn mutate_and_report(
+    cli: &Cli,
+    path: &Path,
+    command: HistoryCommand,
+    name: Option<String>,
+    label: &str,
+) -> Result<u8, CadError> {
+    let mut part = read_part(path)?;
+    let mut change = history::apply(&mut part, command)?;
+    if let (Some(name), Some(id)) = (name, change.focus_id)
+        && let Some(position) = part.position_of(id)
+    {
+        let renamed = HistoryCommand::Rename {
+            position,
+            name: Some(name),
+        };
+        change = history::apply(&mut part, renamed)?;
+    }
+    write_part_atomic(path, &part)?;
+
+    let failed = change.report.failed_at.is_some();
+    if cli.json {
+        let mut value = timeline_json(&part, &change.report);
+        value["command"] = json!(label);
+        value["written"] = json!(true);
+        value["file"] = json!(path.display().to_string());
+        if let Some(id) = change.focus_id {
+            value["id"] = json!(id);
+        }
+        print_json(&value)?;
+    } else if !cli.quiet {
+        print!("{}", timeline_text(&part, &change.report));
+        if let Some(id) = change.focus_id {
+            println!("Фокус: #{id}");
+        }
+    }
+
+    Ok(if failed { EXIT_KERNEL } else { 0 })
+}
+
+/// Устанавливает режим у «тела» фичи (для CLI до мутации).
+fn kind_set_mode(kind: &mut FeatureKind, mode: qubite_cad::part::Mode) {
+    let mut feature = qubite_cad::part::Feature::with_kind(
+        std::mem::replace(kind, FeatureKind::FilletAll { radius: 1.0 }),
+        0,
+    );
+    feature.set_mode(mode);
+    *kind = feature.kind;
+}
+
+/// Разбирает режим из строки.
+fn parse_mode(text: &str) -> Result<qubite_cad::part::Mode, CadError> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "add" => Ok(qubite_cad::part::Mode::Add),
+        "cut" => Ok(qubite_cad::part::Mode::Cut),
+        "intersect" => Ok(qubite_cad::part::Mode::Intersect),
+        other => Err(CadError::InvalidParameter(format!(
+            "режим «{other}» неизвестен (add, cut, intersect)"
+        ))),
+    }
+}
+
+/// Применяет набор `--param key=value` к «телу» фичи.
+fn apply_params(kind: &mut FeatureKind, params: &[String]) -> Result<(), CadError> {
+    if params.is_empty() {
+        return Ok(());
+    }
+    let mut feature = qubite_cad::part::Feature::with_kind(
+        std::mem::replace(kind, FeatureKind::FilletAll { radius: 1.0 }),
+        0,
+    );
+    let result = params.iter().try_for_each(|param| {
+        let (key, value) = param.split_once('=').ok_or_else(|| {
+            CadError::InvalidParameter(format!("--param «{param}»: ожидается ключ=значение"))
+        })?;
+        let value: f64 = value.trim().parse().map_err(|_| {
+            CadError::InvalidParameter(format!("--param «{param}»: значение не число"))
+        })?;
+        feature.set_param(key, value)
+    });
+    *kind = feature.kind;
+    result
+}
+
+/// Переводит 1-based `--before K` в 0-based индекс вставки.
+fn before_to_at(part: &Part, k: usize) -> Result<usize, CadError> {
+    if k == 0 || k > part.features.len() {
+        return Err(CadError::InvalidParameter(format!(
+            "--before: позиция {k} вне диапазона 1..={}",
+            part.features.len()
+        )));
+    }
+    Ok(k - 1)
+}
+
+/// Находит позицию фичи по `--id`/`--index` (ровно один из них).
+fn resolve_selector(part: &Part, selector: &Selector) -> Result<usize, CadError> {
+    match (selector.id, selector.index) {
+        (Some(id), None) => part
+            .position_of(id)
+            .ok_or_else(|| CadError::InvalidParameter(format!("фича с id={id} не найдена"))),
+        (None, Some(index)) => {
+            if index == 0 || index > part.features.len() {
+                return Err(CadError::InvalidParameter(format!(
+                    "--index: позиция {index} вне диапазона 1..={}",
+                    part.features.len()
+                )));
+            }
+            Ok(index - 1)
+        }
+        (None, None) => Err(CadError::InvalidParameter(
+            "укажите --id ID или --index K".to_string(),
+        )),
+        (Some(_), Some(_)) => Err(CadError::InvalidParameter(
+            "--id и --index взаимоисключающие".to_string(),
+        )),
+    }
+}
+
+/// Записывает part.json атомарно: temp в той же директории + rename, с
+/// файлом-блокировкой `part.json.lock`.
+fn write_part_atomic(path: &Path, part: &Part) -> Result<(), CadError> {
+    let json = part.to_json()?;
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    fs::write(&lock_path, b"").map_err(|source| CadError::Io {
+        path: lock_path.clone(),
+        source,
+    })?;
+    let result = (|| {
+        let temp = PathBuf::from(format!("{}.tmp", path.display()));
+        fs::write(&temp, json).map_err(|source| CadError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+        fs::rename(&temp, path).map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    })();
+    let _ = fs::remove_file(&lock_path);
+    result
+}
+
+/// Человекочитаемый статус фичи для текстового таймлайна.
+fn status_text(status: &FeatureStatus) -> String {
+    match status {
+        FeatureStatus::Ok => "ok".to_string(),
+        FeatureStatus::Disabled => "подавлена".to_string(),
+        FeatureStatus::Error { message } => format!("ОШИБКА: {message}"),
+        FeatureStatus::Blocked => "заблокирована ошибкой выше".to_string(),
+        FeatureStatus::AfterRollback => "за маркером".to_string(),
+    }
+}
+
+/// Текстовое представление таймлайна.
+fn timeline_text(part: &Part, report: &EvalReport) -> String {
+    let mut out = String::new();
+    let built = report
+        .statuses
+        .iter()
+        .filter(|status| matches!(status, FeatureStatus::Ok | FeatureStatus::Disabled))
+        .count();
+    let marker = part
+        .rollback
+        .map(|rollback| format!(", маркер после {rollback}"))
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "Таймлайн «{}»: {} фич, построено {built}{marker}\n",
+        part.name,
+        part.features.len()
+    ));
+    for (position, feature) in part.features.iter().enumerate() {
+        let status = status_text(&report.statuses[position]);
+        let name = feature.name.clone().unwrap_or_else(|| "—".to_string());
+        let mode = feature
+            .kind
+            .mode()
+            .map(|mode| match mode {
+                qubite_cad::part::Mode::Add => "add",
+                qubite_cad::part::Mode::Cut => "cut",
+                qubite_cad::part::Mode::Intersect => "intersect",
+            })
+            .unwrap_or("—");
+        let enabled = if feature.enabled { "" } else { " [off]" };
+        out.push_str(&format!(
+            "  {}  #{}  {}  «{}»{enabled}  {}  {status}\n",
+            position + 1,
+            feature.id,
+            feature.kind.type_name(),
+            name,
+            mode,
+        ));
+        if part.rollback == Some(position + 1) {
+            out.push_str(&format!(
+                "── конец истории (rollback {}) ─────────────────────────────\n",
+                position + 1
+            ));
+        }
+    }
+    out
+}
+
+/// JSON-отчёт таймлайна (общий для `timeline` и мутаций).
+fn timeline_json(part: &Part, report: &EvalReport) -> Value {
+    let built = report
+        .statuses
+        .iter()
+        .filter(|status| matches!(status, FeatureStatus::Ok | FeatureStatus::Disabled))
+        .count();
+    let features: Vec<Value> = part
+        .features
+        .iter()
+        .enumerate()
+        .map(|(position, feature)| {
+            let status = &report.statuses[position];
+            let (status_name, error) = match status {
+                FeatureStatus::Ok => ("ok", Value::Null),
+                FeatureStatus::Disabled => ("disabled", Value::Null),
+                FeatureStatus::Error { message } => ("error", json!(message)),
+                FeatureStatus::Blocked => ("blocked", Value::Null),
+                FeatureStatus::AfterRollback => ("after_rollback", Value::Null),
+            };
+            json!({
+                "position": position,
+                "id": feature.id,
+                "name": feature.name,
+                "type": feature.kind.type_name(),
+                "enabled": feature.enabled,
+                "folder": feature.folder,
+                "status": status_name,
+                "error": error,
+            })
+        })
+        .collect();
+
+    let geometry = match &report.solid {
+        Some(solid) => json!({
+            "valid": true,
+            "volume": solid.volume(),
+            "bbox": bbox_json(solid),
+        }),
+        None => json!({ "valid": false, "volume": Value::Null, "bbox": Value::Null }),
+    };
+
+    json!({
+        "ok": report.failed_at.is_none(),
+        "schema_version": part.schema_version,
+        "name": part.name,
+        "rollback": part.rollback,
+        "built": built,
+        "last_applied": report.last_applied,
+        "features": features,
+        "geometry": geometry,
+    })
 }
 
 /// Читает и разбирает JSON-описание детали.
