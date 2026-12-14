@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "scale_double",
+  "units": "mm",
+  "features": [
+    {"type": "box", "mode": "add", "name": "body", "size": [20, 20, 20], "at": [0, 0, 0]},
+    {"type": "scale", "name": "double", "factor": 2.0}
+  ]
+}

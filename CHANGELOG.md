@@ -3,6 +3,12 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Трансформации тела (волна 5):** фичи `scale` (равномерный масштаб `factor > 0`, `center?` — по умолчанию центр габарита), `split` (разрез плоскостью `point`/`normal`, `keep: positive|negative`; плоскость мимо тела или по грани — `InvalidParameter`) и `offset` (отступ всех граней `distance > 0` наружу / `< 0` внутрь; самопересечение — `BooleanFailed`). Операции над текущим телом без `mode`; доступны в CLI и MCP.
+- Примеры `examples/parts/{split_half,scale_double}.json`; тесты `tests/transform.rs` (объёмы/габариты, ошибки валидации, STEP и JSON round-trip).
+
 ## [0.6.0] — 2026-12-14
 
 ### Added

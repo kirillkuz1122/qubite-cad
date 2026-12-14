@@ -112,13 +112,14 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
 fn feature_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|step|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?). step импортирует STEP-файл из sandbox (path относительно --root).",
+        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|scale|split|offset|step|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
         "properties": {
             "type": {
                 "type": "string",
                 "enum": [
                     "box", "cylinder", "sphere", "cone", "extrude",
-                    "sketch_extrude", "revolve", "loft", "sweep", "coil", "step", "fillet_all",
+                    "sketch_extrude", "revolve", "loft", "sweep", "coil",
+                    "scale", "split", "offset", "step", "fillet_all",
                     "chamfer_all", "hole", "shell", "fillet_edges",
                     "chamfer_edges", "linear_pattern", "mirror"
                 ]

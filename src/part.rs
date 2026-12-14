@@ -186,6 +186,16 @@ pub enum Handedness {
     Left,
 }
 
+/// Сторона плоскости, которую оставляет [`FeatureKind::Split`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitKeep {
+    /// Положительная сторона: `(p - point) · normal > 0`.
+    Positive,
+    /// Отрицательная сторона: `(p - point) · normal < 0`.
+    Negative,
+}
+
 /// Секция [`FeatureKind::Loft`]: 2D-профиль в плоскости `z = at[2]` с
 /// центром в `(at[0], at[1])`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -587,6 +597,39 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: Mode,
     },
+    /// Равномерное масштабирование текущего тела относительно `center`;
+    /// не имеет `mode`.
+    ///
+    /// `center = None` — центр габаритной области тела. `factor > 0`;
+    /// масштабирование пересобирает топологию, поэтому история граней
+    /// (`id()`/`iter_history()`) сбрасывается.
+    Scale {
+        /// Коэффициент масштабирования (> 0).
+        factor: f64,
+        /// Центр масштабирования; `None` — центр габарита тела.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center: Option<[f64; 3]>,
+    },
+    /// Разрез текущего тела плоскостью `(point, normal)` с сохранением
+    /// одной стороны (`keep`); не имеет `mode`.
+    ///
+    /// Плоскость обязана пересекать габарит тела на две непустые части:
+    /// касание грани и плоскость мимо тела — [`CadError::InvalidParameter`].
+    Split {
+        /// Точка на режущей плоскости.
+        #[serde(default)]
+        point: [f64; 3],
+        /// Ненулевая нормаль плоскости; задаёт положительную сторону.
+        normal: [f64; 3],
+        /// Какую сторону оставить.
+        keep: SplitKeep,
+    },
+    /// Отступ всех граней текущего тела наружу (`distance > 0`) или внутрь
+    /// (`distance < 0`); не имеет `mode`.
+    Offset {
+        /// Смещение граней, мм (ненулевое конечное число).
+        distance: f64,
+    },
     /// Импортированное STEP-тело (без истории).
     ///
     /// `path` — путь к STEP-файлу относительно каталога `part.json` (для
@@ -708,6 +751,9 @@ impl FeatureKind {
                 | FeatureKind::ChamferEdges { .. }
                 | FeatureKind::LinearPattern { .. }
                 | FeatureKind::Mirror { .. }
+                | FeatureKind::Scale { .. }
+                | FeatureKind::Split { .. }
+                | FeatureKind::Offset { .. }
         )
     }
 
@@ -724,6 +770,9 @@ impl FeatureKind {
             FeatureKind::Loft { .. } => "loft",
             FeatureKind::Sweep { .. } => "sweep",
             FeatureKind::Coil { .. } => "coil",
+            FeatureKind::Scale { .. } => "scale",
+            FeatureKind::Split { .. } => "split",
+            FeatureKind::Offset { .. } => "offset",
             FeatureKind::Step { .. } => "step",
             FeatureKind::FilletAll { .. } => "fillet_all",
             FeatureKind::ChamferAll { .. } => "chamfer_all",
@@ -749,6 +798,9 @@ impl FeatureKind {
             FeatureKind::Loft { .. } => "Loft",
             FeatureKind::Sweep { .. } => "Sweep",
             FeatureKind::Coil { .. } => "Coil",
+            FeatureKind::Scale { .. } => "Scale",
+            FeatureKind::Split { .. } => "Split",
+            FeatureKind::Offset { .. } => "Offset",
             FeatureKind::Step { .. } => "Step",
             FeatureKind::FilletAll { .. } => "Fillet",
             FeatureKind::ChamferAll { .. } => "Chamfer",
@@ -770,7 +822,10 @@ impl FeatureKind {
             | FeatureKind::FilletEdges { .. }
             | FeatureKind::ChamferEdges { .. }
             | FeatureKind::LinearPattern { .. }
-            | FeatureKind::Mirror { .. } => None,
+            | FeatureKind::Mirror { .. }
+            | FeatureKind::Scale { .. }
+            | FeatureKind::Split { .. }
+            | FeatureKind::Offset { .. } => None,
             kind => kind.mode_field(),
         }
     }
@@ -856,7 +911,10 @@ impl Feature {
     /// - `Shell`: `thickness` (`t`);
     /// - `FilletEdges`: `radius`; `ChamferEdges`: `distance`;
     /// - `LinearPattern`: `of`, `dx`, `dy`, `dz`, `count`;
-    /// - `Mirror`: `of`, `offset`.
+    /// - `Mirror`: `of`, `offset`;
+    /// - `Scale`: `factor`, `center_x`/`center_y`/`center_z`;
+    /// - `Split`: `point_*`, `normal_*`;
+    /// - `Offset`: `distance`.
     pub fn set_param(&mut self, key: &str, value: f64) -> Result<(), CadError> {
         if !value.is_finite() {
             return Err(CadError::InvalidParameter(format!(
@@ -1048,6 +1106,51 @@ impl Feature {
                 }
                 _ => false,
             },
+            FeatureKind::Scale { factor, center } => match key.as_str() {
+                "factor" | "f" => {
+                    *factor = value;
+                    true
+                }
+                "center_x" | "center0" | "cx" => set_center(center, 0, value),
+                "center_y" | "center1" | "cy" => set_center(center, 1, value),
+                "center_z" | "center2" | "cz" => set_center(center, 2, value),
+                _ => false,
+            },
+            FeatureKind::Split { point, normal, .. } => match key.as_str() {
+                "point_x" | "point0" | "px" => {
+                    point[0] = value;
+                    true
+                }
+                "point_y" | "point1" | "py" => {
+                    point[1] = value;
+                    true
+                }
+                "point_z" | "point2" | "pz" => {
+                    point[2] = value;
+                    true
+                }
+                "normal_x" | "normal0" | "nx" => {
+                    normal[0] = value;
+                    true
+                }
+                "normal_y" | "normal1" | "ny" => {
+                    normal[1] = value;
+                    true
+                }
+                "normal_z" | "normal2" | "nz" => {
+                    normal[2] = value;
+                    true
+                }
+                _ => false,
+            },
+            FeatureKind::Offset { distance } => {
+                if matches!(key.as_str(), "distance" | "d") {
+                    *distance = value;
+                    true
+                } else {
+                    false
+                }
+            }
         };
         if matched {
             Ok(())
@@ -1080,9 +1183,18 @@ impl Feature {
             | FeatureKind::FilletEdges { .. }
             | FeatureKind::ChamferEdges { .. }
             | FeatureKind::LinearPattern { .. }
-            | FeatureKind::Mirror { .. } => {}
+            | FeatureKind::Mirror { .. }
+            | FeatureKind::Scale { .. }
+            | FeatureKind::Split { .. }
+            | FeatureKind::Offset { .. } => {}
         }
     }
+}
+
+/// Помогает разбирать `center_x`/`center_y`/`center_z` у [`FeatureKind::Scale`].
+fn set_center(center: &mut Option<[f64; 3]>, axis: usize, value: f64) -> bool {
+    center.get_or_insert([0.0; 3])[axis] = value;
+    true
 }
 
 /// Помогает разбирать `at_x`/`at_y`/`at_z`.
@@ -1661,7 +1773,7 @@ fn resolve_feature_value_in_place(
     let Some(obj) = feature.as_object_mut() else {
         return Ok(());
     };
-    for key in ["size", "at"] {
+    for key in ["size", "at", "center", "point", "normal"] {
         if let Some(value) = obj.get_mut(key) {
             resolve_numeric_array(value, env, &format!("{base}.{key}"))?;
         }
@@ -1678,6 +1790,7 @@ fn resolve_feature_value_in_place(
         "offset",
         "depth",
         "scale",
+        "factor",
         "wire_radius",
         "pitch",
         "turns",
@@ -1936,6 +2049,15 @@ fn apply_kind(
         }
         FeatureKind::LinearPattern { .. } => apply_pattern(solid, features, index, base_dir),
         FeatureKind::Mirror { .. } => apply_mirror(solid, features, index, base_dir),
+        FeatureKind::Scale { factor, center } => {
+            apply_scale(solid_as_body(solid)?, *factor, *center)
+        }
+        FeatureKind::Split {
+            point,
+            normal,
+            keep,
+        } => apply_split(solid_as_body(solid)?, *point, *normal, *keep),
+        FeatureKind::Offset { distance } => apply_offset(solid_as_body(solid)?, *distance),
         FeatureKind::Hole {
             radius,
             depth,
@@ -2134,11 +2256,110 @@ fn solid_as_body(solid: Option<&Solid>) -> Result<&Solid, CadError> {
     solid.ok_or_else(|| {
         CadError::InvalidParameter(
             "операция над телом (fillet_all, chamfer_all, shell, fillet_edges, \
-             chamfer_edges, linear_pattern, mirror) применяется к уже построенному \
-             телу и не может быть первой фичей"
+             chamfer_edges, linear_pattern, mirror, scale, split, offset) применяется \
+             к уже построенному телу и не может быть первой фичей"
                 .to_string(),
         )
     })
+}
+
+// ==================== Scale, Split, Offset ====================
+
+/// Структурная валидация [`FeatureKind::Scale`].
+fn validate_scale(factor: f64, center: Option<[f64; 3]>) -> Result<(), CadError> {
+    positive("factor", factor)?;
+    if let Some(center) = center {
+        finite_point("center", center)?;
+    }
+    Ok(())
+}
+
+/// Равномерно масштабирует тело; `center = None` — центр габарита.
+fn apply_scale(body: &Solid, factor: f64, center: Option<[f64; 3]>) -> Result<Solid, CadError> {
+    validate_scale(factor, center)?;
+    let center = match center {
+        Some(center) => kernel::point(center)?,
+        None => {
+            let [min, max] = body.bounding_box();
+            (min + max) * 0.5
+        }
+    };
+    Ok(body.scale(center, factor))
+}
+
+/// Структурная валидация [`FeatureKind::Split`].
+fn validate_split(point: [f64; 3], normal: [f64; 3]) -> Result<(), CadError> {
+    finite_point("point", point)?;
+    finite_point("normal", normal)?;
+    let magnitude = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if magnitude <= 1.0e-12 {
+        return Err(CadError::InvalidParameter(
+            "normal: вектор нормали плоскости не должен быть нулевым".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Оставляет часть тела по одну сторону плоскости `(point, normal)`.
+///
+/// Плоскость должна разрезать габарит тела на две непустые части: если она
+/// проходит мимо или касается грани, возвращается [`CadError::InvalidParameter`].
+fn apply_split(
+    body: &Solid,
+    point: [f64; 3],
+    normal: [f64; 3],
+    keep: SplitKeep,
+) -> Result<Solid, CadError> {
+    validate_split(point, normal)?;
+    let origin = kernel::point(point)?;
+    let normal = DVec3::new(normal[0], normal[1], normal[2]).normalize();
+
+    // Расстояния до плоскости в углах габарита: плоскость пересекает тело,
+    // только если углы есть строго по обе стороны (касание грани — вырожденный
+    // случай и отклоняется).
+    let [min, max] = body.bounding_box();
+    let mut min_dist = f64::INFINITY;
+    let mut max_dist = f64::NEG_INFINITY;
+    for corner in 0..8 {
+        let point = DVec3::new(
+            if corner & 1 == 0 { min.x } else { max.x },
+            if corner & 2 == 0 { min.y } else { max.y },
+            if corner & 4 == 0 { min.z } else { max.z },
+        );
+        let dist = (point - origin).dot(normal);
+        min_dist = min_dist.min(dist);
+        max_dist = max_dist.max(dist);
+    }
+    let tolerance = ((max - min).length() * 1.0e-6).max(1.0e-6);
+    if min_dist >= -tolerance || max_dist <= tolerance {
+        return Err(CadError::InvalidParameter(
+            "split: плоскость не разрезает тело на две части (мимо тела или касается грани)"
+                .to_string(),
+        ));
+    }
+
+    let half = Solid::half_space(origin, normal);
+    match keep {
+        SplitKeep::Positive => boolean::intersection(body, &half, BOOLEAN_TOL),
+        SplitKeep::Negative => boolean::difference(body, &half, BOOLEAN_TOL),
+    }
+}
+
+/// Структурная валидация [`FeatureKind::Offset`].
+fn validate_offset(distance: f64) -> Result<(), CadError> {
+    if !distance.is_finite() || distance == 0.0 {
+        return Err(CadError::InvalidParameter(format!(
+            "distance: ожидается ненулевое конечное смещение, получено {distance}"
+        )));
+    }
+    Ok(())
+}
+
+/// Смещает все грани тела наружу (`distance > 0`) или внутрь (`distance < 0`).
+fn apply_offset(body: &Solid, distance: f64) -> Result<Solid, CadError> {
+    validate_offset(distance)?;
+    body.offset(distance, body.iter_face())
+        .map_err(|_| CadError::BooleanFailed)
 }
 
 /// Локальная проверка параметров фичи до записи в историю (add/edit).
@@ -2175,6 +2396,9 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
             positive("thickness", *thickness)?;
             Ok(())
         }
+        FeatureKind::Scale { factor, center } => validate_scale(*factor, *center),
+        FeatureKind::Split { point, normal, .. } => validate_split(*point, *normal),
+        FeatureKind::Offset { distance } => validate_offset(*distance),
         FeatureKind::FilletEdges { radius, edges } => {
             positive("radius", *radius)?;
             validate_edge_selector(edges)
@@ -3054,7 +3278,10 @@ fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, S
         | FeatureKind::FilletEdges { .. }
         | FeatureKind::ChamferEdges { .. }
         | FeatureKind::LinearPattern { .. }
-        | FeatureKind::Mirror { .. } => {
+        | FeatureKind::Mirror { .. }
+        | FeatureKind::Scale { .. }
+        | FeatureKind::Split { .. }
+        | FeatureKind::Offset { .. } => {
             return Err(CadError::InvalidParameter(format!(
                 "фича {} не строит примитив напрямую (операция над телом или отверстие)",
                 kind.type_name()

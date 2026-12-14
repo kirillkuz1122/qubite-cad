@@ -1810,6 +1810,7 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
+            FeatureKind::Scale { .. } | FeatureKind::Split { .. } | FeatureKind::Offset { .. } => {}
         }
     }
 
@@ -1962,6 +1963,17 @@ impl FeatureEditor {
                 handedness,
                 mode,
             },
+            FeatureKind::Scale { factor, center } => FeatureKind::Scale { factor, center },
+            FeatureKind::Split {
+                point,
+                normal,
+                keep,
+            } => FeatureKind::Split {
+                point,
+                normal,
+                keep,
+            },
+            FeatureKind::Offset { distance } => FeatureKind::Offset { distance },
         };
         Ok(Feature {
             id: base.id,
@@ -5816,6 +5828,13 @@ fn feature_editor_ui(
                 FeatureKind::Coil { .. } => {
                     number_row(ui, "radius", &mut editor.radius);
                 }
+                FeatureKind::Scale { .. }
+                | FeatureKind::Split { .. }
+                | FeatureKind::Offset { .. } => {
+                    ui.label("параметры");
+                    ui.weak("задаются в JSON");
+                    ui.end_row();
+                }
             }
             number_row(ui, "at x", &mut editor.at[0]);
             number_row(ui, "at y", &mut editor.at[1]);
@@ -5865,6 +5884,9 @@ fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::Loft { .. } => "◫",
         FeatureKind::Sweep { .. } => "⤳",
         FeatureKind::Coil { .. } => "◎",
+        FeatureKind::Scale { .. } => "⤢",
+        FeatureKind::Split { .. } => "✂",
+        FeatureKind::Offset { .. } => "⇲",
     }
 }
 
@@ -6037,6 +6059,37 @@ fn feature_params(feature: &Feature) -> String {
             ),
             Some(*mode),
         ),
+        FeatureKind::Scale { factor, center } => (
+            match center {
+                Some(center) => format!(
+                    "×{factor:.2} @ ({:.2}, {:.2}, {:.2})",
+                    center[0], center[1], center[2]
+                ),
+                None => format!("×{factor:.2}, центр габарита"),
+            },
+            None,
+        ),
+        FeatureKind::Split {
+            point,
+            normal,
+            keep,
+        } => (
+            format!(
+                "точка ({:.1}, {:.1}, {:.1}), нормаль ({:.1}, {:.1}, {:.1}), {}",
+                point[0],
+                point[1],
+                point[2],
+                normal[0],
+                normal[1],
+                normal[2],
+                match keep {
+                    crate::part::SplitKeep::Positive => "positive",
+                    crate::part::SplitKeep::Negative => "negative",
+                }
+            ),
+            None,
+        ),
+        FeatureKind::Offset { distance } => (format!("distance={distance:.2}"), None),
     };
     let Some(mode) = mode else {
         return params;

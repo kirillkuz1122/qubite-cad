@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "split_half",
+  "units": "mm",
+  "features": [
+    {"type": "box", "mode": "add", "name": "body", "size": [20, 20, 20], "at": [0, 0, 0]},
+    {"type": "split", "name": "half", "point": [0, 0, 0], "normal": [0, 0, 1], "keep": "positive"}
+  ]
+}

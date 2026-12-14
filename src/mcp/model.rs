@@ -1049,6 +1049,58 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 );
             }
         }
+        "scale" => {
+            positive_number(obj, "factor", BASE)?;
+            if obj.contains_key("center") && !obj["center"].is_null() {
+                number_array::<3>(obj, "center", BASE)?;
+            }
+        }
+        "split" => {
+            if obj.contains_key("point") && !obj["point"].is_null() {
+                number_array::<3>(obj, "point", BASE)?;
+            }
+            let normal = number_array::<3>(obj, "normal", BASE)?;
+            let magnitude =
+                (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+            if magnitude <= 1.0e-12 {
+                return Err(
+                    ToolError::new(E_ARG, "normal: вектор нормали не должен быть нулевым")
+                        .with_path(format!("{BASE}/normal")),
+                );
+            }
+            if !matches!(
+                obj.get("keep").and_then(Value::as_str),
+                Some("positive" | "negative")
+            ) {
+                return Err(
+                    ToolError::new(E_ARG, "keep: ожидается positive или negative")
+                        .with_path(format!("{BASE}/keep")),
+                );
+            }
+        }
+        "offset" => {
+            let Some(raw) = obj.get("distance") else {
+                return Err(ToolError::new(E_ARG, "поле distance обязательно")
+                    .with_path(format!("{BASE}/distance")));
+            };
+            let Some(distance) = finite_number(raw) else {
+                return Err(ToolError::new(E_ARG, "distance: ожидается конечное число")
+                    .with_path(format!("{BASE}/distance")));
+            };
+            if distance == 0.0 {
+                return Err(
+                    ToolError::new(E_ARG, "distance: смещение должно быть ненулевым")
+                        .with_path(format!("{BASE}/distance")),
+                );
+            }
+            if distance.abs() > MAX_COORD {
+                return Err(ToolError::new(
+                    E_LIMIT,
+                    format!("distance: значение {distance} выходит за предел ±{MAX_COORD} мм"),
+                )
+                .with_path(format!("{BASE}/distance")));
+            }
+        }
         "step" => {
             let Some(path) = obj.get("path") else {
                 return Err(ToolError::new(E_ARG, "поле path обязательно")
@@ -1156,8 +1208,9 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 E_SCHEMA,
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
-                     extrude, sketch_extrude, revolve, loft, sweep, coil, step, fillet_all, \
-                     chamfer_all, hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror"
+                     extrude, sketch_extrude, revolve, loft, sweep, coil, scale, split, offset, \
+                     step, fillet_all, chamfer_all, hole, shell, fillet_edges, chamfer_edges, \
+                     linear_pattern, mirror"
                 ),
             )
             .with_path(format!("{BASE}/type")));
@@ -1192,6 +1245,9 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::Loft { .. } => "loft",
         FeatureKind::Sweep { .. } => "sweep",
         FeatureKind::Coil { .. } => "coil",
+        FeatureKind::Scale { .. } => "scale",
+        FeatureKind::Split { .. } => "split",
+        FeatureKind::Offset { .. } => "offset",
         FeatureKind::Step { .. } => "step",
         FeatureKind::FilletAll { .. } => "fillet_all",
         FeatureKind::ChamferAll { .. } => "chamfer_all",
@@ -1225,7 +1281,10 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::FilletEdges { .. }
         | FeatureKind::ChamferEdges { .. }
         | FeatureKind::LinearPattern { .. }
-        | FeatureKind::Mirror { .. } => None,
+        | FeatureKind::Mirror { .. }
+        | FeatureKind::Scale { .. }
+        | FeatureKind::Split { .. }
+        | FeatureKind::Offset { .. } => None,
     }
 }
 
@@ -1390,6 +1449,24 @@ pub fn feature_summary(feature: &Feature) -> String {
         FeatureKind::Mirror { of, plane, offset } => {
             format!("mirror of=#{of} {plane} off={}", num(*offset))
         }
+        FeatureKind::Scale { factor, center } => match center {
+            Some(center) => format!("scale ×{} @ {}", num(*factor), vec3_text(*center)),
+            None => format!("scale ×{}", num(*factor)),
+        },
+        FeatureKind::Split {
+            point,
+            normal,
+            keep,
+        } => format!(
+            "split {} {} keep={}",
+            vec3_text(*point),
+            vec3_text(*normal),
+            match keep {
+                qubite_cad::part::SplitKeep::Positive => "positive",
+                qubite_cad::part::SplitKeep::Negative => "negative",
+            }
+        ),
+        FeatureKind::Offset { distance } => format!("offset {}", num(*distance)),
     };
     match feature.name.as_deref().filter(|n| !n.is_empty()) {
         Some(name) => format!("{name}: {body}"),

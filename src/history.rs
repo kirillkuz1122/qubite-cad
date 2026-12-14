@@ -463,6 +463,16 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
             handedness: crate::part::Handedness::Right,
             mode: Mode::Add,
         },
+        "scale" => FeatureKind::Scale {
+            factor: 2.0,
+            center: None,
+        },
+        "split" => FeatureKind::Split {
+            point: at,
+            normal: [0.0, 0.0, 1.0],
+            keep: crate::part::SplitKeep::Positive,
+        },
+        "offset" => FeatureKind::Offset { distance: 1.0 },
         "fillet_all" => FeatureKind::FilletAll { radius: 1.0 },
         "chamfer_all" => FeatureKind::ChamferAll { distance: 1.0 },
         "hole" => FeatureKind::Hole {
@@ -508,8 +518,8 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
         other => {
             return Err(CadError::InvalidParameter(format!(
                 "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, \
-                 loft, sweep, coil, step, fillet_all, chamfer_all, hole, shell, fillet_edges, \
-                 chamfer_edges, linear_pattern, mirror)"
+                 loft, sweep, coil, scale, split, offset, step, fillet_all, chamfer_all, hole, \
+                 shell, fillet_edges, chamfer_edges, linear_pattern, mirror)"
             )));
         }
     };

@@ -67,10 +67,11 @@ mcp_servers:
 | `get_example` | JSON примера (опционально сразу открыть) |
 
 Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`,
-`revolve`, `loft`, `sweep`, `coil`, `step`, `hole`, `shell`, `fillet_all`, `chamfer_all`,
-`fillet_edges`, `chamfer_edges`, `linear_pattern`, `mirror` (19 типов).
+`revolve`, `loft`, `sweep`, `coil`, `scale`, `split`, `offset`, `step`, `hole`, `shell`, `fillet_all`,
+`chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`, `mirror` (22 типа).
 Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`) и `coil`
-(`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) описаны в `docs/USAGE.md` §4.5.
+(`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) описаны в `docs/USAGE.md` §4.5;
+`scale` (`factor`, `center?`), `split` (`point`, `normal`, `keep`) и `offset` (`distance`) — в §4.6.
 
 ## Пример сессии
 
