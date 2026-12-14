@@ -297,7 +297,7 @@ impl Sketch {
         }
 
         let residual = max_abs(&f) * sys.scale;
-        if !(residual <= RESIDUAL_TOL) {
+        if residual.is_nan() || residual > RESIDUAL_TOL {
             return Err(CadError::SketchUnsatisfied(format!(
                 "остаток {residual:.3e} мм после {iterations} итераций (допуск {RESIDUAL_TOL:.0e} мм)"
             )));
@@ -500,8 +500,7 @@ fn jacobian(sys: &System, x: &[f64]) -> Vec<f64> {
 fn normal_equations(jac: &[f64], f: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut grad = vec![0.0; n];
     let mut normal = vec![0.0; n * n];
-    for row in 0..m {
-        let fr = f[row];
+    for (row, &fr) in f.iter().enumerate().take(m) {
         let base = row * n;
         for i in 0..n {
             let ji = jac[base + i];
@@ -533,7 +532,7 @@ fn cholesky_solve(a: &mut [f64], n: usize, b: &mut [f64]) -> bool {
                 sum -= a[i * n + k] * a[j * n + k];
             }
             if i == j {
-                if !(sum > 0.0) || !sum.is_finite() {
+                if sum.is_nan() || sum <= 0.0 || !sum.is_finite() {
                     return false;
                 }
                 a[i * n + j] = sum.sqrt();

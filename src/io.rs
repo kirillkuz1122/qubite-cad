@@ -110,13 +110,11 @@ fn map_write_error(err: cadrum::Error, path: &Path) -> CadError {
 
 /// Создаёт родительские директории для `path`, если их ещё нет.
 fn ensure_parent_dir(path: &Path) -> Result<(), CadError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| CadError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|source| CadError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
     }
     Ok(())
 }
