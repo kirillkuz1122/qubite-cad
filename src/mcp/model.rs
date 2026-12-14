@@ -347,6 +347,112 @@ fn optional_segments(obj: &Map<String, Value>, base: &str) -> Result<(), ToolErr
     Ok(())
 }
 
+fn optional_number(obj: &Map<String, Value>, key: &str, base: &str) -> Result<(), ToolError> {
+    let Some(raw) = obj.get(key) else {
+        return Ok(());
+    };
+    let path = format!("{base}/{key}");
+    let Some(num) = finite_number(raw) else {
+        return Err(
+            ToolError::new(E_ARG, format!("{key}: ожидается конечное число")).with_path(path),
+        );
+    };
+    if num.abs() > MAX_COORD {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!("{key}: значение {num} выходит за предел ±{MAX_COORD} мм"),
+        )
+        .with_path(path));
+    }
+    Ok(())
+}
+
+fn required_uint(obj: &Map<String, Value>, key: &str, base: &str) -> Result<u64, ToolError> {
+    let path = format!("{base}/{key}");
+    let Some(raw) = obj.get(key) else {
+        return Err(ToolError::new(E_ARG, format!("поле {key} обязательно")).with_path(path));
+    };
+    raw.as_u64().ok_or_else(|| {
+        ToolError::new(
+            E_ARG,
+            format!("{key}: ожидается целое неотрицательное число"),
+        )
+        .with_path(path)
+    })
+}
+
+fn optional_uint(
+    obj: &Map<String, Value>,
+    key: &str,
+    base: &str,
+) -> Result<Option<u64>, ToolError> {
+    let Some(raw) = obj.get(key) else {
+        return Ok(None);
+    };
+    let Some(value) = raw.as_u64() else {
+        return Err(ToolError::new(
+            E_ARG,
+            format!("{key}: ожидается целое неотрицательное число"),
+        )
+        .with_path(format!("{base}/{key}")));
+    };
+    Ok(Some(value))
+}
+
+fn validate_edges_selector(obj: &Map<String, Value>, base: &str) -> Result<(), ToolError> {
+    let path = format!("{base}/edges");
+    let Some(raw) = obj.get("edges") else {
+        return Err(ToolError::new(E_ARG, "поле edges обязательно").with_path(path));
+    };
+    let Some(selector) = raw.as_object() else {
+        return Err(ToolError::new(E_ARG, "edges: ожидается объект-селектор").with_path(path));
+    };
+    if let Some(indices) = selector.get("indices") {
+        let Some(array) = indices.as_array() else {
+            return Err(
+                ToolError::new(E_ARG, "edges.indices: ожидается массив индексов")
+                    .with_path(format!("{path}/indices")),
+            );
+        };
+        if array.is_empty() {
+            return Err(
+                ToolError::new(E_ARG, "edges.indices: список не должен быть пустым")
+                    .with_path(format!("{path}/indices")),
+            );
+        }
+        for (index, item) in array.iter().enumerate() {
+            if item.as_u64().is_none() {
+                return Err(ToolError::new(
+                    E_ARG,
+                    format!("edges.indices[{index}]: ожидается целое неотрицательное число"),
+                )
+                .with_path(format!("{path}/indices/{index}")));
+            }
+        }
+        return Ok(());
+    }
+    if selector.contains_key("at") {
+        number_array::<3>(selector, "at", &path)?;
+        if selector.contains_key("tol") {
+            positive_number(selector, "tol", &path)?;
+        }
+        return Ok(());
+    }
+    if selector.contains_key("dir") {
+        number_array::<3>(selector, "dir", &path)?;
+        if selector.contains_key("tol") {
+            positive_number(selector, "tol", &path)?;
+        }
+        return Ok(());
+    }
+    Err(ToolError::new(
+        E_ARG,
+        "edges: ожидается {\"indices\": [...]}, {\"at\": [x, y, z], \"tol\": ...} \
+         или {\"dir\": [dx, dy, dz], \"tol\": ...}",
+    )
+    .with_path(path))
+}
+
 fn validate_points2(value: &Value, base: &str, min: usize, max: usize) -> Result<usize, ToolError> {
     let Some(array) = value.as_array() else {
         return Err(ToolError::new(E_SCHEMA, "points: ожидается массив точек").with_path(base));
@@ -606,6 +712,19 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                     .with_path(format!("{BASE}/profile")));
             };
             validate_profile(profile, &format!("{BASE}/profile"))?;
+            if let Some(plane) = obj.get("on_plane") {
+                let valid = matches!(plane.as_str(), Some("xy" | "xz" | "yz"));
+                if !valid {
+                    return Err(ToolError::new(E_ARG, "on_plane: допустимо xy, xz или yz")
+                        .with_path(format!("{BASE}/on_plane")));
+                }
+            }
+            if let Some(symmetric) = obj.get("symmetric")
+                && !symmetric.is_boolean()
+            {
+                return Err(ToolError::new(E_ARG, "symmetric: ожидается true или false")
+                    .with_path(format!("{BASE}/symmetric")));
+            }
         }
         "sketch_extrude" => {
             positive_number(obj, "height", BASE)?;
@@ -645,12 +764,74 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
         "chamfer_all" => {
             positive_number(obj, "distance", BASE)?;
         }
+        "hole" => {
+            positive_number(obj, "radius", BASE)?;
+            optional_at(obj, BASE)?;
+            if let Some(depth) = obj.get("depth")
+                && !depth.is_null()
+            {
+                let Some(num) = finite_number(depth) else {
+                    return Err(ToolError::new(E_ARG, "depth: ожидается число или null")
+                        .with_path(format!("{BASE}/depth")));
+                };
+                if num <= 0.0 || num > MAX_COORD {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!(
+                            "depth: ожидается положительное число до {MAX_COORD}, получено {num}"
+                        ),
+                    )
+                    .with_path(format!("{BASE}/depth")));
+                }
+            }
+        }
+        "shell" => {
+            positive_number(obj, "thickness", BASE)?;
+            if let Some(open_top) = obj.get("open_top")
+                && !open_top.is_boolean()
+            {
+                return Err(ToolError::new(E_ARG, "open_top: ожидается true или false")
+                    .with_path(format!("{BASE}/open_top")));
+            }
+        }
+        "fillet_edges" => {
+            positive_number(obj, "radius", BASE)?;
+            validate_edges_selector(obj, BASE)?;
+        }
+        "chamfer_edges" => {
+            positive_number(obj, "distance", BASE)?;
+            validate_edges_selector(obj, BASE)?;
+        }
+        "linear_pattern" => {
+            required_uint(obj, "of", BASE)?;
+            optional_number(obj, "dx", BASE)?;
+            optional_number(obj, "dy", BASE)?;
+            optional_number(obj, "dz", BASE)?;
+            if let Some(count) = optional_uint(obj, "count", BASE)?
+                && count == 0
+            {
+                return Err(ToolError::new(E_ARG, "count: ожидается не меньше 1")
+                    .with_path(format!("{BASE}/count")));
+            }
+        }
+        "mirror" => {
+            required_uint(obj, "of", BASE)?;
+            if let Some(plane) = obj.get("plane") {
+                let valid = matches!(plane.as_str(), Some("xy" | "xz" | "yz"));
+                if !valid {
+                    return Err(ToolError::new(E_ARG, "plane: допустимо yz, xz или xy")
+                        .with_path(format!("{BASE}/plane")));
+                }
+            }
+            optional_number(obj, "offset", BASE)?;
+        }
         other => {
             return Err(ToolError::new(
                 E_SCHEMA,
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
-                     extrude, sketch_extrude, revolve, fillet_all, chamfer_all"
+                     extrude, sketch_extrude, revolve, fillet_all, chamfer_all, hole, shell, \
+                     fillet_edges, chamfer_edges, linear_pattern, mirror"
                 ),
             )
             .with_path(format!("{BASE}/type")));
@@ -688,10 +869,16 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::Revolve { .. } => "revolve",
         FeatureKind::FilletAll { .. } => "fillet_all",
         FeatureKind::ChamferAll { .. } => "chamfer_all",
+        FeatureKind::Hole { .. } => "hole",
+        FeatureKind::Shell { .. } => "shell",
+        FeatureKind::FilletEdges { .. } => "fillet_edges",
+        FeatureKind::ChamferEdges { .. } => "chamfer_edges",
+        FeatureKind::LinearPattern { .. } => "linear_pattern",
+        FeatureKind::Mirror { .. } => "mirror",
     }
 }
 
-/// Режим фичи (у `fillet_all`/`chamfer_all` его нет).
+/// Режим фичи (у операций над телом и паттернов его нет).
 pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
     match &feature.kind {
         FeatureKind::Box { mode, .. }
@@ -700,8 +887,15 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::Cone { mode, .. }
         | FeatureKind::Extrude { mode, .. }
         | FeatureKind::SketchExtrude { mode, .. }
-        | FeatureKind::Revolve { mode, .. } => Some(mode_name(*mode)),
-        FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => None,
+        | FeatureKind::Revolve { mode, .. }
+        | FeatureKind::Hole { mode, .. } => Some(mode_name(*mode)),
+        FeatureKind::FilletAll { .. }
+        | FeatureKind::ChamferAll { .. }
+        | FeatureKind::Shell { .. }
+        | FeatureKind::FilletEdges { .. }
+        | FeatureKind::ChamferEdges { .. }
+        | FeatureKind::LinearPattern { .. }
+        | FeatureKind::Mirror { .. } => None,
     }
 }
 
@@ -788,6 +982,48 @@ pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
         ),
         FeatureKind::FilletAll { radius } => format!("fillet_all r={}", num(*radius)),
         FeatureKind::ChamferAll { distance } => format!("chamfer_all d={}", num(*distance)),
+        FeatureKind::Hole {
+            radius, depth, at, ..
+        } => format!(
+            "hole r={} {} @ {}",
+            num(*radius),
+            depth
+                .map(|depth| format!("h={}", num(depth)))
+                .unwrap_or_else(|| "насквозь".to_string()),
+            vec3_text(*at)
+        ),
+        FeatureKind::Shell {
+            thickness,
+            open_top,
+            ..
+        } => format!(
+            "shell t={}{}",
+            num(*thickness),
+            if *open_top {
+                " (открыт верх)"
+            } else {
+                " (замкнута)"
+            }
+        ),
+        FeatureKind::FilletEdges { radius, .. } => format!("fillet_edges r={}", num(*radius)),
+        FeatureKind::ChamferEdges { distance, .. } => {
+            format!("chamfer_edges d={}", num(*distance))
+        }
+        FeatureKind::LinearPattern {
+            of,
+            dx,
+            dy,
+            dz,
+            count,
+        } => format!(
+            "linear_pattern of=#{of} ×{count} шаг=({}, {}, {})",
+            num(*dx),
+            num(*dy),
+            num(*dz)
+        ),
+        FeatureKind::Mirror { of, plane, offset } => {
+            format!("mirror of=#{of} {plane} off={}", num(*offset))
+        }
     };
     match name.filter(|n| !n.is_empty()) {
         Some(name) => format!("{name}: {body}"),

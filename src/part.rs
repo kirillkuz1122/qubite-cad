@@ -58,6 +58,7 @@ use crate::boolean;
 use crate::error::CadError;
 use crate::fillet;
 use crate::kernel;
+use crate::shell;
 use crate::sketch::{Constraint, Sketch};
 
 /// Допуск булевых операций при вычислении детали.
@@ -99,6 +100,66 @@ fn enabled_default() -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_cut_mode() -> Mode {
+    Mode::Cut
+}
+
+fn default_at_tol() -> f64 {
+    1.0e-6
+}
+
+fn default_dir_tol() -> f64 {
+    0.05
+}
+
+fn default_pattern_count() -> u32 {
+    2
+}
+
+fn default_mirror_plane() -> String {
+    "yz".to_string()
+}
+
+/// Селектор рёбер тела для фич [`FeatureKind::FilletEdges`] и
+/// [`FeatureKind::ChamferEdges`].
+///
+/// JSON — один из вариантов (без тега `type`):
+/// - `{"indices": [0, 1]}` — рёбра по 0-based индексу в порядке
+///   `Solid::iter_edge()`;
+/// - `{"at": [x, y, z], "tol": 1.0}` — рёбра, середина или обе вершины которых
+///   лежат не дальше `tol` от точки (по умолчанию `tol = 1e-6`);
+/// - `{"dir": [dx, dy, dz], "tol": 0.05}` — рёбра, направление которых
+///   параллельно `dir` (допуск на синус угла, по умолчанию `0.05`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EdgeSelector {
+    /// Индексы рёбер (0-based в порядке `Solid::iter_edge()`).
+    Indices {
+        /// Список индексов рёбер.
+        indices: Vec<usize>,
+    },
+    /// Рёбра около точки.
+    At {
+        /// Точка, мм.
+        at: [f64; 3],
+        /// Допуск, мм.
+        #[serde(default = "default_at_tol")]
+        tol: f64,
+    },
+    /// Рёбра заданного направления.
+    Dir {
+        /// Направление (нормируется); противоположное направление тоже подходит.
+        dir: [f64; 3],
+        /// Допуск на синус угла между направлениями.
+        #[serde(default = "default_dir_tol")]
+        tol: f64,
+    },
 }
 
 /// Способ применения фичи к накопленному телу.
@@ -267,17 +328,29 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: Mode,
     },
-    /// Выдавливание 2D-профиля вдоль `+Z` на высоту `height`.
+    /// Выдавливание 2D-профиля вдоль нормали плоскости профиля на высоту `height`.
     ///
-    /// Профиль собирается в плоскости `z = at[2]`, затем сдвигается в
-    /// `(at[0], at[1])`: вершины `points` — координаты относительно этого
-    /// начала. Ось выдавливания всегда `+Z`.
+    /// Профиль собирается в локальной плоскости `XY` (`z = 0`), затем
+    /// поворачивается на выбранную плоскость (`on_plane`) и сдвигается на `at`
+    /// в мировых координатах:
+    /// - `"xy"` (по умолчанию) — `(u, v, 0)`, выдавливание вдоль `+Z`;
+    /// - `"xz"` — `(u, 0, v)`, выдавливание вдоль `-Y` (правая тройка: нормаль `−Y`);
+    /// - `"yz"` — `(0, u, v)`, выдавливание вдоль `+X` (нормаль `+X`).
+    ///
+    /// `symmetric = true` — выдавливание от `-height/2` до `+height/2` вдоль
+    /// нормали плоскости (один `Solid::extrude`, без булевых).
     Extrude {
         /// Контур выдавливания.
         profile: Profile,
         /// Высота выдавливания, мм (> 0).
         height: f64,
-        /// Начало координат профиля.
+        /// Симметричное выдавливание от `-height/2` до `+height/2`.
+        #[serde(default)]
+        symmetric: bool,
+        /// Плоскость профиля: `"xy"` (по умолчанию), `"xz"` или `"yz"`.
+        #[serde(default)]
+        on_plane: Option<String>,
+        /// Мировой сдвиг профиля после посадки на плоскость.
         #[serde(default)]
         at: [f64; 3],
         /// Режим применения.
@@ -329,6 +402,83 @@ pub enum FeatureKind {
         /// Расстояние фаски, мм (> 0).
         distance: f64,
     },
+    /// Отверстие по оси `Z`: цилиндр радиуса `radius` вычитается из тела.
+    ///
+    /// Отверстие начинается в `at` и идёт вниз по `-Z`:
+    /// - `depth: Some(d)` — глухое, от `at[2]` до `at[2] - d`;
+    /// - `depth: None` — насквозь: цилиндр охватывает весь габарит тела по `Z`
+    ///   с запасом 1 мм сверху и снизу (требует уже построенного тела).
+    Hole {
+        /// Радиус отверстия, мм (> 0).
+        radius: f64,
+        /// Глубина; `None` — насквозь.
+        #[serde(default)]
+        depth: Option<f64>,
+        /// Центр отверстия: `(x, y)` и начало отсчёта глубины `z`.
+        #[serde(default)]
+        at: [f64; 3],
+        /// Режим применения; по умолчанию `cut`.
+        #[serde(default = "default_cut_mode")]
+        mode: Mode,
+    },
+    /// Тонкостенная оболочка текущего тела; не имеет `mode`.
+    ///
+    /// Стенка толщиной `thickness` растёт внутрь тела (`Solid::shell(-t, …)`).
+    /// При `open_top = true` (по умолчанию) снимается верхняя грань с внешней
+    /// нормалью `+Z`; при `open_top = false` получается замкнутая полость.
+    Shell {
+        /// Толщина стенки, мм (> 0).
+        thickness: f64,
+        /// Открыть верхнюю грань (нормаль `+Z`).
+        #[serde(default = "default_true")]
+        open_top: bool,
+    },
+    /// Скругление выбранных рёбер текущего тела; не имеет `mode`.
+    FilletEdges {
+        /// Радиус скругления, мм (> 0).
+        radius: f64,
+        /// Какие рёбра скруглять.
+        edges: EdgeSelector,
+    },
+    /// Фаска на выбранных рёбрах текущего тела; не имеет `mode`.
+    ChamferEdges {
+        /// Расстояние фаски, мм (> 0).
+        distance: f64,
+        /// Какие рёбра снимать.
+        edges: EdgeSelector,
+    },
+    /// Линейный массив фичи `of`: повторяет инструмент со сдвигом
+    /// `k * (dx, dy, dz)` для `k = 1..count - 1` и применяет его к телу в том
+    /// же режиме, что и исходная фича.
+    LinearPattern {
+        /// 0-based индекс предыдущей фичи-источника (`0 <= of < index`).
+        of: usize,
+        /// Шаг по `X`, мм.
+        #[serde(default)]
+        dx: f64,
+        /// Шаг по `Y`, мм.
+        #[serde(default)]
+        dy: f64,
+        /// Шаг по `Z`, мм.
+        #[serde(default)]
+        dz: f64,
+        /// Общее число вхождений, включая исходное (>= 1).
+        #[serde(default = "default_pattern_count")]
+        count: u32,
+    },
+    /// Зеркальная копия инструмента фичи `of` относительно плоскости
+    /// (`"yz"`, `"xz"` или `"xy"`), применённая в том же режиме; не имеет `mode`.
+    Mirror {
+        /// 0-based индекс предыдущей фичи-источника (`0 <= of < index`).
+        of: usize,
+        /// Плоскость зеркала: `"yz"` (`x = offset`), `"xz"` (`y = offset`),
+        /// `"xy"` (`z = offset`).
+        #[serde(default = "default_mirror_plane")]
+        plane: String,
+        /// Смещение плоскости вдоль её нормали, мм.
+        #[serde(default)]
+        offset: f64,
+    },
 }
 
 impl FeatureKind {
@@ -336,7 +486,13 @@ impl FeatureKind {
     pub fn is_body_operation(&self) -> bool {
         matches!(
             self,
-            FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. }
+            FeatureKind::FilletAll { .. }
+                | FeatureKind::ChamferAll { .. }
+                | FeatureKind::Shell { .. }
+                | FeatureKind::FilletEdges { .. }
+                | FeatureKind::ChamferEdges { .. }
+                | FeatureKind::LinearPattern { .. }
+                | FeatureKind::Mirror { .. }
         )
     }
 
@@ -352,6 +508,12 @@ impl FeatureKind {
             FeatureKind::Revolve { .. } => "revolve",
             FeatureKind::FilletAll { .. } => "fillet_all",
             FeatureKind::ChamferAll { .. } => "chamfer_all",
+            FeatureKind::Hole { .. } => "hole",
+            FeatureKind::Shell { .. } => "shell",
+            FeatureKind::FilletEdges { .. } => "fillet_edges",
+            FeatureKind::ChamferEdges { .. } => "chamfer_edges",
+            FeatureKind::LinearPattern { .. } => "linear_pattern",
+            FeatureKind::Mirror { .. } => "mirror",
         }
     }
 
@@ -367,13 +529,25 @@ impl FeatureKind {
             FeatureKind::Revolve { .. } => "Revolve",
             FeatureKind::FilletAll { .. } => "Fillet",
             FeatureKind::ChamferAll { .. } => "Chamfer",
+            FeatureKind::Hole { .. } => "Hole",
+            FeatureKind::Shell { .. } => "Shell",
+            FeatureKind::FilletEdges { .. } => "FilletEdges",
+            FeatureKind::ChamferEdges { .. } => "ChamferEdges",
+            FeatureKind::LinearPattern { .. } => "LinearPattern",
+            FeatureKind::Mirror { .. } => "Mirror",
         }
     }
 
-    /// Режим применения у примитивов; у операций над телом — `None`.
+    /// Режим применения у примитивов и отверстия; у операций над телом — `None`.
     pub fn mode(&self) -> Option<Mode> {
         match self {
-            FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => None,
+            FeatureKind::FilletAll { .. }
+            | FeatureKind::ChamferAll { .. }
+            | FeatureKind::Shell { .. }
+            | FeatureKind::FilletEdges { .. }
+            | FeatureKind::ChamferEdges { .. }
+            | FeatureKind::LinearPattern { .. }
+            | FeatureKind::Mirror { .. } => None,
             kind => kind.mode_field(),
         }
     }
@@ -386,7 +560,8 @@ impl FeatureKind {
             | FeatureKind::Cone { mode, .. }
             | FeatureKind::Extrude { mode, .. }
             | FeatureKind::SketchExtrude { mode, .. }
-            | FeatureKind::Revolve { mode, .. } => *mode,
+            | FeatureKind::Revolve { mode, .. }
+            | FeatureKind::Hole { mode, .. } => *mode,
             _ => return None,
         })
     }
@@ -449,7 +624,12 @@ impl Feature {
     /// - `Cylinder`/`Cone`/`Sphere`: `radius` (`r`), `height` (`h`), `at_*`;
     /// - `Extrude`/`SketchExtrude`: `height`, `at_*`;
     /// - `Revolve`: `angle_deg` (`a`), `at_*`;
-    /// - `FilletAll`: `radius`; `ChamferAll`: `distance`.
+    /// - `FilletAll`: `radius`; `ChamferAll`: `distance`;
+    /// - `Hole`: `radius` (`r`), `depth` (`d`), `at_*`;
+    /// - `Shell`: `thickness` (`t`);
+    /// - `FilletEdges`: `radius`; `ChamferEdges`: `distance`;
+    /// - `LinearPattern`: `of`, `dx`, `dy`, `dz`, `count`;
+    /// - `Mirror`: `of`, `offset`.
     pub fn set_param(&mut self, key: &str, value: f64) -> Result<(), CadError> {
         if !value.is_finite() {
             return Err(CadError::InvalidParameter(format!(
@@ -530,6 +710,83 @@ impl Feature {
                     false
                 }
             }
+            FeatureKind::Hole {
+                radius, depth, at, ..
+            } => match key.as_str() {
+                "radius" | "r" => {
+                    *radius = value;
+                    true
+                }
+                "depth" | "d" => {
+                    *depth = Some(value);
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
+            FeatureKind::Shell { thickness, .. } => {
+                if matches!(key.as_str(), "thickness" | "t") {
+                    *thickness = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            FeatureKind::FilletEdges { radius, .. } => {
+                if matches!(key.as_str(), "radius" | "r") {
+                    *radius = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            FeatureKind::ChamferEdges { distance, .. } => {
+                if matches!(key.as_str(), "distance" | "d") {
+                    *distance = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            FeatureKind::LinearPattern {
+                of,
+                dx,
+                dy,
+                dz,
+                count,
+            } => match key.as_str() {
+                "of" => {
+                    *of = value.max(0.0).round() as usize;
+                    true
+                }
+                "dx" => {
+                    *dx = value;
+                    true
+                }
+                "dy" => {
+                    *dy = value;
+                    true
+                }
+                "dz" => {
+                    *dz = value;
+                    true
+                }
+                "count" => {
+                    *count = value.max(0.0).round() as u32;
+                    true
+                }
+                _ => false,
+            },
+            FeatureKind::Mirror { of, offset, .. } => match key.as_str() {
+                "of" => {
+                    *of = value.max(0.0).round() as usize;
+                    true
+                }
+                "offset" => {
+                    *offset = value;
+                    true
+                }
+                _ => false,
+            },
         };
         if matched {
             Ok(())
@@ -550,8 +807,15 @@ impl Feature {
             | FeatureKind::Cone { mode: current, .. }
             | FeatureKind::Extrude { mode: current, .. }
             | FeatureKind::SketchExtrude { mode: current, .. }
-            | FeatureKind::Revolve { mode: current, .. } => *current = mode,
-            FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => {}
+            | FeatureKind::Revolve { mode: current, .. }
+            | FeatureKind::Hole { mode: current, .. } => *current = mode,
+            FeatureKind::FilletAll { .. }
+            | FeatureKind::ChamferAll { .. }
+            | FeatureKind::Shell { .. }
+            | FeatureKind::FilletEdges { .. }
+            | FeatureKind::ChamferEdges { .. }
+            | FeatureKind::LinearPattern { .. }
+            | FeatureKind::Mirror { .. } => {}
         }
     }
 }
@@ -715,7 +979,7 @@ impl Part {
                 continue;
             }
             let is_first = solid.is_none();
-            match apply_kind(solid.as_ref(), feature) {
+            match apply_kind(solid.as_ref(), &self.features, i) {
                 Ok(next) => solid = Some(next),
                 Err(err) => {
                     error = Some(err);
@@ -767,7 +1031,7 @@ impl Part {
                 statuses[i] = FeatureStatus::Disabled;
                 continue;
             }
-            match apply_kind(solid.as_ref(), feature) {
+            match apply_kind(solid.as_ref(), &self.features, i) {
                 Ok(next) => {
                     solid = Some(next);
                     last_applied = Some(i);
@@ -890,25 +1154,56 @@ fn format_error_at(position: usize, feature: &Feature, err: &CadError) -> String
     )
 }
 
-/// Применяет одну фичу к накопленному телу (или строит первое тело).
+/// Применяет одну фичу по индексу `index` к накопленному телу (или строит
+/// первое тело). `features` нужен фичам `linear_pattern`/`mirror`, которые
+/// ссылаются на предыдущую фичу по индексу `of`.
 ///
 /// Если `solid` пуст и фича — примитив не режима `add` или операция над
 /// телом, возвращается `InvalidParameter` (деталь не из чего строить).
-fn apply_kind(solid: Option<&Solid>, feature: &Feature) -> Result<Solid, CadError> {
-    let kind = &feature.kind;
-    if kind.is_body_operation() {
-        return match kind {
-            FeatureKind::FilletAll { radius } => {
-                fillet::fillet_all_edges(solid_as_body(solid)?, *radius)
-            }
-            FeatureKind::ChamferAll { distance } => {
-                fillet::chamfer_all_edges(solid_as_body(solid)?, *distance)
-            }
-            _ => unreachable!(),
-        };
+fn apply_kind(
+    solid: Option<&Solid>,
+    features: &[Feature],
+    index: usize,
+) -> Result<Solid, CadError> {
+    let kind = &features[index].kind;
+    match kind {
+        FeatureKind::FilletAll { radius } => {
+            fillet::fillet_all_edges(solid_as_body(solid)?, *radius)
+        }
+        FeatureKind::ChamferAll { distance } => {
+            fillet::chamfer_all_edges(solid_as_body(solid)?, *distance)
+        }
+        FeatureKind::Shell {
+            thickness,
+            open_top,
+        } => shell::shell_solid(solid_as_body(solid)?, *thickness, *open_top),
+        FeatureKind::FilletEdges { radius, edges } => {
+            fillet::fillet_selected_edges(solid_as_body(solid)?, *radius, edges)
+        }
+        FeatureKind::ChamferEdges { distance, edges } => {
+            fillet::chamfer_selected_edges(solid_as_body(solid)?, *distance, edges)
+        }
+        FeatureKind::LinearPattern { .. } => apply_pattern(solid, features, index),
+        FeatureKind::Mirror { .. } => apply_mirror(solid, features, index),
+        FeatureKind::Hole {
+            radius,
+            depth,
+            at,
+            mode,
+        } => {
+            let tool = build_hole(*radius, *depth, *at, solid)?;
+            apply_tool(solid, *mode, tool)
+        }
+        _ => {
+            let (mode, tool) = build_feature(kind)?;
+            apply_tool(solid, mode, tool)
+        }
     }
+}
 
-    let (mode, tool) = build_feature(kind)?;
+/// Применяет готовый инструмент к телу в режиме `mode` (или делает его первым
+/// телом детали).
+fn apply_tool(solid: Option<&Solid>, mode: Mode, tool: Solid) -> Result<Solid, CadError> {
     match solid {
         None => {
             if mode != Mode::Add {
@@ -919,20 +1214,166 @@ fn apply_kind(solid: Option<&Solid>, feature: &Feature) -> Result<Solid, CadErro
             }
             Ok(tool)
         }
-        Some(body) => match mode {
-            Mode::Add => boolean::union(body, &tool, BOOLEAN_TOL),
-            Mode::Cut => boolean::difference(body, &tool, BOOLEAN_TOL),
-            Mode::Intersect => boolean::intersection(body, &tool, BOOLEAN_TOL),
-        },
+        Some(body) => combine(body, mode, &tool),
     }
+}
+
+/// Применяет инструмент к телу булевой операцией по режиму.
+fn combine(body: &Solid, mode: Mode, tool: &Solid) -> Result<Solid, CadError> {
+    match mode {
+        Mode::Add => boolean::union(body, tool, BOOLEAN_TOL),
+        Mode::Cut => boolean::difference(body, tool, BOOLEAN_TOL),
+        Mode::Intersect => boolean::intersection(body, tool, BOOLEAN_TOL),
+    }
+}
+
+/// Строит инструмент-отверстие по оси `Z` (цилиндр, направленный вниз).
+///
+/// Для глухого отверстия (`depth = Some(d)`) цилиндр идёт от `at[2]` до
+/// `at[2] - d`; для сквозного (`None`) охватывает габарит тела по `Z` с
+/// запасом 1 мм сверху и снизу.
+fn build_hole(
+    radius: f64,
+    depth: Option<f64>,
+    at: [f64; 3],
+    body: Option<&Solid>,
+) -> Result<Solid, CadError> {
+    let radius = positive("radius", radius)?;
+    kernel::point(at)?;
+    let (z0, height) = match depth {
+        Some(depth) => {
+            let depth = positive("depth", depth)?;
+            (at[2] - depth, depth)
+        }
+        None => {
+            let solid = body.ok_or_else(|| {
+                CadError::InvalidParameter(
+                    "hole: сквозное отверстие (depth = null) требует уже построенного тела \
+                     для определения высоты"
+                        .to_string(),
+                )
+            })?;
+            let [min, max] = solid.bounding_box();
+            let margin = 1.0;
+            let z0 = min.z - margin;
+            (z0, (max.z + margin) - z0)
+        }
+    };
+    Ok(Solid::cylinder(radius, DVec3::Z * height).translate(DVec3::new(at[0], at[1], z0)))
+}
+
+/// Проверяет, что фича `of` — предыдущая и даёт инструмент (примитив или
+/// отверстие), пригодный для паттерна/зеркала.
+fn referenced_feature<'a>(
+    features: &'a [Feature],
+    index: usize,
+    of: usize,
+    feature_name: &str,
+) -> Result<(&'a FeatureKind, Mode), CadError> {
+    if of >= index {
+        return Err(CadError::InvalidParameter(format!(
+            "features[{index}].{feature_name}.of: индекс {of} должен указывать на предыдущую \
+             фичу (0 <= of < {index})"
+        )));
+    }
+    let referenced = &features[of].kind;
+    let mode = referenced.mode().ok_or_else(|| {
+        CadError::InvalidParameter(format!(
+            "features[{index}].{feature_name}.of: фича #{of} ({}) — операция над телом, её нельзя \
+             повторять; постройте паттерн/зеркало до неё",
+            referenced.type_name()
+        ))
+    })?;
+    Ok((referenced, mode))
+}
+
+/// Строит инструмент для фичи `kind`, которая может дать инструмент (в том
+/// числе сквозное отверстие — ему нужно тело для габарита).
+fn build_tool(kind: &FeatureKind, body: Option<&Solid>) -> Result<Solid, CadError> {
+    match kind {
+        FeatureKind::Hole {
+            radius, depth, at, ..
+        } => build_hole(*radius, *depth, *at, body),
+        _ => Ok(build_feature(kind)?.1),
+    }
+}
+
+/// Линейный массив: копии инструмента `of` со сдвигом `k * (dx, dy, dz)`.
+fn apply_pattern(
+    solid: Option<&Solid>,
+    features: &[Feature],
+    index: usize,
+) -> Result<Solid, CadError> {
+    let body = solid_as_body(solid)?;
+    let FeatureKind::LinearPattern {
+        of,
+        dx,
+        dy,
+        dz,
+        count,
+    } = &features[index].kind
+    else {
+        unreachable!("apply_pattern called for non-pattern feature");
+    };
+    let (referenced, mode) = referenced_feature(features, index, *of, "linear_pattern")?;
+    if *count == 0 {
+        return Err(CadError::InvalidParameter(
+            "count: ожидается не меньше 1".to_string(),
+        ));
+    }
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+        return Err(CadError::InvalidParameter(
+            "dx/dy/dz: ожидаются конечные числа".to_string(),
+        ));
+    }
+    let step = DVec3::new(*dx, *dy, *dz);
+    let mut current = body.clone();
+    for k in 1..*count {
+        let tool = build_tool(referenced, Some(&current))?;
+        let tool = tool.translate(step * k as f64);
+        current = combine(&current, mode, &tool)?;
+    }
+    Ok(current)
+}
+
+/// Зеркальная копия инструмента `of` относительно плоскости.
+fn apply_mirror(
+    solid: Option<&Solid>,
+    features: &[Feature],
+    index: usize,
+) -> Result<Solid, CadError> {
+    let body = solid_as_body(solid)?;
+    let FeatureKind::Mirror { of, plane, offset } = &features[index].kind else {
+        unreachable!("apply_mirror called for non-mirror feature");
+    };
+    let (referenced, mode) = referenced_feature(features, index, *of, "mirror")?;
+    if !offset.is_finite() {
+        return Err(CadError::InvalidParameter(format!(
+            "offset: ожидается конечное число, получено {offset}"
+        )));
+    }
+    let (origin, normal) = match plane.trim().to_ascii_lowercase().as_str() {
+        "yz" => (DVec3::new(*offset, 0.0, 0.0), DVec3::X),
+        "xz" => (DVec3::new(0.0, *offset, 0.0), DVec3::Y),
+        "xy" => (DVec3::new(0.0, 0.0, *offset), DVec3::Z),
+        other => {
+            return Err(CadError::InvalidParameter(format!(
+                "plane: ожидается \"yz\", \"xz\" или \"xy\", получено «{other}»"
+            )));
+        }
+    };
+    let tool = build_tool(referenced, Some(body))?;
+    let mirrored = tool.mirror(origin, normal);
+    combine(body, mode, &mirrored)
 }
 
 /// Тело для операции над телом; если его ещё нет — понятная ошибка.
 fn solid_as_body(solid: Option<&Solid>) -> Result<&Solid, CadError> {
     solid.ok_or_else(|| {
         CadError::InvalidParameter(
-            "скругление (fillet_all) и фаска (chamfer_all) применяются к уже \
-             построенному телу и не могут быть первой фичей"
+            "операция над телом (fillet_all, chamfer_all, shell, fillet_edges, \
+             chamfer_edges, linear_pattern, mirror) применяется к уже построенному \
+             телу и не может быть первой фичей"
                 .to_string(),
         )
     })
@@ -942,8 +1383,9 @@ fn solid_as_body(solid: Option<&Solid>) -> Result<&Solid, CadError> {
 ///
 /// Для примитивов строит инструмент (это проверяет radius/height/размеры/
 /// профиль), для операций над телом проверяет только положительность
-/// радиуса/расстояния (сама операция требует тела и проверяется при
-/// построении).
+/// радиуса/толщины и корректность селектора (сама операция требует тела и
+/// проверяется при построении). Ссылка `of` у паттерна/зеркала проверяется
+/// при построении, где известен индекс фичи.
 ///
 /// # Errors
 /// [`CadError::InvalidParameter`] — параметры фичи некорректны.
@@ -957,8 +1399,98 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
             positive("distance", *distance)?;
             Ok(())
         }
+        FeatureKind::Hole {
+            radius, depth, at, ..
+        } => {
+            positive("radius", *radius)?;
+            if let Some(depth) = depth {
+                positive("depth", *depth)?;
+            }
+            kernel::point(*at)?;
+            Ok(())
+        }
+        FeatureKind::Shell { thickness, .. } => {
+            positive("thickness", *thickness)?;
+            Ok(())
+        }
+        FeatureKind::FilletEdges { radius, edges } => {
+            positive("radius", *radius)?;
+            validate_edge_selector(edges)
+        }
+        FeatureKind::ChamferEdges { distance, edges } => {
+            positive("distance", *distance)?;
+            validate_edge_selector(edges)
+        }
+        FeatureKind::LinearPattern {
+            dx, dy, dz, count, ..
+        } => {
+            for (name, value) in [("dx", dx), ("dy", dy), ("dz", dz)] {
+                if !value.is_finite() {
+                    return Err(CadError::InvalidParameter(format!(
+                        "{name}: ожидается конечное число, получено {value}"
+                    )));
+                }
+            }
+            if *count == 0 {
+                return Err(CadError::InvalidParameter(
+                    "count: ожидается не меньше 1".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        FeatureKind::Mirror { plane, offset, .. } => {
+            if !matches!(
+                plane.trim().to_ascii_lowercase().as_str(),
+                "xy" | "xz" | "yz"
+            ) {
+                return Err(CadError::InvalidParameter(format!(
+                    "plane: ожидается \"yz\", \"xz\" или \"xy\", получено «{plane}»"
+                )));
+            }
+            if !offset.is_finite() {
+                return Err(CadError::InvalidParameter(format!(
+                    "offset: ожидается конечное число, получено {offset}"
+                )));
+            }
+            Ok(())
+        }
         _ => {
             let _ = build_feature(kind)?;
+            Ok(())
+        }
+    }
+}
+
+/// Проверяет структуру селектора рёбер (резолв против тела — при построении).
+fn validate_edge_selector(selector: &EdgeSelector) -> Result<(), CadError> {
+    match selector {
+        EdgeSelector::Indices { indices } => {
+            if indices.is_empty() {
+                return Err(CadError::InvalidParameter(
+                    "edges.indices: список индексов рёбер не должен быть пустым".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        EdgeSelector::At { at, tol } => {
+            for (axis, value) in ["x", "y", "z"].iter().zip(at.iter()) {
+                if !value.is_finite() {
+                    return Err(CadError::InvalidParameter(format!(
+                        "edges.at.{axis}: координата должна быть конечным числом, получено {value}"
+                    )));
+                }
+            }
+            positive("edges.tol", *tol)?;
+            Ok(())
+        }
+        EdgeSelector::Dir { dir, tol } => {
+            let magnitude = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            if dir.iter().any(|value| !value.is_finite()) || magnitude <= 1.0e-12 {
+                return Err(CadError::InvalidParameter(
+                    "edges.dir: ожидается ненулевой конечный вектор направления".to_string(),
+                ));
+            }
+            positive("edges.tol", *tol)?;
             Ok(())
         }
     }
@@ -976,9 +1508,10 @@ fn positive(name: &str, value: f64) -> Result<f64, CadError> {
 
 /// Строит примитив фичи и возвращает его режим применения.
 ///
-/// [`FeatureKind::FilletAll`] и [`FeatureKind::ChamferAll`] — операции над
-/// телом, а не примитивы: сюда они попадать не должны, поэтому возвращают
-/// ошибку, а не панику.
+/// [`FeatureKind::FilletAll`], [`FeatureKind::ChamferAll`], `Shell`,
+/// `FilletEdges`, `ChamferEdges`, `LinearPattern`, `Mirror` — операции над
+/// телом/историей, а не примитивы: сюда они попадать не должны, поэтому
+/// возвращают ошибку, а не панику.
 fn build_feature(kind: &FeatureKind) -> Result<(Mode, Solid), CadError> {
     let (mode, solid) = match kind {
         FeatureKind::Box { size, at, mode } => (*mode, kernel::make_box(*size, *at)?),
@@ -1008,9 +1541,14 @@ fn build_feature(kind: &FeatureKind) -> Result<(Mode, Solid), CadError> {
         FeatureKind::Extrude {
             profile,
             height,
+            symmetric,
+            on_plane,
             at,
             mode,
-        } => (*mode, build_extrude(profile, *height, *at)?),
+        } => (
+            *mode,
+            build_extrude(profile, *height, *symmetric, on_plane.as_deref(), *at)?,
+        ),
         FeatureKind::SketchExtrude {
             sketch,
             height,
@@ -1023,28 +1561,68 @@ fn build_feature(kind: &FeatureKind) -> Result<(Mode, Solid), CadError> {
             at,
             mode,
         } => (*mode, build_revolve(profile, *angle_deg, *at)?),
-        FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => {
-            return Err(CadError::InvalidParameter(
-                "скругление (fillet_all) и фаска (chamfer_all) применяются к готовому телу и не \
-                 могут быть первой фичей"
-                    .to_string(),
-            ));
+        FeatureKind::FilletAll { .. }
+        | FeatureKind::ChamferAll { .. }
+        | FeatureKind::Hole { .. }
+        | FeatureKind::Shell { .. }
+        | FeatureKind::FilletEdges { .. }
+        | FeatureKind::ChamferEdges { .. }
+        | FeatureKind::LinearPattern { .. }
+        | FeatureKind::Mirror { .. } => {
+            return Err(CadError::InvalidParameter(format!(
+                "фича {} не строит примитив напрямую (операция над телом или отверстие)",
+                kind.type_name()
+            )));
         }
     };
     Ok((mode, solid))
 }
 
-/// Строит тело выдавливанием 2D-профиля [`Profile`] вдоль `+Z`.
+/// Строит тело выдавливанием 2D-профиля [`Profile`].
 ///
-/// Профиль разворачивается в 3D в плоскости `z = at[2]`, выдавливается на
-/// `height` и сдвигается на `(at[0], at[1])` в плоскости `XY`.
-fn build_extrude(profile: &Profile, height: f64, at: [f64; 3]) -> Result<Solid, CadError> {
+/// Профиль разворачивается в локальной плоскости `XY` (`z = 0`), поворачивается
+/// на плоскость `on_plane` (`"xy"` → `+Z`, `"xz"` → `-Y`, `"yz"` → `+X`),
+/// выдавливается на `height` (при `symmetric` от `-height/2` до `+height/2`) и
+/// сдвигается на `at`.
+fn build_extrude(
+    profile: &Profile,
+    height: f64,
+    symmetric: bool,
+    on_plane: Option<&str>,
+    at: [f64; 3],
+) -> Result<Solid, CadError> {
     let height = positive("height", height)?;
-    kernel::point(at)?;
+    let origin = kernel::point(at)?;
+    let (normal, u_axis) = plane_axes(on_plane)?;
 
-    let edges = profile_edges(profile, at[2])?;
-    let solid = Solid::extrude(&edges, DVec3::Z * height).map_err(|_| CadError::BooleanFailed)?;
-    Ok(solid.translate(DVec3::new(at[0], at[1], 0.0)))
+    let edges = profile_edges(profile, 0.0)?;
+    let start = if symmetric { -height / 2.0 } else { 0.0 };
+    let edges: Vec<Edge> = edges
+        .into_iter()
+        .map(|edge| edge.align_z(normal, u_axis).translate(normal * start))
+        .collect();
+    let solid = Solid::extrude(&edges, normal * height).map_err(|_| CadError::BooleanFailed)?;
+    Ok(solid.translate(origin))
+}
+
+/// Оси плоскости профиля: `(нормаль, ось локального u)`.
+///
+/// `xy` → `(u, v, 0)` вдоль `+Z`; `xz` → `(u, 0, v)` вдоль `-Y`;
+/// `yz` → `(0, u, v)` вдоль `+X` (правые тройки, без зеркалирования).
+fn plane_axes(on_plane: Option<&str>) -> Result<(DVec3, DVec3), CadError> {
+    match on_plane
+        .unwrap_or("xy")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "xy" => Ok((DVec3::Z, DVec3::X)),
+        "xz" => Ok((DVec3::NEG_Y, DVec3::X)),
+        "yz" => Ok((DVec3::X, DVec3::Y)),
+        other => Err(CadError::InvalidParameter(format!(
+            "on_plane: ожидается \"xy\", \"xz\" или \"yz\", получено «{other}»"
+        ))),
+    }
 }
 
 /// Допуск сшивки концов линий скетча в вершину контура, мм.

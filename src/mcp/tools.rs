@@ -101,13 +101,15 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
 fn feature_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|fillet_all|chamfer_all. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude).",
+        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole).",
         "properties": {
             "type": {
                 "type": "string",
                 "enum": [
                     "box", "cylinder", "sphere", "cone", "extrude",
-                    "sketch_extrude", "revolve", "fillet_all", "chamfer_all"
+                    "sketch_extrude", "revolve", "fillet_all", "chamfer_all",
+                    "hole", "shell", "fillet_edges", "chamfer_edges",
+                    "linear_pattern", "mirror"
                 ]
             },
             "name": { "type": "string", "maxLength": 128 },

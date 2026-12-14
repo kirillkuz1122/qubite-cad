@@ -23,6 +23,7 @@ pub mod history;
 pub mod io;
 pub mod kernel;
 pub mod part;
+pub mod shell;
 pub mod sketch;
 pub mod threemf;
 #[cfg(feature = "viewport")]
