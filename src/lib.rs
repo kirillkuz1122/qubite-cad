@@ -25,6 +25,7 @@ pub mod kernel;
 pub mod part;
 pub mod shell;
 pub mod sketch;
+pub mod template;
 pub mod threemf;
 #[cfg(feature = "viewport")]
 pub mod viewport;
