@@ -18,15 +18,18 @@
 //! 4 — ошибка ввода-вывода, 5 — провал проверки `check-print`, 6 — ошибка
 //! слайсера (OrcaSlicer не найден, вернул ошибку или таймаут), 1 — прочее.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use qubite_cad::Solid;
+use qubite_cad::atomic;
 use qubite_cad::boolean::difference;
 use qubite_cad::check::{check_mesh, mesh_bounds};
 use qubite_cad::error::CadError;
@@ -908,12 +911,31 @@ fn cmd_timeline(cli: &Cli, args: &TimelineArgs) -> Result<u8, CadError> {
 
 /// `qc feature ...`: мутации истории с атомарной записью.
 fn cmd_feature(cli: &Cli, args: &FeatureArgs) -> Result<u8, CadError> {
+    // Lock берётся до чтения файла: read-modify-write целиком сериализуется,
+    // поэтому параллельные мутации не теряют фичи друг друга.
+    let lock_path = feature_path(&args.command).to_path_buf();
+    let _lock = acquire_part_lock(&lock_path)?;
     let (part_path, command, name) = build_feature_command(&args.command)?;
-    mutate_and_report(cli, &part_path, command, name, "feature")
+    mutate_and_report_locked(cli, &part_path, command, name, "feature")
+}
+
+/// Путь к part.json из команды `qc feature`.
+fn feature_path(command: &FeatureCommand) -> &Path {
+    match command {
+        FeatureCommand::Add(args) => &args.part,
+        FeatureCommand::Edit(args) => &args.part,
+        FeatureCommand::Remove(args) => &args.part,
+        FeatureCommand::Move(args) => &args.part,
+        FeatureCommand::Enable(args) => &args.part,
+        FeatureCommand::Disable(args) => &args.part,
+        FeatureCommand::Rename(args) => &args.part,
+        FeatureCommand::Duplicate(args) => &args.part,
+    }
 }
 
 /// `qc rollback`: поставить/снять маркер конца истории.
 fn cmd_rollback(cli: &Cli, args: &RollbackArgs) -> Result<u8, CadError> {
+    let _lock = acquire_part_lock(&args.part)?;
     let part = read_part(&args.part)?;
     let built = if args.end {
         part.features.len()
@@ -922,7 +944,7 @@ fn cmd_rollback(cli: &Cli, args: &RollbackArgs) -> Result<u8, CadError> {
             CadError::InvalidParameter("rollback: укажите N или --end".to_string())
         })?
     };
-    mutate_and_report(
+    mutate_and_report_locked(
         cli,
         &args.part,
         HistoryCommand::SetRollback { built },
@@ -1042,7 +1064,8 @@ fn build_feature_command(
 }
 
 /// Читает деталь, применяет команду, пишет файл атомарно и печатает отчёт.
-fn mutate_and_report(
+/// Caller обязан держать [`PartLockGuard`] на `path`.
+fn mutate_and_report_locked(
     cli: &Cli,
     path: &Path,
     command: HistoryCommand,
@@ -1161,28 +1184,128 @@ fn resolve_selector(part: &Part, selector: &Selector) -> Result<usize, CadError>
     }
 }
 
-/// Записывает part.json атомарно: temp в той же директории + rename, с
-/// файлом-блокировкой `part.json.lock`.
+/// Максимальное ожидание занятия lock-файла part.json, прежде чем вернуть ошибку.
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Интервал опроса занятого lock-файла.
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Возраст пустого lock-файла, после которого он считается осиротевшим.
+const LOCK_EMPTY_STALE_AGE: Duration = Duration::from_secs(60);
+
+/// Держит эксклюзивный lock-файл `part.json.lock`; удаляет его на Drop.
+struct PartLockGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl Drop for PartLockGuard {
+    fn drop(&mut self) {
+        if read_lock_pid(&self.path) == Some(self.pid) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// PID владельца lock-файла, если файл уже содержит число.
+fn read_lock_pid(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    text.trim().parse::<u32>().ok()
+}
+
+/// Жив ли процесс с данным PID (на Linux — наличие `/proc/<pid>`).
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Пустой/нечитаемый lock-файл создан достаточно давно.
+fn lock_is_stale(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > LOCK_EMPTY_STALE_AGE)
+}
+
+/// Захватывает эксклюзивный lock-файл для мутаций part.json.
+///
+/// `create_new(true)` гарантирует ровно одного владельца; занятый lock
+/// ожидается с опросом до [`LOCK_WAIT_TIMEOUT`]. Осиротевший lock от
+/// умершего процесса (PID отсутствует в `/proc`) удаляется и берётся заново.
+fn acquire_part_lock(path: &Path) -> Result<PartLockGuard, CadError> {
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let pid = std::process::id();
+    let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{pid}");
+                let _ = file.sync_all();
+                return Ok(PartLockGuard {
+                    path: lock_path,
+                    pid,
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                match read_lock_pid(&lock_path) {
+                    Some(owner) if pid_alive(owner) => {}
+                    Some(_) => {
+                        // Владелец умер — убираем осиротевший lock и пробуем снова.
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    None => {
+                        if lock_is_stale(&lock_path) {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let owner = read_lock_pid(&lock_path)
+                        .map(|owner| format!(" (pid {owner})"))
+                        .unwrap_or_default();
+                    return Err(CadError::Io {
+                        path: lock_path,
+                        source: io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            format!(
+                                "файл занят другим процессом{owner}: блокировка не получена за {} с",
+                                LOCK_WAIT_TIMEOUT.as_secs()
+                            ),
+                        ),
+                    });
+                }
+                thread::sleep(LOCK_POLL_INTERVAL);
+            }
+            Err(source) => {
+                return Err(CadError::Io {
+                    path: lock_path,
+                    source,
+                });
+            }
+        }
+    }
+}
+
+/// Записывает part.json атомарно: уникальный temp (`create_new`) в той же
+/// директории, `fsync` и `rename`. Caller держит [`PartLockGuard`].
 fn write_part_atomic(path: &Path, part: &Part) -> Result<(), CadError> {
     let json = part.to_json()?;
-    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    fs::write(&lock_path, b"").map_err(|source| CadError::Io {
-        path: lock_path.clone(),
+    atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
         source,
-    })?;
-    let result = (|| {
-        let temp = PathBuf::from(format!("{}.tmp", path.display()));
-        fs::write(&temp, json).map_err(|source| CadError::Io {
-            path: temp.clone(),
-            source,
-        })?;
-        fs::rename(&temp, path).map_err(|source| CadError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
-    })();
-    let _ = fs::remove_file(&lock_path);
-    result
+    })
 }
 
 /// Человекочитаемый статус фичи для текстового таймлайна.
