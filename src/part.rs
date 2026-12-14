@@ -1122,7 +1122,12 @@ impl Part {
             .map(|feature| feature.id)
             .max()
             .unwrap_or(0);
-        let min_next = max_id + 1;
+        let min_next = max_id.checked_add(1).ok_or_else(|| {
+            CadError::InvalidParameter(
+                "features: id фичи не может быть максимальным u32 (next_feature_id переполнен)"
+                    .to_string(),
+            )
+        })?;
         if self.next_feature_id < min_next {
             self.next_feature_id = min_next;
         }
