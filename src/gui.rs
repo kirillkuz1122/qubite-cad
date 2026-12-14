@@ -1,8 +1,9 @@
 //! Окно Qubite CAD на eframe 0.38 (feature `gui`).
 //!
 //! Поверх offscreen-вьюпорта ([`crate::viewport`]) добавлен оконный слой:
-//! боковая панель (путь к part.json, список фич, экспорт STEP/STL, параметры
-//! детали) и центральная панель с 3D-вьюпортом (орбита, зум, F — вписать).
+//! верхнее меню (открыть/сохранить part.json, экспорт STEP/STL, Reload),
+//! боковая панель (список фич, редактор параметров выбранной фичи, статистика)
+//! и центральная панель с 3D-вьюпортом (орбита, зум, F — вписать).
 //!
 //! # Почему не каждый кадр
 //! На headless-сервере рендер идёт через lavapipe/llvmpipe и один кадр
@@ -112,14 +113,150 @@ impl ModelStats {
     }
 }
 
-/// Действие кнопки боковой панели. Выполняется после построения виджетов,
+/// Действие кнопки панели/меню. Выполняется после построения виджетов,
 /// чтобы не держать заём на `self` во время их отрисовки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelAction {
     None,
     Load,
+    Save,
+    Reload,
+    ResetCamera,
+    Apply,
+    ResetDraft,
     ExportStep,
     ExportStl,
+}
+
+/// Черновик редактора выбранной фичи.
+///
+/// Поля хранятся строками, чтобы egui не терял незавершённый ввод между
+/// кадрами; разбор и пересборка происходят по кнопке «Применить». Черновик
+/// синхронизируется с моделью при выборе другой фичи, загрузке, Reload,
+/// успешном применении и сбросе полей.
+#[derive(Debug, Clone)]
+struct FeatureEditor {
+    /// Индекс выбранной фичи в [`Part::features`].
+    selected: Option<usize>,
+    /// Черновик `size` для `Box`.
+    size: [String; 3],
+    /// Черновик `at` для любой фичи.
+    at: [String; 3],
+    /// Черновик `radius` для `Cylinder`/`Sphere`/`Cone`.
+    radius: String,
+    /// Черновик `height` для `Cylinder`/`Cone` (и будущего `Extrude`).
+    height: String,
+    /// Черновик режима `add`/`cut`/`intersect`.
+    mode: Mode,
+}
+
+impl FeatureEditor {
+    fn new() -> Self {
+        Self {
+            selected: None,
+            size: std::array::from_fn(|_| "0".to_string()),
+            at: std::array::from_fn(|_| "0".to_string()),
+            radius: "0".to_string(),
+            height: "0".to_string(),
+            mode: Mode::Add,
+        }
+    }
+
+    /// Заполняет черновик значениями фичи (неизменяемые поля остаются как есть,
+    /// если фича `None`).
+    fn sync(&mut self, feature: Option<&Feature>) {
+        let Some(feature) = feature else {
+            return;
+        };
+        match *feature {
+            Feature::Box { size, at, mode } => {
+                self.size = std::array::from_fn(|i| format_value(size[i]));
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+            Feature::Cylinder {
+                radius,
+                height,
+                at,
+                mode,
+                ..
+            } => {
+                self.radius = format_value(radius);
+                self.height = format_value(height);
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+            Feature::Sphere {
+                radius, at, mode, ..
+            } => {
+                self.radius = format_value(radius);
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+            Feature::Cone {
+                radius,
+                height,
+                at,
+                mode,
+                ..
+            } => {
+                self.radius = format_value(radius);
+                self.height = format_value(height);
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+        }
+    }
+
+    /// Меняет выбранную фичу и подтягивает её параметры в черновик.
+    fn select(&mut self, index: Option<usize>, feature: Option<&Feature>) {
+        self.selected = index;
+        if feature.is_some() {
+            self.sync(feature);
+        }
+    }
+
+    /// Собирает новую фичу того же типа из полей черновика; `base` даёт
+    /// неизменяемые поля (`segments`) и определяет вариант `Feature`.
+    fn parse(&self, base: &Feature) -> Result<Feature, CadError> {
+        let at = [
+            parse_number("at.x", &self.at[0])?,
+            parse_number("at.y", &self.at[1])?,
+            parse_number("at.z", &self.at[2])?,
+        ];
+        let mode = self.mode;
+        Ok(match *base {
+            Feature::Box { .. } => Feature::Box {
+                size: [
+                    parse_number("size.x", &self.size[0])?,
+                    parse_number("size.y", &self.size[1])?,
+                    parse_number("size.z", &self.size[2])?,
+                ],
+                at,
+                mode,
+            },
+            Feature::Cylinder { segments, .. } => Feature::Cylinder {
+                radius: parse_number("radius", &self.radius)?,
+                height: parse_number("height", &self.height)?,
+                segments,
+                at,
+                mode,
+            },
+            Feature::Sphere { segments, .. } => Feature::Sphere {
+                radius: parse_number("radius", &self.radius)?,
+                segments,
+                at,
+                mode,
+            },
+            Feature::Cone { segments, .. } => Feature::Cone {
+                radius: parse_number("radius", &self.radius)?,
+                height: parse_number("height", &self.height)?,
+                segments,
+                at,
+                mode,
+            },
+        })
+    }
 }
 
 /// Приложение eframe: 3D-вьюпорт + боковая панель детали.
@@ -135,8 +272,11 @@ pub struct QcApp {
     status: Status,
     last_frame: Option<Duration>,
     path_input: String,
+    save_path: String,
     step_path: String,
     stl_path: String,
+    /// Выбор фичи и черновик её параметров.
+    editor: FeatureEditor,
     /// Размер, под который создан текущий `renderer`.
     view_size: (u32, u32),
     /// Нужен ли новый кадр (деталь/камера/размер изменились).
@@ -163,8 +303,13 @@ impl QcApp {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "examples/parts/cube.json".to_string()),
+            save_path: initial
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "part.json".to_string()),
             step_path: "part.step".to_string(),
             stl_path: "part.stl".to_string(),
+            editor: FeatureEditor::new(),
             view_size: (0, 0),
             dirty: false,
             last_render_at: None,
@@ -193,6 +338,7 @@ impl QcApp {
         self.load_part_str(&json)?;
 
         self.path_input = path.display().to_string();
+        self.save_path = path.display().to_string();
         let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -227,6 +373,7 @@ impl QcApp {
                 self.solid = Some(solid);
                 self.mesh = Some(mesh);
                 self.stats = Some(stats);
+                self.sync_editor_selection();
                 self.dirty = true;
                 Ok(())
             }
@@ -241,10 +388,64 @@ impl QcApp {
     /// оставить `self` в полуобновлённом состоянии.
     fn build(json: &str) -> Result<(Part, Solid, MeshData, ModelStats), CadError> {
         let part = Part::from_json(json)?;
+        Self::build_part(part)
+    }
+
+    /// Строит тело, статистику и вьюпорт-сетку из уже разобранной детали.
+    fn build_part(part: Part) -> Result<(Part, Solid, MeshData, ModelStats), CadError> {
         let solid = part.evaluate()?;
         let stats = ModelStats::from_solid(&solid);
         let mesh = MeshData::from_solid(&solid, stats.tolerance)?;
         Ok((part, solid, mesh, stats))
+    }
+
+    /// Подтягивает черновик редактора к текущей детали: сохраняет выбранный
+    /// индекс, если он ещё существует, иначе выбирает первую фичу.
+    fn sync_editor_selection(&mut self) {
+        let count = self.part.as_ref().map_or(0, |part| part.features.len());
+        let selected = self
+            .editor
+            .selected
+            .filter(|&index| index < count)
+            .or(if count > 0 { Some(0) } else { None });
+        let feature = selected
+            .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
+            .copied();
+        self.editor.select(selected, feature.as_ref());
+    }
+
+    /// Пересобирает деталь целиком и, только если всё построилось, заменяет
+    /// текущие тело/сетку/статистику. При ошибке статус становится
+    /// [`Status::Error`], а показанное тело и камера остаются прежними.
+    fn commit_part(&mut self, part: Part) -> Result<(), CadError> {
+        let (part, solid, mesh, stats) = match Self::build_part(part) {
+            Ok(built) => built,
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                return Err(err);
+            }
+        };
+        self.status = Status::Ok(format!(
+            "Применено: {} — {} фич(и), {} граней, {} треугольников",
+            part.name,
+            part.features.len(),
+            stats.faces,
+            mesh.triangle_count()
+        ));
+        self.part = Some(part);
+        self.solid = Some(solid);
+        self.mesh = Some(mesh);
+        self.stats = Some(stats);
+        self.sync_editor_selection();
+        // Камера не сбрасывается: правка параметров не должна менять ракурс.
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Записывает статус-ошибку и возвращает её же — для ранних выходов.
+    fn fail(&mut self, err: CadError) -> Result<(), CadError> {
+        self.status = Status::Error(err.to_string());
+        Err(err)
     }
 
     /// Экспортирует текущее тело в STEP.
@@ -275,6 +476,190 @@ impl QcApp {
         self.solid.as_ref().ok_or_else(|| {
             CadError::InvalidParameter("нет загруженной детали — загрузите part.json".to_string())
         })
+    }
+
+    // ---- редактирование детали ----
+
+    /// Меняет числовой параметр фичи `index` и сразу пересобирает деталь.
+    ///
+    /// Ключи (регистр и `.`/`_` не важны):
+    /// - `Box`: `size_x`/`size_y`/`size_z` (алиасы `x`/`y`/`z`), `at_x`/`at_y`/`at_z`;
+    /// - `Cylinder`/`Cone`: `radius` (`r`), `height` (`h`), `at_x`/`at_y`/`at_z`;
+    /// - `Sphere`: `radius` (`r`), `at_x`/`at_y`/`at_z`.
+    ///
+    /// При ошибке разбора/построения статус — [`Status::Error`], а `part`,
+    /// тело, сетка и камера остаются прежними.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если деталь не загружена, индекс или
+    /// ключ неверны либо значение не проходит проверку ядра.
+    pub fn set_feature_param(
+        &mut self,
+        index: usize,
+        key: &str,
+        value: f64,
+    ) -> Result<(), CadError> {
+        let mut part = match self.part.clone() {
+            Some(part) => part,
+            None => {
+                return self.fail(CadError::InvalidParameter(
+                    "нет загруженной детали — загрузите part.json".to_string(),
+                ));
+            }
+        };
+        let Some(feature) = part.features.get_mut(index) else {
+            return self.fail(CadError::InvalidParameter(format!(
+                "фича {index}: в детали {} фич(и)",
+                part.features.len()
+            )));
+        };
+        if let Err(err) = set_param(feature, key, value) {
+            return self.fail(err);
+        }
+        self.commit_part(part)
+    }
+
+    /// Меняет режим применения фичи (`add`/`cut`/`intersect`) и пересобирает
+    /// деталь. Недопустимый режим (например, `cut` у первой фичи) даёт ошибку,
+    /// не меняя текущее тело.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если деталь не загружена или индекс
+    /// фичи вне диапазона; далее — ошибки [`Part::evaluate`].
+    pub fn set_feature_mode(&mut self, index: usize, mode: Mode) -> Result<(), CadError> {
+        let mut part = match self.part.clone() {
+            Some(part) => part,
+            None => {
+                return self.fail(CadError::InvalidParameter(
+                    "нет загруженной детали — загрузите part.json".to_string(),
+                ));
+            }
+        };
+        let Some(feature) = part.features.get_mut(index) else {
+            return self.fail(CadError::InvalidParameter(format!(
+                "фича {index}: в детали {} фич(и)",
+                part.features.len()
+            )));
+        };
+        set_mode(feature, mode);
+        self.commit_part(part)
+    }
+
+    /// Выбирает фичу для редактора. `None` снимает выбор.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если индекс выходит за список фич.
+    pub fn select_feature(&mut self, index: Option<usize>) -> Result<(), CadError> {
+        if let Some(index) = index {
+            let Some(feature) = self
+                .part
+                .as_ref()
+                .and_then(|part| part.features.get(index))
+                .copied()
+            else {
+                return self.fail(CadError::InvalidParameter(format!(
+                    "фича {index}: в детали {} фич(и)",
+                    self.part.as_ref().map_or(0, |part| part.features.len())
+                )));
+            };
+            self.editor.select(Some(index), Some(&feature));
+        } else {
+            self.editor.select(None, None);
+        }
+        Ok(())
+    }
+
+    /// Применяет поля редактора к выбранной фиче и пересобирает деталь.
+    /// Ошибки разбора и построения попадают в статус; при ошибке ничего не
+    /// меняется.
+    pub fn apply_feature_edit(&mut self) -> Result<(), CadError> {
+        let Some(index) = self.editor.selected else {
+            return self.fail(CadError::InvalidParameter(
+                "не выбрана фича для редактирования".to_string(),
+            ));
+        };
+        let mut part = match self.part.clone() {
+            Some(part) => part,
+            None => {
+                return self.fail(CadError::InvalidParameter(
+                    "нет загруженной детали — загрузите part.json".to_string(),
+                ));
+            }
+        };
+        let Some(base) = part.features.get(index).copied() else {
+            return self.fail(CadError::InvalidParameter(format!(
+                "фича {index}: в детали {} фич(и)",
+                part.features.len()
+            )));
+        };
+        let edited = match self.editor.parse(&base) {
+            Ok(feature) => feature,
+            Err(err) => return self.fail(err),
+        };
+        part.features[index] = edited;
+        self.commit_part(part)
+    }
+
+    /// Возвращает поля редактора к значениям модели (несохранённые правки
+    /// отбрасываются).
+    pub fn reset_feature_edit(&mut self) {
+        let selected = self.editor.selected;
+        let feature = selected
+            .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
+            .copied();
+        self.editor.select(selected, feature.as_ref());
+    }
+
+    /// Сохраняет текущую деталь в JSON (через [`Part::to_json`]).
+    /// Родительские директории создаются автоматически.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если деталь не загружена;
+    /// [`CadError::Json`] — значения не сериализуются;
+    /// [`CadError::Io`] — ошибка записи файла.
+    pub fn save_part(&self, path: &Path) -> Result<(), CadError> {
+        let part = self.part.as_ref().ok_or_else(|| {
+            CadError::InvalidParameter("нет загруженной детали — сохранять нечего".to_string())
+        })?;
+        let json = part.to_json()?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|source| CadError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        std::fs::write(path, json).map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Перечитывает деталь из файла в поле пути. При ошибке старое тело
+    /// остаётся на экране, статус — [`Status::Error`].
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если путь пуст; иначе — ошибки
+    /// [`QcApp::load_part`].
+    pub fn reload(&mut self) -> Result<(), CadError> {
+        let text = self.path_input.trim().to_string();
+        if text.is_empty() {
+            return self.fail(CadError::InvalidParameter(
+                "путь к part.json пуст".to_string(),
+            ));
+        }
+        self.load_part(Path::new(&text))
+    }
+
+    /// Вписывает деталь в кадр (то же, что клавиша F).
+    pub fn reset_camera(&mut self) {
+        if let Some(stats) = self.stats {
+            self.camera.fit(stats.bbox);
+            self.dirty = true;
+            self.status = Status::Ok("Камера вписана в деталь".to_string());
+        }
     }
 
     /// Открывает нативное окно eframe (wgpu-бэкенд).
@@ -324,6 +709,26 @@ impl QcApp {
         self.last_frame
     }
 
+    /// Объём текущего тела, мм³ (если деталь загружена и построена).
+    pub fn volume(&self) -> Option<f64> {
+        self.stats.map(|stats| stats.volume)
+    }
+
+    /// Размер габаритного ящика `(dx, dy, dz)`, мм.
+    pub fn bbox_mm(&self) -> Option<(f64, f64, f64)> {
+        self.stats.map(|stats| stats.size_mm())
+    }
+
+    /// Число граней B-rep текущего тела.
+    pub fn face_count(&self) -> Option<usize> {
+        self.stats.map(|stats| stats.faces)
+    }
+
+    /// Индекс фичи, выбранной в редакторе.
+    pub fn selected_feature(&self) -> Option<usize> {
+        self.editor.selected
+    }
+
     /// Описание wgpu-адаптера вьюпорта (если рендерер уже создан).
     pub fn adapter_info(&self) -> Option<&str> {
         self.renderer
@@ -331,40 +736,154 @@ impl QcApp {
             .map(|renderer| renderer.adapter_info())
     }
 
+    /// Полный UI-проход без нативного окна (headless): два кадра egui на
+    /// контексте 1024×768. Используется тестами; паниковать не должен даже
+    /// без wgpu-адаптера.
+    pub fn ui_pass(&mut self) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        // Два прохода: первый строит виджеты и запускает рендер, второй
+        // рисует уже готовую текстуру.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| self.draw(ui));
+            // В тесте нет GPU-интеграции, которая забирает текстуры: без
+            // clear() epaint паникует при drop с «unapplied deltas».
+            output.textures_delta.clear();
+        }
+    }
+
     // ---- UI ----
 
-    /// Строит всё окно: панель слева, вьюпорт по центру.
+    /// Строит всё окно: верхнее меню, панель слева, вьюпорт по центру.
     fn draw(&mut self, ui: &mut egui::Ui) {
+        let mut action = PanelAction::None;
+
+        egui::Panel::top("qc-top-menu").show(ui, |ui| {
+            let top_action = self.top_menu(ui);
+            if top_action != PanelAction::None {
+                action = top_action;
+            }
+        });
+
         egui::Panel::left("qc-side-panel")
             .resizable(true)
             .default_size(330.0)
-            .show(ui, |ui| self.side_panel(ui));
+            .show(ui, |ui| {
+                let side_action = self.side_panel(ui);
+                if side_action != PanelAction::None {
+                    action = side_action;
+                }
+            });
         egui::CentralPanel::default().show(ui, |ui| self.viewport_panel(ui));
+
+        // Действия выполняются после отрисовки, чтобы не держать заём на self
+        // внутри виджетов. Статус нового действия виден со следующего кадра.
+        self.run_action(action);
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
+    /// Верхнее меню: открыть/сохранить part.json, экспорт STEP/STL, Reload,
+    /// сброс камеры и FPS/время кадра.
+    fn top_menu(&mut self, ui: &mut egui::Ui) -> PanelAction {
+        let mut action = PanelAction::None;
+
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Файл", |ui| {
+                ui.set_min_width(400.0);
+
+                ui.label("Open part.json");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.path_input)
+                            .hint_text("examples/parts/cube.json")
+                            .desired_width(280.0),
+                    );
+                    if ui.button("Открыть").clicked() {
+                        action = PanelAction::Load;
+                        ui.close();
+                    }
+                });
+
+                ui.separator();
+                ui.label("Save as part.json");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.save_path)
+                            .hint_text("part.json")
+                            .desired_width(280.0),
+                    );
+                    if ui.button("Сохранить").clicked() {
+                        action = PanelAction::Save;
+                        ui.close();
+                    }
+                });
+
+                ui.separator();
+                ui.label("Export STEP");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.step_path).desired_width(280.0));
+                    if ui
+                        .add_enabled(self.solid.is_some(), egui::Button::new("Экспорт STEP"))
+                        .clicked()
+                    {
+                        action = PanelAction::ExportStep;
+                        ui.close();
+                    }
+                });
+
+                ui.label("Export STL");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.stl_path).desired_width(280.0));
+                    if ui
+                        .add_enabled(self.solid.is_some(), egui::Button::new("Экспорт STL"))
+                        .clicked()
+                    {
+                        action = PanelAction::ExportStl;
+                        ui.close();
+                    }
+                });
+            });
+
+            ui.menu_button("Вид", |ui| {
+                if ui.button("Сбросить камеру (F)").clicked() {
+                    action = PanelAction::ResetCamera;
+                    ui.close();
+                }
+            });
+
+            if ui.button("Reload").clicked() {
+                action = PanelAction::Reload;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dt = ui.ctx().input(|input| input.stable_dt);
+                if dt.is_finite() && dt > 0.0 {
+                    ui.weak(format!(
+                        "FPS: {:.0} · кадр UI: {:.1} мс",
+                        1.0 / dt,
+                        dt * 1000.0
+                    ));
+                }
+            });
+        });
+
+        action
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
         let mut action = PanelAction::None;
 
         ui.heading("Qubite CAD");
         ui.separator();
-        ui.label("Деталь (part.json)");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.path_input)
-                .hint_text("examples/parts/cube.json")
-                .desired_width(f32::INFINITY),
-        );
-        if ui
-            .add_enabled(
-                !self.path_input.trim().is_empty(),
-                egui::Button::new("Загрузить"),
-            )
-            .clicked()
-        {
-            action = PanelAction::Load;
-        }
 
-        ui.separator();
-        match &self.part {
+        // ---- список фич: выбор подсвечивает строку ----
+        let mut clicked_feature = None;
+        match self.part.as_ref() {
             Some(part) => {
                 ui.label(
                     egui::RichText::new(format!("{} · {} фич", part.name, part.features.len()))
@@ -372,54 +891,60 @@ impl QcApp {
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("qc-features")
-                    .max_height(150.0)
+                    .max_height(170.0)
                     .show(ui, |ui| {
                         for (index, feature) in part.features.iter().enumerate() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.monospace(format!("{:02}", index + 1));
-                                ui.label(feature_kind(feature));
-                                ui.weak(feature_params(feature));
-                            });
+                            let selected = self.editor.selected == Some(index);
+                            let text = format!(
+                                "{:02}  {}  {}",
+                                index + 1,
+                                feature_kind(feature),
+                                feature_params(feature)
+                            );
+                            if ui
+                                .selectable_label(selected, egui::RichText::new(text).monospace())
+                                .clicked()
+                            {
+                                clicked_feature = Some(index);
+                            }
                         }
                     });
             }
             None => {
-                ui.weak("Деталь не загружена — укажите путь и нажмите «Загрузить».");
+                ui.weak("Деталь не загружена — откройте part.json в меню «Файл».");
+            }
+        }
+        if let Some(index) = clicked_feature {
+            let feature = self
+                .part
+                .as_ref()
+                .and_then(|part| part.features.get(index))
+                .copied();
+            self.editor.select(Some(index), feature.as_ref());
+        }
+
+        // ---- редактор параметров выбранной фичи ----
+        ui.separator();
+        ui.label(egui::RichText::new("Параметры фичи").strong());
+        let selected = self.editor.selected;
+        let selected_feature = selected
+            .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
+            .copied();
+        match selected_feature {
+            Some(feature) => {
+                let editor_action =
+                    feature_editor_ui(ui, &mut self.editor, selected.unwrap_or(0), &feature);
+                if editor_action != PanelAction::None {
+                    action = editor_action;
+                }
+            }
+            None => {
+                ui.weak("Выберите фичу в списке.");
             }
         }
 
         ui.separator();
-        ui.label(egui::RichText::new("Экспорт").strong());
-        ui.horizontal(|ui| {
-            ui.label("STEP");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.step_path).desired_width(ui.available_width()),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label("STL");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.stl_path).desired_width(ui.available_width()),
-            );
-        });
-        let has_solid = self.solid.is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(has_solid, egui::Button::new("Export STEP"))
-                .clicked()
-            {
-                action = PanelAction::ExportStep;
-            }
-            if ui
-                .add_enabled(has_solid, egui::Button::new("Export STL"))
-                .clicked()
-            {
-                action = PanelAction::ExportStl;
-            }
-        });
-
-        ui.separator();
-        ui.label(egui::RichText::new("Параметры").strong());
+        ui.label(egui::RichText::new("Параметры детали").strong());
         let window = ui.ctx().content_rect().size();
         egui::Grid::new("qc-stats")
             .num_columns(2)
@@ -445,7 +970,7 @@ impl QcApp {
                     ui.label(mesh.triangle_count().to_string());
                     ui.end_row();
                 }
-                ui.label("Кадр");
+                ui.label("Кадр вьюпорта");
                 ui.label(match self.last_frame {
                     Some(duration) => format!("{} мс", duration.as_millis()),
                     None => "—".to_string(),
@@ -478,12 +1003,46 @@ impl QcApp {
             }
         }
 
+        action
+    }
+
+    /// Выполняет действие, накопленное панелями.
+    fn run_action(&mut self, action: PanelAction) {
         match action {
             PanelAction::None => {}
             PanelAction::Load => {
                 let path = PathBuf::from(self.path_input.trim());
                 let _ = self.load_part(&path);
             }
+            PanelAction::Save => {
+                let path = PathBuf::from(self.save_path.trim());
+                if path.as_os_str().is_empty() {
+                    self.status = Status::Error("путь сохранения part.json пуст".to_string());
+                } else {
+                    match self.save_part(&path) {
+                        Ok(()) => {
+                            let size = file_size(&path);
+                            // «Сохранить как» делает сохранённый файл текущим:
+                            // Reload после этого перечитывает именно его.
+                            self.path_input = path.display().to_string();
+                            self.save_path = path.display().to_string();
+                            self.status = Status::Ok(format!(
+                                "part.json сохранён: {} — {size} байт",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => self.status = Status::Error(err.to_string()),
+                    }
+                }
+            }
+            PanelAction::Reload => {
+                let _ = self.reload();
+            }
+            PanelAction::ResetCamera => self.reset_camera(),
+            PanelAction::Apply => {
+                let _ = self.apply_feature_edit();
+            }
+            PanelAction::ResetDraft => self.reset_feature_edit(),
             PanelAction::ExportStep => {
                 let path = PathBuf::from(self.step_path.trim());
                 match self.export_step(&path) {
@@ -542,10 +1101,7 @@ impl QcApp {
         if !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|state| state.key_pressed(egui::Key::F))
         {
-            if let Some(stats) = self.stats {
-                self.camera.fit(stats.bbox);
-                self.dirty = true;
-            }
+            self.reset_camera();
         }
 
         self.render_if_needed(ui.ctx(), rect);
@@ -668,6 +1224,239 @@ pub fn run(initial: Option<PathBuf>) -> eframe::Result<()> {
     QcApp::run(initial)
 }
 
+/// Строка «режим» для выпадающего списка и списка фич.
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Add => "add",
+        Mode::Cut => "cut",
+        Mode::Intersect => "intersect",
+    }
+}
+
+/// Компактное представление числа для поля редактора: без хвостовых нулей,
+/// `-0` нормализуется в `0`.
+fn format_value(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    value.to_string()
+}
+
+/// Разбирает число из поля редактора; пустая строка и `NaN`/`∞` — ошибка.
+fn parse_number(field: &str, raw: &str) -> Result<f64, CadError> {
+    let text = raw.trim();
+    let value: f64 = text.parse().map_err(|_| {
+        CadError::InvalidParameter(format!("{field}: ожидается число, получено «{text}»"))
+    })?;
+    if !value.is_finite() {
+        return Err(CadError::InvalidParameter(format!(
+            "{field}: ожидается конечное число, получено «{text}»"
+        )));
+    }
+    Ok(value)
+}
+
+/// Меняет числовой параметр фичи по имени ключа. Ключи описаны в
+/// [`QcApp::set_feature_param`]; `.` и `_` эквивалентны, регистр не важен.
+fn set_param(feature: &mut Feature, key: &str, value: f64) -> Result<(), CadError> {
+    if !value.is_finite() {
+        return Err(CadError::InvalidParameter(format!(
+            "{key}: ожидается конечное число, получено {value}"
+        )));
+    }
+    let key = key.trim().to_ascii_lowercase().replace('.', "_");
+    let matched = match feature {
+        Feature::Box { size, at, .. } => match key.as_str() {
+            "size_x" | "size0" | "x" => {
+                size[0] = value;
+                true
+            }
+            "size_y" | "size1" | "y" => {
+                size[1] = value;
+                true
+            }
+            "size_z" | "size2" | "z" => {
+                size[2] = value;
+                true
+            }
+            "at_x" | "at0" => {
+                at[0] = value;
+                true
+            }
+            "at_y" | "at1" => {
+                at[1] = value;
+                true
+            }
+            "at_z" | "at2" => {
+                at[2] = value;
+                true
+            }
+            _ => false,
+        },
+        Feature::Cylinder {
+            radius, height, at, ..
+        } => match key.as_str() {
+            "radius" | "r" => {
+                *radius = value;
+                true
+            }
+            "height" | "h" => {
+                *height = value;
+                true
+            }
+            "at_x" | "at0" => {
+                at[0] = value;
+                true
+            }
+            "at_y" | "at1" => {
+                at[1] = value;
+                true
+            }
+            "at_z" | "at2" => {
+                at[2] = value;
+                true
+            }
+            _ => false,
+        },
+        Feature::Sphere { radius, at, .. } => match key.as_str() {
+            "radius" | "r" => {
+                *radius = value;
+                true
+            }
+            "at_x" | "at0" => {
+                at[0] = value;
+                true
+            }
+            "at_y" | "at1" => {
+                at[1] = value;
+                true
+            }
+            "at_z" | "at2" => {
+                at[2] = value;
+                true
+            }
+            _ => false,
+        },
+        Feature::Cone {
+            radius, height, at, ..
+        } => match key.as_str() {
+            "radius" | "r" => {
+                *radius = value;
+                true
+            }
+            "height" | "h" => {
+                *height = value;
+                true
+            }
+            "at_x" | "at0" => {
+                at[0] = value;
+                true
+            }
+            "at_y" | "at1" => {
+                at[1] = value;
+                true
+            }
+            "at_z" | "at2" => {
+                at[2] = value;
+                true
+            }
+            _ => false,
+        },
+    };
+    if matched {
+        Ok(())
+    } else {
+        Err(CadError::InvalidParameter(format!(
+            "у фичи {} нет параметра «{key}» (size_x/size_y/size_z, radius, height, at_x/at_y/at_z)",
+            feature_kind(feature)
+        )))
+    }
+}
+
+/// Меняет режим применения у любого варианта фичи.
+fn set_mode(feature: &mut Feature, mode: Mode) {
+    match feature {
+        Feature::Box { mode: current, .. }
+        | Feature::Cylinder { mode: current, .. }
+        | Feature::Sphere { mode: current, .. }
+        | Feature::Cone { mode: current, .. } => *current = mode,
+    }
+}
+
+/// Строка редактора «подпись — текстовое поле».
+fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.label(label);
+    ui.add(egui::TextEdit::singleline(value).desired_width(120.0));
+    ui.end_row();
+}
+
+/// Редактор параметров выбранной фичи. Возвращает действие «Применить»/
+/// «Сбросить поля» или [`PanelAction::None`].
+///
+/// Набор полей зависит от типа: `Box` — size x/y/z; `Cylinder`/`Cone` —
+/// radius/height; `Sphere` — radius; у всех — at x/y/z и режим. Будущий
+/// `Extrude` (height/at) компилятор заставит добавить сюда явным образом.
+fn feature_editor_ui(
+    ui: &mut egui::Ui,
+    editor: &mut FeatureEditor,
+    index: usize,
+    feature: &Feature,
+) -> PanelAction {
+    let mut action = PanelAction::None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.monospace(format!("{:02}", index + 1));
+        ui.label(egui::RichText::new(feature_kind(feature)).strong());
+        ui.weak(format!("[{}]", mode_label(editor.mode)));
+    });
+
+    egui::Grid::new("qc-feature-editor")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            match feature {
+                Feature::Box { .. } => {
+                    number_row(ui, "size x", &mut editor.size[0]);
+                    number_row(ui, "size y", &mut editor.size[1]);
+                    number_row(ui, "size z", &mut editor.size[2]);
+                }
+                Feature::Cylinder { .. } | Feature::Cone { .. } => {
+                    number_row(ui, "radius", &mut editor.radius);
+                    number_row(ui, "height", &mut editor.height);
+                }
+                Feature::Sphere { .. } => {
+                    number_row(ui, "radius", &mut editor.radius);
+                }
+            }
+            number_row(ui, "at x", &mut editor.at[0]);
+            number_row(ui, "at y", &mut editor.at[1]);
+            number_row(ui, "at z", &mut editor.at[2]);
+            ui.label("режим");
+            egui::ComboBox::from_id_salt("qc-feature-mode")
+                .selected_text(mode_label(editor.mode))
+                .show_ui(ui, |ui| {
+                    for mode in [Mode::Add, Mode::Cut, Mode::Intersect] {
+                        ui.selectable_value(&mut editor.mode, mode, mode_label(mode));
+                    }
+                });
+            ui.end_row();
+        });
+
+    ui.horizontal(|ui| {
+        if ui.button("Применить").clicked() {
+            action = PanelAction::Apply;
+        }
+        if ui.button("Сбросить поля").clicked() {
+            action = PanelAction::ResetDraft;
+        }
+    });
+
+    action
+}
+
 /// Имя типа фичи для списка.
 fn feature_kind(feature: &Feature) -> &'static str {
     match feature {
@@ -721,11 +1510,7 @@ fn feature_params(feature: &Feature) -> String {
     let Some(mode) = mode else {
         return params;
     };
-    let mode = match mode {
-        Mode::Add => "add",
-        Mode::Cut => "cut",
-        Mode::Intersect => "intersect",
-    };
+    let mode = mode_label(mode);
     format!("{params} [{mode}]")
 }
 
