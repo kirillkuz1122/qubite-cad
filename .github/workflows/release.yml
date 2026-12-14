@@ -14,7 +14,9 @@ env:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Ubuntu 22.04 = glibc 2.35: бинарь запускается на Debian 12+, Ubuntu 22.04+, Arch.
+    # Сборка на ubuntu-latest даёт glibc 2.43 и не стартует на старых системах.
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
