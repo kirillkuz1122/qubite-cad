@@ -155,9 +155,10 @@ fn initialize_result() -> Value {
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": "qc-mcp — MCP-сервер Qubite CAD. Создайте деталь (new_part), \
-                         добавляйте фичи (add_feature), проверяйте геометрию (evaluate, \
+                         добавляйте и правьте фичи (add_feature, update_feature, delete_feature, \
+                         reorder_feature, freeze_feature), проверяйте геометрию (evaluate, \
                          measure, validate), смотрите превью (render_snapshot) и \
-                         экспортируйте STEP/STL.",
+                         экспортируйте STEP/STL/3MF.",
     })
 }
 

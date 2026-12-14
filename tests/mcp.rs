@@ -128,6 +128,21 @@ fn structured(result: &Value) -> &Value {
         .unwrap_or_else(|| panic!("нет structuredContent: {result}"))
 }
 
+fn volume_of(result: &Value) -> f64 {
+    structured(result)["evaluation"]["geometry"]["volume_mm3"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("нет evaluation.geometry.volume_mm3: {result}"))
+}
+
+fn feature_types(result: &Value) -> Vec<String> {
+    structured(result)["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .map(|feature| feature["type"].as_str().expect("тип фичи").to_string())
+        .collect()
+}
+
 #[test]
 fn mcp_tools_cover_required_names() {
     let dir = scratch_dir("dump");
@@ -143,8 +158,8 @@ fn mcp_tools_cover_required_names() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("--dump-tools печатает JSON");
     let tools = value["tools"].as_array().expect("tools — массив");
     assert!(
-        tools.len() >= 15,
-        "ожидалось >=15 tools, получено {}",
+        tools.len() >= 20,
+        "ожидалось >=20 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools
@@ -156,6 +171,10 @@ fn mcp_tools_cover_required_names() {
         "open_part",
         "save_part",
         "add_feature",
+        "update_feature",
+        "delete_feature",
+        "reorder_feature",
+        "freeze_feature",
         "list_features",
         "get_feature",
         "evaluate",
@@ -163,6 +182,7 @@ fn mcp_tools_cover_required_names() {
         "validate",
         "export_step",
         "export_stl",
+        "export_3mf",
         "measure",
         "render_snapshot",
         "list_examples",
@@ -490,6 +510,361 @@ fn mcp_stdio_full_cycle() {
     assert_eq!(unknown["error"]["code"], -32601);
     let bad_params = client.request("tools/call", json!({ "arguments": {} }));
     assert_eq!(bad_params["error"]["code"], -32602);
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_edit_freeze_export_3mf_scenario() {
+    let root = scratch_dir("edit");
+    let mut client = Client::spawn(&root);
+
+    // tools/list: ровно 20 инструментов, включая пять новых.
+    let list = client.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().expect("tools — массив");
+    assert_eq!(
+        tools.len(),
+        20,
+        "ожидалось 20 tools, получено {}",
+        tools.len()
+    );
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for required in [
+        "update_feature",
+        "delete_feature",
+        "reorder_feature",
+        "freeze_feature",
+        "export_3mf",
+    ] {
+        assert!(names.contains(&required), "нет инструмента {required}");
+    }
+
+    // new_part → box 40×40×10 @ [0,0,5] → 16000 мм³.
+    let created = client.call("new_part", json!({ "name": "edit_test" }));
+    assert_eq!(created["isError"], false, "new_part: {created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "name": "base", "size": [40, 40, 10], "at": [0, 0, 5] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "add box: {added}");
+    assert!((volume_of(&added) - 16000.0).abs() < 1e-3);
+
+    // hole A: cut r=3 насквозь в [10,0,10].
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "hole", "name": "bore_a", "radius": 3, "at": [10, 0, 10] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "add hole A: {added}");
+    let expected = 16000.0 - std::f64::consts::PI * 9.0 * 10.0;
+    assert!(
+        (volume_of(&added) - expected).abs() < 1e-2,
+        "объём после hole r=3: {}",
+        volume_of(&added)
+    );
+
+    // hole B: cut r=2 насквозь в [-10,0,10].
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "hole", "name": "bore_b", "radius": 2, "at": [-10, 0, 10] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "add hole B: {added}");
+    assert_eq!(structured(&added)["feature_count"], 3);
+    let expected = 16000.0 - std::f64::consts::PI * (90.0 + 40.0);
+    assert!(
+        (volume_of(&added) - expected).abs() < 1e-2,
+        "объём после двух отверстий: {}",
+        volume_of(&added)
+    );
+
+    // update_feature: radius 3 → 5 у hole A (index 1).
+    let updated = client.call(
+        "update_feature",
+        json!({ "part_id": part_id, "index": 1, "patch": { "radius": 5 } }),
+    );
+    assert_eq!(updated["isError"], false, "update_feature: {updated}");
+    let updated_sc = structured(&updated);
+    assert_eq!(updated_sc["index"], 1);
+    assert_eq!(updated_sc["feature"]["type"], "hole");
+    assert_eq!(updated_sc["feature"]["radius"], 5.0);
+    assert_eq!(updated_sc["feature"]["name"], "bore_a");
+    assert_eq!(updated_sc["feature"]["mode"], "cut");
+    assert!(updated_sc["revision"].as_u64().unwrap_or(0) >= 4);
+    let expected_after_update = 16000.0 - std::f64::consts::PI * (250.0 + 40.0);
+    assert!(
+        (volume_of(&updated) - expected_after_update).abs() < 1e-2,
+        "объём после update radius=5: {}",
+        volume_of(&updated)
+    );
+
+    // update_feature: смена type запрещена (E_ARG), ревизия не растёт.
+    let type_patch = client.call(
+        "update_feature",
+        json!({ "part_id": part_id, "index": 1, "patch": { "type": "cylinder", "radius": 5 } }),
+    );
+    assert_eq!(
+        type_patch["isError"], true,
+        "type менять нельзя: {type_patch}"
+    );
+    assert_eq!(structured(&type_patch)["error"]["code"], "E_ARG");
+    // update_feature: первая фича не может стать cut — откат без роста ревизии.
+    let before = client.call("info", json!({ "part_id": part_id }));
+    let revision_before = structured(&before)["revision"].as_u64().expect("revision");
+    let bad_first = client.call(
+        "update_feature",
+        json!({ "part_id": part_id, "index": 0, "patch": { "mode": "cut" } }),
+    );
+    assert_eq!(
+        bad_first["isError"], true,
+        "первая фича не add: {bad_first}"
+    );
+    let bad_code = structured(&bad_first)["error"]["code"]
+        .as_str()
+        .expect("код ошибки");
+    assert!(bad_code.starts_with("E_"), "код не E_*: {bad_code}");
+    let after = client.call("info", json!({ "part_id": part_id }));
+    assert_eq!(
+        structured(&after)["revision"].as_u64().expect("revision"),
+        revision_before,
+        "ревизия выросла после ошибки update_feature"
+    );
+
+    // evaluate: объём изменился и равен ожидаемому.
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(evaluated["isError"], false, "evaluate: {evaluated}");
+    let evaluated_sc = structured(&evaluated);
+    assert_eq!(evaluated_sc["active_features"], 3);
+    let volume = evaluated_sc["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume");
+    assert!(
+        (volume - expected_after_update).abs() < 1e-2,
+        "объём evaluate после update: {volume} (ожидалось {expected_after_update})"
+    );
+
+    // reorder_feature: hole A (1) → 0 сделает первую фичу cut — ошибка, ничего не меняется.
+    let reordered = client.call(
+        "reorder_feature",
+        json!({ "part_id": part_id, "from": 1, "to": 0 }),
+    );
+    assert_eq!(reordered["isError"], true, "cut первой фичей: {reordered}");
+    let reorder_error = &structured(&reordered)["error"];
+    let reorder_code = reorder_error["code"].as_str().expect("код ошибки");
+    assert!(reorder_code.starts_with("E_"), "код не E_*: {reorder_code}");
+    assert!(
+        reorder_error["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(
+        feature_types(&listed),
+        vec!["box", "hole", "hole"],
+        "порядок изменился после ошибки reorder: {listed}"
+    );
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(
+        evaluated["isError"], false,
+        "evaluate после reorder: {evaluated}"
+    );
+    assert!(
+        (structured(&evaluated)["geometry"]["volume_mm3"]
+            .as_f64()
+            .unwrap()
+            - expected_after_update)
+            .abs()
+            < 1e-2
+    );
+
+    // delete_feature: удалить hole B (index 2).
+    let deleted = client.call("delete_feature", json!({ "part_id": part_id, "index": 2 }));
+    assert_eq!(deleted["isError"], false, "delete_feature: {deleted}");
+    let deleted_sc = structured(&deleted);
+    assert_eq!(deleted_sc["removed"]["type"], "hole");
+    assert_eq!(deleted_sc["removed"]["name"], "bore_b");
+    assert_eq!(deleted_sc["feature_count"], 2);
+    assert_eq!(deleted_sc["active_through"], 1);
+    let expected_two = 16000.0 - std::f64::consts::PI * 250.0;
+    assert!(
+        (volume_of(&deleted) - expected_two).abs() < 1e-2,
+        "объём после delete: {}",
+        volume_of(&deleted)
+    );
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(
+        evaluated["isError"], false,
+        "evaluate после delete: {evaluated}"
+    );
+    let evaluated_sc = structured(&evaluated);
+    assert_eq!(evaluated_sc["active_features"], 2);
+    assert!((evaluated_sc["geometry"]["volume_mm3"].as_f64().unwrap() - expected_two).abs() < 1e-2);
+
+    // delete_feature: первая оставшаяся фича — hole (cut) → ошибка, фича на месте.
+    let bad_delete = client.call("delete_feature", json!({ "part_id": part_id, "index": 0 }));
+    assert_eq!(
+        bad_delete["isError"], true,
+        "cut не может стать первой: {bad_delete}"
+    );
+    let bad_delete_code = structured(&bad_delete)["error"]["code"]
+        .as_str()
+        .expect("код ошибки");
+    assert!(
+        bad_delete_code.starts_with("E_"),
+        "код не E_*: {bad_delete_code}"
+    );
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(
+        feature_types(&listed),
+        vec!["box", "hole"],
+        "история изменилась после ошибки delete: {listed}"
+    );
+
+    // freeze_feature through=1: активен только box → 16000 мм³.
+    let frozen = client.call(
+        "freeze_feature",
+        json!({ "part_id": part_id, "through": 1 }),
+    );
+    assert_eq!(frozen["isError"], false, "freeze_feature: {frozen}");
+    let frozen_sc = structured(&frozen);
+    assert_eq!(frozen_sc["active_through"], 0);
+    assert_eq!(frozen_sc["active_features"], 1);
+    assert_eq!(frozen_sc["inactive_features"], 1);
+    let frozen_volume = frozen_sc["evaluation"]["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume freeze");
+    assert!(
+        (frozen_volume - 16000.0).abs() < 1e-3,
+        "объём активного префикса: {frozen_volume}"
+    );
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(
+        evaluated["isError"], false,
+        "evaluate при freeze: {evaluated}"
+    );
+    let evaluated_sc = structured(&evaluated);
+    assert_eq!(evaluated_sc["active_features"], 1);
+    let frozen_eval_volume = evaluated_sc["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume");
+    assert!(
+        (frozen_eval_volume - 16000.0).abs() < 1e-3,
+        "evaluate при freeze должен строить только box: {frozen_eval_volume}"
+    );
+
+    // freeze_feature through=null: снять ограничение, снова 2 фичи.
+    let unfrozen = client.call(
+        "freeze_feature",
+        json!({ "part_id": part_id, "through": null }),
+    );
+    assert_eq!(unfrozen["isError"], false, "freeze null: {unfrozen}");
+    let unfrozen_sc = structured(&unfrozen);
+    assert_eq!(unfrozen_sc["active_through"], 1);
+    assert_eq!(unfrozen_sc["active_features"], 2);
+    assert_eq!(unfrozen_sc["inactive_features"], 0);
+    let volume = unfrozen_sc["evaluation"]["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume");
+    assert!(
+        (volume - expected_two).abs() < 1e-2,
+        "объём после freeze null: {volume}"
+    );
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(
+        evaluated["isError"], false,
+        "evaluate после freeze null: {evaluated}"
+    );
+    assert!(
+        (structured(&evaluated)["geometry"]["volume_mm3"]
+            .as_f64()
+            .unwrap()
+            - expected_two)
+            .abs()
+            < 1e-2
+    );
+
+    // export_3mf: файл начинается с PK и содержит <model.
+    let exported = client.call(
+        "export_3mf",
+        json!({ "part_id": part_id, "path": "out/edit.3mf" }),
+    );
+    assert_eq!(exported["isError"], false, "export_3mf: {exported}");
+    let exported_sc = structured(&exported);
+    assert_eq!(exported_sc["format"], "3mf");
+    assert_eq!(exported_sc["path"], "out/edit.3mf");
+    assert!(exported_sc["bytes"].as_u64().unwrap_or(0) > 100);
+    assert!(
+        (exported_sc["geometry"]["volume_mm3"]
+            .as_f64()
+            .expect("volume")
+            - expected_two)
+            .abs()
+            < 1e-2
+    );
+    let path = root.join("out/edit.3mf");
+    let bytes = std::fs::read(&path).expect("out/edit.3mf существует");
+    assert_eq!(
+        bytes.len() as u64,
+        exported_sc["bytes"].as_u64().expect("bytes"),
+        "bytes не совпадает с размером файла"
+    );
+    assert!(bytes.starts_with(b"PK\x03\x04"), "3MF не начинается с PK");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("<model"), "в 3MF нет <model");
+    assert!(
+        text.contains("3D/3dmodel.model"),
+        "в 3MF нет модели 3D/3dmodel.model"
+    );
+    // Повторная запись без overwrite — E_STATE.
+    let again = client.call(
+        "export_3mf",
+        json!({ "part_id": part_id, "path": "out/edit.3mf" }),
+    );
+    assert_eq!(
+        again["isError"], true,
+        "ожидалась защита от перезаписи: {again}"
+    );
+    assert_eq!(structured(&again)["error"]["code"], "E_STATE");
+
+    // Нельзя удалить последнюю фичу (E_STATE).
+    let single = client.call("new_part", json!({ "name": "single" }));
+    let single_id = structured(&single)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": single_id,
+            "feature": { "type": "box", "size": [10, 10, 10] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "add box в single: {added}");
+    let last = client.call(
+        "delete_feature",
+        json!({ "part_id": single_id, "index": 0 }),
+    );
+    assert_eq!(
+        last["isError"], true,
+        "последнюю фичу удалять нельзя: {last}"
+    );
+    assert_eq!(structured(&last)["error"]["code"], "E_STATE");
 
     client.shutdown();
     let _ = std::fs::remove_dir_all(&root);
