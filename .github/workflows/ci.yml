@@ -34,6 +34,25 @@ jobs:
       - name: Test
         run: cargo test --verbose
 
+      - name: Bench — размер release-бинарника
+        run: |
+          cargo build --release
+          ls -lh target/release/qubite-cad
+          echo "размер в байтах: $(stat -c %s target/release/qubite-cad)"
+          du -h target/release/qubite-cad
+
+      - name: Bench — время релизных тестов и пик RSS
+        run: |
+          set -e
+          if [ -x /usr/bin/time ]; then
+            /usr/bin/time -v cargo test --release -- --test-threads=1 2>bench.log
+            grep -Ei "wall clock|maximum resident set size" bench.log || true
+          else
+            t0=$(date +%s)
+            cargo test --release -- --test-threads=1
+            echo "релизные тесты: $(( $(date +%s) - t0 )) с"
+          fi
+
       - name: Smoke test — box with through-hole to STEP + STL
         run: |
           mkdir -p examples_output

@@ -1,0 +1,47 @@
+name: Release
+
+# Сборка релизного артефакта на Linux. Продукт Linux-only — матрицы Windows/macOS нет.
+# Запускается на push тега v* или вручную (workflow_dispatch).
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release --verbose
+        timeout-minutes: 30
+
+      - name: Test (release)
+        run: cargo test --release
+
+      - name: Strip binary
+        run: strip target/release/qubite-cad
+
+      - name: Inspect artifact
+        run: |
+          ls -lh target/release/qubite-cad
+          du -h target/release/qubite-cad
+          sha256sum target/release/qubite-cad
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qubite-cad-linux-x86_64
+          path: target/release/qubite-cad
