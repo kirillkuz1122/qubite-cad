@@ -521,7 +521,7 @@ fn exit_code(err: &CadError) -> u8 {
         CadError::Json(_) | CadError::InvalidParameter(_) => EXIT_MODEL,
         CadError::BooleanFailed | CadError::StepValidation(_) => EXIT_KERNEL,
         CadError::Io { .. } => EXIT_IO,
-        CadError::SketchUnsatisfied(_) => EXIT_OTHER,
+        CadError::SketchUnsatisfied(_) | CadError::Viewport(_) => EXIT_OTHER,
     }
 }
 
@@ -531,7 +531,7 @@ fn error_kind(err: &CadError) -> &'static str {
         CadError::Json(_) | CadError::InvalidParameter(_) => "model",
         CadError::BooleanFailed | CadError::StepValidation(_) => "kernel",
         CadError::Io { .. } => "io",
-        CadError::SketchUnsatisfied(_) => "other",
+        CadError::SketchUnsatisfied(_) | CadError::Viewport(_) => "other",
     }
 }
 

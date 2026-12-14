@@ -24,6 +24,16 @@ cargo test
 
 Требования: Rust 1.99+, Linux, C++-компилятор для FFI-слоя. OpenCASCADE линкуется статически и собирается вместе с крейтом — системный OCCT ставить не нужно.
 
+### Вьюпорт (offscreen-рендер, feature `viewport`)
+
+Модуль `viewport` отключаемый: без фичи крейт не тянет wgpu и собирается как чистое ядро.
+
+```bash
+cargo test --features viewport --test viewport   # камера, сетка куба, RGBA-кадр, PNG
+```
+
+Нужен любой wgpu-адаптер (GPU или software: Vulkan/lavapipe, GL/llvmpipe). Если адаптера нет, тесты печатают `skip: no adapter` и проходят.
+
 ## Архитектура
 
 | Модуль | Назначение |
@@ -32,6 +42,7 @@ cargo test
 | `boolean` | Объединение, вычитание, пересечение тел (OpenCASCADE) |
 | `io` | Экспорт STEP и STL |
 | `part` | Параметрическая модель детали (JSON) → тело |
+| `viewport` | Offscreen-рендер без окна: камера, сетка из `Solid`, PNG (feature `viewport`) |
 | `error` | Единый тип ошибок |
 | `cli` | Командный интерфейс `qc` (clap): `demo`, `build`, `export`, `info`, `validate` |
 

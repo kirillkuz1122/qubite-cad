@@ -35,4 +35,9 @@ pub enum CadError {
     /// остатки за отведённые итерации.
     #[error("sketch constraints cannot be satisfied: {0}")]
     SketchUnsatisfied(String),
+
+    /// Ошибка модуля вьюпорта (feature `viewport`): тесселяция тела,
+    /// создание wgpu-устройства, рендер кадра или запись PNG.
+    #[error("viewport error: {0}")]
+    Viewport(String),
 }

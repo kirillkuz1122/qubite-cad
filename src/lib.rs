@@ -8,7 +8,8 @@
 //! - [`io`] — экспорт STEP/STL;
 //! - [`part`] — параметрическая модель детали;
 //! - [`sketch`] — 2D-скетчер с ограничениями;
-//! - [`error`] — единый тип ошибок.
+//! - [`error`] — единый тип ошибок;
+//! - [`viewport`] — offscreen-рендер (feature `viewport`, wgpu/glam/PNG).
 
 pub mod boolean;
 pub mod error;
@@ -17,6 +18,8 @@ pub mod io;
 pub mod kernel;
 pub mod part;
 pub mod sketch;
+#[cfg(feature = "viewport")]
+pub mod viewport;
 
 /// Реэкспорт геометрического ядра: [`cadrum::Solid`] — тип тела, с которым
 /// работают все публичные функции крейта.
