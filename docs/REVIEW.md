@@ -203,3 +203,30 @@ src/cli/exit.rs             # ExitCode + маппинг CadError
 | 7 | Разнести `cli.rs` на `commands/*` и закрепить процесс: CI-матрица (viewport/gui/mcp/all-features/docs), синхронизация README/MCP.md/USAGE с кодом, `CHANGELOG.md`, тесты на коды возврата/валидацию JSON, исправление `SketchUnsatisfied` → код 2 | 3.0 | `src/cli.rs`, `.github/workflows/ci.yml`, `README.md`, `docs/MCP.md`, `docs/USAGE.md`, `cli.rs:1644-1651` | Дальше параллельные агенты не конфликтуют в одном файле, документация и CI ловят регрессии автоматически |
 
 Итого ≈ 14.5 человеко-дня. Дешёвые исправления вне топ-7, которые стоит сделать в том же заходе: убрать дубль doc-комментария `cli.rs:486-487`; добавить `sketch_extrude` в `--type`-подсказку; явно отклонять `--mode` у операций над телом; не молча игнорировать ошибку `gcode_info_file(...).ok()` в `cmd_slice` (`cli.rs:1383`); заменить `expect("len == 1")` в `boolean.rs:50` на `match` без panic (стилистически, инвариант уже доказан).
+
+---
+
+## 6. Статус исправлений (обновлено после ревью)
+
+| Пункт ревью | Статус | Где |
+|---|---|---|
+| 2.1.1 · 3MF `place_on_bed`: сдвиг по X | **исправлено** + регрессионный тест | `src/threemf.rs`, `tests/print.rs` |
+| 2.1.2 · MCP теряет `rollback`/`next_feature_id`, дубли имён | **исправлено**: `PartDoc` без теневых полей, `Part` целиком, round-trip тест | `src/mcp/model.rs`, `src/mcp/tools.rs`, `tests/mcp.rs` |
+| 2.1.3 · MCP сохраняет пустую деталь | **исправлено** (запрет `E_STATE`) | `src/mcp/tools.rs` |
+| 2.1.4 · «Атомарная» запись без lock/уникальных temp | **исправлено**: `src/atomic.rs`, lock через `create_new`, уникальные temp, `tmp+rename` для STEP/STL/GUI/MCP | `src/atomic.rs`, `src/io.rs`, `src/cli.rs`, `src/mcp/sandbox.rs` |
+| 2.1.5 · `find_failing_index` O(n²) и не видит последнюю фичу | **исправлено**: `evaluate_report().failed_at` | `src/mcp/model.rs` |
+| 2.1.6 · Паники на пустых/невалидных входах (`check_mesh`, `mesh_bounds`, `point_in_polygon`) | **исправлено** | `src/check.rs`, `src/part.rs` |
+| 2.1.9 · Неограниченный `linear_pattern.count` | **исправлено**: лимит `MAX_PATTERN_COUNT` (CLI/MCP/JSON) | `src/part.rs`, `src/mcp/model.rs` |
+| 2.1.10 · 3MF `parts` без верхнего предела | **исправлено** (лимит 500) | `src/threemf.rs` |
+| 2.2 · Документация отстала (MCP.md, README, USAGE) | **исправлено**: MCP.md (20 tools, 15 типов), README, CHANGELOG | `docs/`, `README.md`, `CHANGELOG.md` |
+| 2.3.1 · GUI: двойной пересчёт геометрии | **исправлено**: `Change.report` используется напрямую; rename/enable без пересборки | `src/gui.rs`, `src/history.rs` |
+| 2.5 · Нет property/fuzz-тестов | **добавлено**: `tests/fuzz_part.rs` (14 тестов, 500 случайных входов + регрессии + round-trip примеров) | `tests/fuzz_part.rs` |
+| 4.3–4.5 · CI-матрица, CHANGELOG, релизный чеклист | **сделано**: jobs `viewport`, `gui`, `mcp`; `CHANGELOG.md`; релиз на ubuntu-22.04 с `qc-mcp` | `.github/workflows/`, `CHANGELOG.md` |
+| 4.1 · Разнести `cli.rs` по модулям | **в работе** (ветка `feat/cli-modules`): `src/commands/*` | `src/commands/` |
+
+### Осталось из идей (не сделано в этот заход)
+- MCP: батч-операции (`apply_edits` с `expected_revision`), `--read-only`/audit log, инструменты sketch-* (в MCP).
+- 3MF: одна `<mesh>` на N `<item>` (экономия размера для `--parts`).
+- Preflight `check-print` перед `qc slice`; «печатный пакет» `qc print` (3MF + срез + отчёт одной командой).
+- `qc doctor --fix` (починка инвариантов истории), дисковый кэш по хэшу модели.
+- Property-тесты на булевы (сейчас — только `fuzz_part`).
