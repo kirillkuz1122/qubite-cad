@@ -1,0 +1,60 @@
+//! `qc info`: метаданные детали, габариты и число граней.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Args;
+use serde_json::json;
+
+use qubite_cad::error::CadError;
+
+use super::{bbox_line, merge_geometry, print_json, read_part};
+use crate::cli::Cli;
+
+/// Параметры справки о детали.
+#[derive(Debug, Args)]
+pub struct InfoArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+}
+
+/// `qc info`: метаданные детали и, если геометрия строится, габариты и грани.
+///
+/// Ошибка построения тела не делает команду неуспешной: `info` показывает всё,
+/// что удалось узнать, и сообщает, почему геометрия не построена.
+pub fn run(cli: &Cli, args: &InfoArgs) -> Result<ExitCode, CadError> {
+    let part = read_part(&args.part)?;
+    let features = part.features.len();
+    let evaluation = part.evaluate();
+
+    if cli.json {
+        let mut value = json!({
+            "command": "info",
+            "name": part.name,
+            "units": part.units,
+            "schema_version": part.schema_version,
+            "features": features,
+            "evaluated": evaluation.is_ok(),
+        });
+        match &evaluation {
+            Ok(solid) => merge_geometry(&mut value, solid),
+            Err(err) => value["error"] = json!(err.to_string()),
+        }
+        print_json(&value)?;
+    } else if !cli.quiet {
+        println!("Имя: {}", part.name);
+        println!("Единицы: {}", part.units);
+        println!("Фич: {features}");
+        match &evaluation {
+            Ok(solid) => {
+                println!("{}", bbox_line(solid));
+                println!("Граней: {}", solid.iter_face().count());
+                println!("Объём: {:.3} мм³", solid.volume());
+            }
+            Err(err) => println!("Геометрия: не построена — {err}"),
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
