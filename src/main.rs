@@ -35,16 +35,17 @@ fn main() {
     let meta = std::fs::metadata("examples_output/box.stp").unwrap();
     println!(
         "OK: box {}x{}x{} built in {:?}, STEP file {} bytes",
-        dims[0], dims[1], dims[2],
+        dims[0],
+        dims[1],
+        dims[2],
         t.elapsed(),
         meta.len()
     );
 
     // Re-parse the STEP to prove it round-trips.
-    let parsed = ruststep::parser::parse(
-        &std::fs::read_to_string("examples_output/box.stp").unwrap(),
-    )
-    .map_err(|e| format!("parse failed: {e:?}"));
+    let parsed =
+        ruststep::parser::parse(&std::fs::read_to_string("examples_output/box.stp").unwrap())
+            .map_err(|e| format!("parse failed: {e:?}"));
     match parsed {
         Ok(_) => println!("STEP re-parse: Ok"),
         Err(e) => {
