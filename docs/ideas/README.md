@@ -19,7 +19,10 @@
 | [fusion-migration.md](fusion-migration.md) | Карта соответствия Fusion 360 → qc, приоритеты для 3D-печати, UX, онбординг |
 | [sketch-and-features.md](sketch-and-features.md) | Скетчер (плоскости, ограничения, дуги) и фичи (hole, pattern, mirror, shell, fillet по рёбрам…) |
 | [print-and-export.md](print-and-export.md) | 3MF/STL/STEP/glTF, проверка перед печатью, рендеры, печать по сети |
+| [slicer-integration.md](slicer-integration.md) | **OrcaSlicer внутрь продукта**: `qc slice`, меню «Печать», превью G-code, AGPL-заметки |
+| [print-templates.md](print-templates.md) | **шаблоны для печати**: корпус+крышка (enclosure), gridfinity-бокс, подставки |
 | [ux-and-params.md](ux-and-params.md) | Именованные параметры и выражения, окно GUI, undo/redo, CLI-докер |
+| [answers.md](answers.md) | зафиксированные ответы Кирилла по приоритетам (что печатает, демо №1, OrcaSlicer) |
 
 ## Общая картина
 
