@@ -389,7 +389,7 @@ impl MeshData {
 /// треугольников, затем нормировка. Вырожденные вершины получают `+Z`.
 fn normals_by_triangles(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut accumulated = vec![Vec3::ZERO; positions.len()];
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         let [i0, i1, i2] = [triangle[0], triangle[1], triangle[2]];
         let (a, b, c) = (
             Vec3::from_array(positions[i0 as usize]),
@@ -700,7 +700,7 @@ impl OffscreenRenderer {
     ///   число нормалей не совпадает с числом вершин;
     /// - [`CadError::Viewport`] — ошибка wgpu (валидация, `map_async`, чтение).
     pub fn render(&mut self, mesh: &MeshData, cam: &Camera) -> Result<Vec<u8>, CadError> {
-        if mesh.is_empty() || mesh.indices.len() % 3 != 0 {
+        if mesh.is_empty() || !mesh.indices.len().is_multiple_of(3) {
             return Err(CadError::InvalidParameter(format!(
                 "mesh: ожидается непустая сетка с числом индексов, кратным 3; \
                  получено {} вершин и {} индексов",

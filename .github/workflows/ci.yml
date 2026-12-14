@@ -61,3 +61,30 @@ jobs:
           test -s examples_output/demo.stp
           test -s examples_output/demo.stl
           head -5 examples_output/demo.stp
+
+  mcp:
+    # MCP-сервер qc-mcp: сборка + интеграционные тесты реального JSON-RPC-обмена.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (mcp)
+        run: cargo clippy --features mcp --all-targets -- -D warnings
+
+      - name: Test qc-mcp
+        run: cargo test --features mcp --test mcp -- --nocapture
+
+      - name: Smoke — dump-tools
+        run: |
+          cargo build --release --features mcp --bin qc-mcp
+          ./target/release/qc-mcp --dump-tools | head -c 200
+          echo
+          ./target/release/qc-mcp --dump-tools | grep -c '"name"'
