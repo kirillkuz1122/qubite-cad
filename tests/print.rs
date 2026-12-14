@@ -215,6 +215,45 @@ fn export_3mf_parts_makes_four_objects_with_transforms() {
 }
 
 #[test]
+fn export_3mf_place_on_bed_does_not_shift_x() {
+    let dir = temp_dir("3mf-place-x");
+    let path = dir.join("asym.3mf");
+    // Асимметричная деталь: x∈[100,120], y∈[-5,5], z∈[-10,10].
+    let solid = make_box([20.0, 10.0, 20.0], [110.0, 0.0, 0.0]).expect("бокс");
+
+    export_3mf_parts(&solid, "asym", &path, 0.05, 1, 5.0, true).expect("export_3mf_parts failed");
+    let bytes = fs::read(&path).expect("3mf не найден");
+    let xml = model_xml(&bytes);
+    let (vertices, _) = parse_model(&xml);
+
+    let min_x = vertices.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
+    let max_x = vertices
+        .iter()
+        .map(|v| v[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = vertices.iter().map(|v| v[1]).fold(f64::INFINITY, f64::min);
+    let max_y = vertices
+        .iter()
+        .map(|v| v[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_z = vertices.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+
+    assert!(
+        (min_x - 100.0).abs() < 1e-6,
+        "min_x сдвинулся: {min_x} (ожидалось 100)"
+    );
+    assert!(
+        (max_x - 120.0).abs() < 1e-6,
+        "max_x сдвинулся: {max_x} (ожидалось 120)"
+    );
+    assert!((min_y + 5.0).abs() < 1e-6, "min_y = {min_y}");
+    assert!((max_y - 5.0).abs() < 1e-6, "max_y = {max_y}");
+    assert!(min_z.abs() < 1e-6, "min_z = {min_z}, ожидалось 0");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn export_3mf_rejects_bad_tolerance_and_parts() {
     let dir = temp_dir("3mf-bad");
     let cube = cube_20();
@@ -226,6 +265,8 @@ fn export_3mf_rejects_bad_tolerance_and_parts() {
         assert!(!path.exists(), "файл не должен создаваться");
     }
     let err = export_3mf_parts(&cube, "cube", &path, 0.05, 0, 5.0, false).expect_err("parts=0");
+    assert!(matches!(err, CadError::InvalidParameter(_)), "{err:?}");
+    let err = export_3mf_parts(&cube, "cube", &path, 0.05, 501, 5.0, false).expect_err("parts>500");
     assert!(matches!(err, CadError::InvalidParameter(_)), "{err:?}");
 
     let _ = fs::remove_dir_all(&dir);

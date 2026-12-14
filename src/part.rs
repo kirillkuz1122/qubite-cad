@@ -82,6 +82,9 @@ pub const UNITS_MM: &str = "mm";
 /// Ограничение длины имени фичи, символов.
 pub const MAX_FEATURE_NAME_LEN: usize = 64;
 
+/// Максимум копий линейного массива (`linear_pattern.count`).
+pub const MAX_PATTERN_COUNT: u32 = 1000;
+
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
@@ -978,7 +981,6 @@ impl Part {
             if !feature.enabled {
                 continue;
             }
-            let is_first = solid.is_none();
             match apply_kind(solid.as_ref(), &self.features, i) {
                 Ok(next) => solid = Some(next),
                 Err(err) => {
@@ -986,7 +988,6 @@ impl Part {
                     break;
                 }
             }
-            debug_assert!(is_first || solid.is_some());
         }
         if let Some(solid) = solid {
             return Ok(solid);
@@ -1003,6 +1004,12 @@ impl Part {
     /// ошибке. См. [`EvalReport`].
     pub fn evaluate_report(&self) -> EvalReport {
         self.build_report().0
+    }
+
+    /// Строит отчёт и первичную ошибку одним проходом (для обогащения ошибки
+    /// индексом проблемной фичи в MCP).
+    pub fn evaluate_detailed(&self) -> (EvalReport, Option<CadError>) {
+        self.build_report()
     }
 
     /// Внутренний построитель: возвращает отчёт и первичную ошибку в виде
@@ -1321,6 +1328,11 @@ fn apply_pattern(
             "count: ожидается не меньше 1".to_string(),
         ));
     }
+    if *count > MAX_PATTERN_COUNT {
+        return Err(CadError::InvalidParameter(format!(
+            "count: допустимо 1..={MAX_PATTERN_COUNT}, получено {count}"
+        )));
+    }
     if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
         return Err(CadError::InvalidParameter(
             "dx/dy/dz: ожидаются конечные числа".to_string(),
@@ -1435,6 +1447,11 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
                 return Err(CadError::InvalidParameter(
                     "count: ожидается не меньше 1".to_string(),
                 ));
+            }
+            if *count > MAX_PATTERN_COUNT {
+                return Err(CadError::InvalidParameter(format!(
+                    "count: допустимо 1..={MAX_PATTERN_COUNT}, получено {count}"
+                )));
             }
             Ok(())
         }
@@ -1957,6 +1974,9 @@ fn validate_holes(outer: &[[f64; 2]], holes: &[Circle2]) -> Result<(), CadError>
 
 /// Площадь многоугольника по формуле шнуровки (модуль ориентированной).
 fn polygon_area(points: &[[f64; 2]]) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
     let mut doubled = 0.0;
     for (index, start) in points.iter().enumerate() {
         let end = points[(index + 1) % points.len()];
@@ -1970,6 +1990,9 @@ fn polygon_area(points: &[[f64; 2]]) -> f64 {
 /// Точка на границе считается лежащей внутри: для отверстий это отсекается
 /// отдельной проверкой зазора до рёбер.
 fn point_in_polygon(points: &[[f64; 2]], point: [f64; 2]) -> bool {
+    if points.is_empty() {
+        return false;
+    }
     let [px, py] = point;
     let mut inside = false;
     let mut previous = points.len() - 1;
@@ -2023,6 +2046,7 @@ mod tests {
         assert!(point_in_polygon(&square, [2.0, 2.0]));
         assert!(!point_in_polygon(&square, [5.0, 2.0]));
         assert!(!point_in_polygon(&square, [2.0, -1.0]));
+        assert!(!point_in_polygon(&[], [0.0, 0.0]));
     }
 
     #[test]

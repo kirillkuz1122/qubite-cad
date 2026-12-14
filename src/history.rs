@@ -8,7 +8,8 @@
 
 use crate::error::CadError;
 use crate::part::{
-    EdgeSelector, EvalReport, Feature, FeatureKind, MAX_FEATURE_NAME_LEN, Mode, Part, validate_kind,
+    EdgeSelector, EvalReport, Feature, FeatureKind, FeatureStatus, MAX_FEATURE_NAME_LEN, Mode,
+    Part, validate_kind,
 };
 
 /// Команда изменения истории.
@@ -73,6 +74,9 @@ pub struct Change {
     pub report: EvalReport,
     /// `id` фичи, которую логично выделить после команды.
     pub focus_id: Option<u32>,
+    /// Менялась ли геометрия: `false` для `Rename` и no-op `SetEnabled`
+    /// (тогда GUI не пересобирает сеть).
+    pub geometry_changed: bool,
 }
 
 /// Применяет команду к детали. При ошибке аргументов `part` не меняется.
@@ -81,10 +85,109 @@ pub struct Change {
 /// [`CadError::InvalidParameter`] — некорректная позиция/id/имя/тип или
 /// попытка удалить последнюю фичу.
 pub fn apply(part: &mut Part, command: HistoryCommand) -> Result<Change, CadError> {
+    let mut previous = None;
+    apply_with_previous(part, command, &mut previous)
+}
+
+/// Применяет команду, переиспользуя `previous` для `Rename`/`SetEnabled`,
+/// когда геометрия заведомо не меняется (без повторного `evaluate_report`).
+/// Для остальных команд (или если старый отчёт не подходит) строит новый
+/// отчёт; на ошибке аргументов `previous` не расходуется.
+///
+/// # Errors
+/// Как у [`apply`].
+pub fn apply_with_previous(
+    part: &mut Part,
+    command: HistoryCommand,
+    previous: &mut Option<EvalReport>,
+) -> Result<Change, CadError> {
+    enum Reuse {
+        None,
+        Rename(usize),
+        SetEnabled { position: usize, enabled: bool },
+    }
+    let reuse = match &command {
+        HistoryCommand::Rename { position, .. } => Reuse::Rename(*position),
+        HistoryCommand::SetEnabled { position, enabled } => Reuse::SetEnabled {
+            position: *position,
+            enabled: *enabled,
+        },
+        _ => Reuse::None,
+    };
     let focus_id = execute(part, command)?;
     normalize_rollback(part);
+    match reuse {
+        Reuse::Rename(position) => {
+            if let Some(mut report) = previous.take() {
+                refresh_error_name(&mut report, part, position);
+                return Ok(Change {
+                    report,
+                    focus_id,
+                    geometry_changed: false,
+                });
+            }
+        }
+        Reuse::SetEnabled { position, enabled } => {
+            if let Some(report) = previous.take()
+                && let Some(report) = reuse_set_enabled(report, position, enabled)
+            {
+                return Ok(Change {
+                    report,
+                    focus_id,
+                    geometry_changed: false,
+                });
+            }
+        }
+        Reuse::None => *previous = None,
+    }
     let report = part.evaluate_report();
-    Ok(Change { report, focus_id })
+    Ok(Change {
+        report,
+        focus_id,
+        geometry_changed: true,
+    })
+}
+
+/// Обновляет имя в сообщении ошибки переименованной фичи.
+fn refresh_error_name(report: &mut EvalReport, part: &Part, position: usize) {
+    let Some(FeatureStatus::Error { message }) = report.statuses.get_mut(position) else {
+        return;
+    };
+    let Some(feature) = part.features.get(position) else {
+        return;
+    };
+    let rest = message
+        .split_once("): ")
+        .map_or(message.as_str(), |(_, tail)| tail);
+    let name = feature
+        .name
+        .clone()
+        .unwrap_or_else(|| feature.kind.type_name().to_string());
+    *message = format!(
+        "features[{position}] (id={}, «{}», {}): {rest}",
+        feature.id,
+        name,
+        feature.kind.type_name()
+    );
+}
+
+/// Переиспользует отчёт для `SetEnabled`, только если изменение не влияет на
+/// построенное тело/статусы (подавленная/заблокированная/за маркером фича или
+/// no-op). Иначе возвращает `None` — нужен новый `evaluate_report`.
+fn reuse_set_enabled(mut report: EvalReport, position: usize, enabled: bool) -> Option<EvalReport> {
+    let old_status = report.statuses.get(position)?;
+    match (old_status, enabled) {
+        (FeatureStatus::AfterRollback, _) | (FeatureStatus::Disabled, false) => Some(report),
+        (FeatureStatus::Disabled, true) => None,
+        (FeatureStatus::Ok, true) | (FeatureStatus::Error { .. }, true) => Some(report),
+        (FeatureStatus::Ok, false) | (FeatureStatus::Error { .. }, false) => None,
+        (FeatureStatus::Blocked, true) => Some(report),
+        (FeatureStatus::Blocked, false) => {
+            // Фича уже не строилась из-за ошибки выше — меняется только статус.
+            report.statuses[position] = FeatureStatus::Disabled;
+            Some(report)
+        }
+    }
 }
 
 /// Выполняет мутацию и возвращает `id` фичи в фокусе.

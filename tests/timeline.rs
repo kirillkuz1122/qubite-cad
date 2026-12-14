@@ -340,6 +340,67 @@ fn history_command_rules() {
     assert_eq!(p.rollback, None);
 }
 
+#[test]
+fn metadata_history_commands_reuse_previous_report() {
+    let json = r#"{
+      "schema_version": 2,
+      "name": "meta",
+      "units": "mm",
+      "next_feature_id": 4,
+      "features": [
+        {"id": 1, "name": "plate", "type": "box", "size": [20, 20, 10], "at": [0, 0, 5], "mode": "add"},
+        {"id": 2, "name": "bad", "type": "fillet_all", "radius": 100.0},
+        {"id": 3, "name": "tail", "type": "box", "size": [5, 5, 5], "at": [0, 0, 12], "mode": "add"}
+      ]
+    }"#;
+    let mut part = Part::from_json(json).expect("parse");
+    let mut previous = Some(part.evaluate_report());
+    let change = history::apply_with_previous(
+        &mut part,
+        HistoryCommand::Rename {
+            position: 1,
+            name: Some("плохой".to_string()),
+        },
+        &mut previous,
+    )
+    .expect("rename");
+    assert!(!change.geometry_changed);
+    assert!(previous.is_none(), "старый отчёт передан в Change");
+    assert_eq!(change.report.failed_at, Some(1));
+    match &change.report.statuses[1] {
+        FeatureStatus::Error { message } => assert!(message.contains("плохой"), "{message}"),
+        other => panic!("ожидалась ошибка, получено {other:?}"),
+    }
+
+    // Подавление заблокированной фичи не меняет геометрию.
+    let mut previous = Some(change.report);
+    let change = history::apply_with_previous(
+        &mut part,
+        HistoryCommand::SetEnabled {
+            position: 2,
+            enabled: false,
+        },
+        &mut previous,
+    )
+    .expect("disable blocked");
+    assert!(!change.geometry_changed);
+    assert!(matches!(change.report.statuses[2], FeatureStatus::Disabled));
+
+    // Подавление активной фичи меняет тело — отчёт пересчитывается.
+    let mut previous = Some(change.report);
+    let change = history::apply_with_previous(
+        &mut part,
+        HistoryCommand::SetEnabled {
+            position: 0,
+            enabled: false,
+        },
+        &mut previous,
+    )
+    .expect("disable active");
+    assert!(change.geometry_changed);
+    assert!(previous.is_none());
+}
+
 // ------------------------------------------------------------------ CLI ----
 
 fn run(args: &[&str]) -> std::process::Output {

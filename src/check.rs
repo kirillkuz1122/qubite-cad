@@ -127,8 +127,14 @@ pub fn check_mesh(positions: &[[f64; 3]], indices: &[u32], brep_volume: Option<f
     // Рёбра: (min,max) → (число обходов, сумма направлений ±1).
     let mut edges: HashMap<(u32, u32), (u32, i32)> = HashMap::new();
     let mut signed_volume = 0.0;
+    let mut invalid_index = false;
 
     for triangle in indices.as_chunks::<3>().0 {
+        if triangle.iter().any(|&index| index as usize >= vertices) {
+            invalid_index = true;
+            report.degenerate_triangles += 1;
+            continue;
+        }
         let i0 = remap[triangle[0] as usize];
         let i1 = remap[triangle[1] as usize];
         let i2 = remap[triangle[2] as usize];
@@ -177,7 +183,8 @@ pub fn check_mesh(positions: &[[f64; 3]], indices: &[u32], brep_volume: Option<f
         report.volume_error_percent = Some((signed_volume - brep).abs() / brep.abs() * 100.0);
     }
 
-    report.ok = report.triangles > 0
+    report.ok = !invalid_index
+        && report.triangles > 0
         && report.open_edges == 0
         && report.non_manifold_edges == 0
         && report.degenerate_triangles == 0
@@ -203,10 +210,13 @@ fn triple(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3]) -> f64 {
         + v0[2] * (v1[0] * v2[1] - v1[1] * v2[0])
 }
 
-/// Габариты сетки: `(min, max)` по X/Y/Z.
+/// Габариты сетки: `(min, max)` по X/Y/Z. Для пустого списка — нули.
 pub fn mesh_bounds(positions: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
-    let mut min = positions[0];
-    let mut max = positions[0];
+    let Some(first) = positions.first() else {
+        return ([0.0; 3], [0.0; 3]);
+    };
+    let mut min = *first;
+    let mut max = *first;
     for v in positions.iter().skip(1) {
         for axis in 0..3 {
             min[axis] = min[axis].min(v[axis]);
@@ -297,5 +307,18 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.triangles, 0);
         assert_eq!(report.winding, "degenerate");
+        assert_eq!(mesh_bounds(&[]), ([0.0; 3], [0.0; 3]));
+    }
+
+    #[test]
+    fn out_of_range_indices_do_not_panic() {
+        let (p, i) = unit_cube_mesh();
+        let mut bad = i;
+        bad[0] = 99;
+        let report = check_mesh(&p, &bad, None);
+        assert!(!report.ok);
+        assert!(report.degenerate_triangles > 0);
+        let report = check_mesh(&[], &[0, 1, 2], None);
+        assert!(!report.ok);
     }
 }
