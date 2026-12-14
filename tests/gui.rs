@@ -7,8 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use qubite_cad::gui::{
-    EXAMPLE_PARTS, QcApp, Shortcut, SketchEditor, SketchEntity, SketchTool, SnapKind, Status,
-    UNDO_LIMIT, ViewPreset, resolve_shortcut,
+    EXAMPLE_PARTS, PALETTE_COMMANDS, PaletteCommand, QcApp, Shortcut, SketchEditor, SketchEntity,
+    SketchTool, SnapKind, Status, UNDO_LIMIT, ViewPreset, bolt_hole_feature, palette_filter,
+    resolve_shortcut,
 };
 use qubite_cad::part::{FeatureKind, Mode, Part, Profile};
 
@@ -789,4 +790,148 @@ fn sketch_cut_appends_extrude_to_existing_part_and_undo_restores() {
     assert_eq!(app.part().expect("деталь").features.len(), 1);
     let restored = app.volume().expect("объём после undo");
     assert!((restored - cube_volume).abs() < 1e-6, "{restored}");
+}
+
+#[test]
+fn palette_filter_finds_commands_by_label_and_keywords() {
+    let all = palette_filter("");
+    assert_eq!(
+        all.len(),
+        PALETTE_COMMANDS.len(),
+        "пустой запрос — все команды"
+    );
+    assert!(
+        all.iter()
+            .any(|command| command.label().contains("Сохранить")),
+        "в палитре есть «Сохранить»"
+    );
+    assert!(
+        all.contains(&PaletteCommand::HoleWizard),
+        "в палитре есть мастер отверстий"
+    );
+    for query in ["сот", "s"] {
+        assert!(
+            palette_filter(query)
+                .iter()
+                .any(|command| command.label().contains("Сохранить")),
+            "запрос «{query}» должен находить «Сохранить»"
+        );
+    }
+    for query in ["skr", "скруг"] {
+        let found = palette_filter(query);
+        assert!(
+            found.contains(&PaletteCommand::FilletAll),
+            "запрос «{query}» должен находить скругление всех рёбер: {found:?}"
+        );
+    }
+    assert!(
+        palette_filter("отвер").contains(&PaletteCommand::HoleWizard),
+        "запрос «отвер» должен находить мастер отверстий"
+    );
+    assert!(
+        palette_filter("zzz").is_empty(),
+        "бессмысленный запрос ничего не находит"
+    );
+}
+
+#[test]
+fn bolt_hole_feature_uses_clearance_table() {
+    let m4 = bolt_hole_feature("M4", true, None, [0.0, 0.0], 5.0).expect("M4 сквозное");
+    assert_eq!(m4["type"], "hole");
+    assert_eq!(m4["mode"], "cut");
+    let radius = m4["radius"].as_f64().expect("radius");
+    assert!((radius - 2.15).abs() < 1e-9, "radius M4 = {radius}");
+    assert!(m4["depth"].is_null(), "сквозное отверстие: depth = null");
+    assert_eq!(m4["at"], serde_json::json!([0.0, 0.0, 5.0]));
+
+    let m3 = bolt_hole_feature("M3", false, Some(10.0), [12.0, -4.0], 7.5).expect("M3 глухое");
+    let radius = m3["radius"].as_f64().expect("radius");
+    assert!((radius - 1.6).abs() < 1e-9, "radius M3 = {radius}");
+    assert_eq!(m3["depth"].as_f64(), Some(10.0));
+    assert_eq!(m3["at"], serde_json::json!([12.0, -4.0, 7.5]));
+
+    assert!(
+        bolt_hole_feature("M7", true, None, [0.0, 0.0], 0.0).is_err(),
+        "неизвестный крепёж должен отвергаться"
+    );
+    assert!(
+        bolt_hole_feature("M4", false, None, [0.0, 0.0], 5.0).is_err(),
+        "глухое отверстие без глубины должно отвергаться"
+    );
+    assert!(
+        bolt_hole_feature("M4", false, Some(0.0), [0.0, 0.0], 5.0).is_err(),
+        "нулевая глубина должна отвергаться"
+    );
+}
+
+#[test]
+fn bolt_hole_feature_in_part_cuts_expected_volume() {
+    let hole = bolt_hole_feature("M4", true, None, [0.0, 0.0], 10.0).expect("фича hole");
+    let json = serde_json::json!({
+        "schema_version": 1,
+        "name": "плита",
+        "units": "mm",
+        "features": [
+            { "type": "box", "size": [40.0, 40.0, 10.0], "at": [0.0, 0.0, 5.0], "mode": "add" },
+            hole,
+        ]
+    });
+    let part = Part::from_json(&json.to_string()).expect("деталь с отверстием разбирается");
+    assert_eq!(part.features.len(), 2);
+    assert!(matches!(part.features[1].kind, FeatureKind::Hole { .. }));
+    let volume = part.evaluate().expect("деталь строится").volume();
+    let expected = 40.0 * 40.0 * 10.0 - std::f64::consts::PI * 2.15_f64.powi(2) * 10.0;
+    assert!(
+        (volume - expected).abs() < expected * 1e-6,
+        "объём {volume}, ожидалось {expected}"
+    );
+}
+
+#[test]
+fn gui_add_bolt_hole_pushes_undo_and_rebuilds() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON).expect("куб загружается");
+    let cube_volume = app.volume().expect("объём куба");
+    assert!((cube_volume - 1000.0).abs() < 1e-6);
+
+    app.add_bolt_hole("M4", true, None, [0.0, 0.0])
+        .expect("отверстие M4 добавляется");
+    let expected = 1000.0 - std::f64::consts::PI * 2.15_f64.powi(2) * 10.0;
+    let volume = app.volume().expect("объём после отверстия");
+    assert!(
+        (volume - expected).abs() < expected * 1e-6,
+        "объём {volume}, ожидалось {expected}"
+    );
+    let part = app.part().expect("деталь");
+    assert_eq!(part.features.len(), 2);
+    match &part.features[1].kind {
+        FeatureKind::Hole {
+            radius,
+            depth,
+            at,
+            mode,
+        } => {
+            assert!((radius - 2.15).abs() < 1e-9, "{radius}");
+            assert!(depth.is_none(), "сквозное отверстие");
+            assert!(
+                (at[0]).abs() < 1e-9 && (at[1]).abs() < 1e-9 && (at[2] - 5.0).abs() < 1e-4,
+                "at = верхняя поверхность куба: {at:?}"
+            );
+            assert_eq!(*mode, Mode::Cut);
+        }
+        other => panic!("ожидался Hole, получено {other:?}"),
+    }
+    assert_eq!(app.selected_feature(), Some(1));
+    assert!(app.can_undo(), "снимок для undo создан");
+
+    assert!(app.undo(), "undo убирает отверстие");
+    assert_eq!(app.part().expect("деталь").features.len(), 1);
+    let restored = app.volume().expect("объём после undo");
+    assert!((restored - cube_volume).abs() < 1e-6, "{restored}");
+
+    assert!(
+        app.add_bolt_hole("M7", true, None, [0.0, 0.0]).is_err(),
+        "неизвестный крепёж не добавляется"
+    );
+    assert_eq!(app.part().expect("деталь").features.len(), 1);
 }

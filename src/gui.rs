@@ -80,6 +80,218 @@ pub const EXAMPLE_PARTS: &[&str] = &[
     "flange_rounded",
 ];
 
+/// Таблица крепежа для мастера отверстий: имя и диаметр сквозного отверстия
+/// (clearance) под печать, мм.
+pub const BOLT_TABLE: &[(&str, f64)] = &[
+    ("M2", 2.2),
+    ("M2.5", 2.7),
+    ("M3", 3.2),
+    ("M4", 4.3),
+    ("M5", 5.3),
+    ("M6", 6.4),
+    ("M8", 8.4),
+    ("M10", 10.5),
+];
+
+/// Команда палитры команд (открывается клавишей `S`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteCommand {
+    /// Создать новую деталь.
+    NewPart,
+    /// Открыть part.json.
+    Open,
+    /// Сохранить part.json.
+    Save,
+    /// Диалог экспорта STEP.
+    ExportStep,
+    /// Диалог экспорта STL.
+    ExportStl,
+    /// Диалог экспорта 3MF.
+    Export3mf,
+    /// Нарезка в G-code через OrcaSlicer.
+    Slice,
+    /// Войти в 2D-эскиз.
+    Sketch,
+    /// Открыть мастер отверстий под стандартный крепёж.
+    HoleWizard,
+    /// Скруглить все рёбра тела.
+    FilletAll,
+    /// Снять фаску со всех рёбер тела.
+    ChamferAll,
+    /// Отменить последнее действие.
+    Undo,
+    /// Повторить отменённое действие.
+    Redo,
+    /// Вписать деталь в кадр.
+    Fit,
+    /// Импортировать STEP-файл.
+    ImportStep,
+    /// Открыть встроенный пример по имени.
+    OpenExample(&'static str),
+    /// Окно «О программе».
+    About,
+}
+
+impl PaletteCommand {
+    /// Подпись команды для списка палитры.
+    pub fn label(self) -> String {
+        match self {
+            Self::NewPart => "Новая деталь".to_string(),
+            Self::Open => "Открыть…".to_string(),
+            Self::Save => "Сохранить".to_string(),
+            Self::ExportStep => "Экспорт STEP".to_string(),
+            Self::ExportStl => "Экспорт STL".to_string(),
+            Self::Export3mf => "Экспорт 3MF".to_string(),
+            Self::Slice => "Нарезать (OrcaSlicer)".to_string(),
+            Self::Sketch => "Эскиз".to_string(),
+            Self::HoleWizard => "Отверстие (мастер…)".to_string(),
+            Self::FilletAll => "Скругление всех рёбер".to_string(),
+            Self::ChamferAll => "Фаска всех рёбер".to_string(),
+            Self::Undo => "Отменить".to_string(),
+            Self::Redo => "Повторить".to_string(),
+            Self::Fit => "Вписать (F)".to_string(),
+            Self::ImportStep => "Импорт STEP…".to_string(),
+            Self::OpenExample(name) => format!("Открыть пример → {name}"),
+            Self::About => "О программе".to_string(),
+        }
+    }
+
+    /// Ключевые слова и латинские аббревиатуры для поиска в палитре.
+    pub fn keywords(self) -> String {
+        match self {
+            Self::NewPart => "new novaya detal деталь".to_string(),
+            Self::Open => "open otkryt открыть".to_string(),
+            Self::Save => "save sohranit s ctrl+s сохранить".to_string(),
+            Self::ExportStep => "export step eksport экспорт".to_string(),
+            Self::ExportStl => "export stl eksport экспорт".to_string(),
+            Self::Export3mf => "export 3mf eksport экспорт".to_string(),
+            Self::Slice => "slice narezat gcode orca orcaslicer нарезать".to_string(),
+            Self::Sketch => "sketch eskiz эскиз".to_string(),
+            Self::HoleWizard => "hole otverstie отверстие bolt krep крепёж мастер".to_string(),
+            Self::FilletAll => "fillet skruglenie skr скругление".to_string(),
+            Self::ChamferAll => "chamfer faska fsk фаска".to_string(),
+            Self::Undo => "undo otmena ctrl+z отменить".to_string(),
+            Self::Redo => "redo povtor ctrl+y повторить".to_string(),
+            Self::Fit => "fit vpisat f вписать".to_string(),
+            Self::ImportStep => "import step importstep импорт".to_string(),
+            Self::OpenExample(name) => format!("example primer пример {name}"),
+            Self::About => "about o-programme справка".to_string(),
+        }
+    }
+}
+
+/// Все команды палитры в порядке показа.
+pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand::NewPart,
+    PaletteCommand::Open,
+    PaletteCommand::Save,
+    PaletteCommand::ExportStep,
+    PaletteCommand::ExportStl,
+    PaletteCommand::Export3mf,
+    PaletteCommand::Slice,
+    PaletteCommand::Sketch,
+    PaletteCommand::HoleWizard,
+    PaletteCommand::FilletAll,
+    PaletteCommand::ChamferAll,
+    PaletteCommand::Undo,
+    PaletteCommand::Redo,
+    PaletteCommand::Fit,
+    PaletteCommand::ImportStep,
+    PaletteCommand::OpenExample("cube"),
+    PaletteCommand::OpenExample("flange"),
+    PaletteCommand::OpenExample("bracket"),
+    PaletteCommand::OpenExample("plate_hole"),
+    PaletteCommand::OpenExample("l_beam"),
+    PaletteCommand::OpenExample("rounded_plate"),
+    PaletteCommand::OpenExample("rounded_block"),
+    PaletteCommand::OpenExample("flange_rounded"),
+    PaletteCommand::About,
+];
+
+/// Совпадение как подпоследовательности символов (учитывает опечатки/сокращения).
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle.chars().all(|ch| chars.any(|item| item == ch))
+}
+
+/// Фильтрует реестр команд по запросу: регистронезависимая подстрока по
+/// подписи и ключевым словам, плюс совпадение по подпоследовательности.
+pub fn palette_filter(query: &str) -> Vec<PaletteCommand> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return PALETTE_COMMANDS.to_vec();
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|command| {
+            let label = command.label().to_lowercase();
+            let keywords = command.keywords().to_lowercase();
+            label.contains(&query)
+                || keywords.contains(&query)
+                || is_subsequence(&query, &label)
+                || is_subsequence(&query, &keywords)
+        })
+        .collect()
+}
+
+/// Собирает JSON-фичу `hole` под стандартный крепёж.
+///
+/// `z_top` — верхняя поверхность тела: для глухого отверстия глубина
+/// отсчитывается вниз от неё, для сквозного используется только `(x, y)`.
+/// Неизвестный крепёж или некорректные параметры дают `Err` с понятным
+/// сообщением.
+pub fn bolt_hole_feature(
+    bolt: &str,
+    through: bool,
+    depth: Option<f64>,
+    xy: [f64; 2],
+    z_top: f64,
+) -> Result<serde_json::Value, String> {
+    let key = bolt.trim();
+    let diameter = BOLT_TABLE
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, diameter)| *diameter)
+        .ok_or_else(|| {
+            let names = BOLT_TABLE
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("неизвестный крепёж «{bolt}»: доступны {names}")
+        })?;
+    if !xy[0].is_finite() || !xy[1].is_finite() {
+        return Err(format!(
+            "координаты отверстия должны быть конечными числами: {:?}",
+            xy
+        ));
+    }
+    if !z_top.is_finite() {
+        return Err(format!(
+            "верхняя поверхность z должна быть конечным числом, получено {z_top}"
+        ));
+    }
+    let hole_depth = if through {
+        None
+    } else {
+        let value = depth.ok_or_else(|| "глухое отверстие: укажите глубину".to_string())?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(format!(
+                "глубина отверстия должна быть положительной, получено {value}"
+            ));
+        }
+        Some(value)
+    };
+    Ok(serde_json::json!({
+        "type": "hole",
+        "radius": diameter / 2.0,
+        "depth": hole_depth,
+        "at": [xy[0], xy[1], z_top],
+        "mode": "cut",
+    }))
+}
+
 /// Размер стола проверки перед печатью по умолчанию, мм (как `qc check-print`).
 const CHECK_BED_MM: [f64; 3] = [250.0, 210.0, 210.0];
 
@@ -1315,6 +1527,8 @@ enum Dialog {
     Hotkeys,
     About,
     CheckPrint,
+    HoleWizard,
+    ImportStep,
 }
 
 /// Действие кнопки панели/меню/тулбара/диалога. Выполняется после построения
@@ -1346,6 +1560,18 @@ enum PanelAction {
     CheckPrint,
     SetView(ViewPreset),
     OpenExample(&'static str),
+    /// Открыть мастер отверстий под стандартный крепёж.
+    HoleWizardDialog,
+    /// Создать отверстие по параметрам мастера.
+    CreateHole,
+    /// Открыть диалог импорта STEP.
+    ImportStepDialog,
+    /// Импортировать STEP из указанного пути.
+    ImportStep,
+    /// Добавить фичу скругления всех рёбер.
+    AddFilletAll,
+    /// Добавить фичу фаски всех рёбер.
+    AddChamferAll,
     /// Войти в режим 2D-эскиза.
     StartSketch,
     /// Собрать профиль эскиза и создать фичу Extrude.
@@ -1699,6 +1925,33 @@ impl FeatureEditor {
     }
 }
 
+/// Состояние мастера отверстий.
+#[derive(Debug, Clone)]
+struct HoleWizard {
+    /// Индекс выбранного крепежа в [`BOLT_TABLE`].
+    bolt: usize,
+    /// Сквозное (true) или глухое отверстие.
+    through: bool,
+    /// Глубина глухого отверстия, мм.
+    depth: f64,
+    /// Координата X центра, мм.
+    x: f64,
+    /// Координата Y центра, мм.
+    y: f64,
+}
+
+impl Default for HoleWizard {
+    fn default() -> Self {
+        Self {
+            bolt: 2, // M3
+            through: true,
+            depth: 10.0,
+            x: 0.0,
+            y: 0.0,
+        }
+    }
+}
+
 /// Приложение eframe: 3D-вьюпорт + боковая панель детали.
 pub struct QcApp {
     part: Option<Part>,
@@ -1755,6 +2008,20 @@ pub struct QcApp {
     check_report: String,
     /// Активная сессия 2D-эскиза (заменяет 3D-вьюпорт в центральной области).
     sketch: Option<SketchSession>,
+    /// Открыта ли палитра команд (клавиша S).
+    palette_open: bool,
+    /// Текст фильтра в палитре команд.
+    palette_query: String,
+    /// Индекс выбранной строки палитры.
+    palette_selected: usize,
+    /// Нужно ли в следующем кадре передать фокус в поле палитры.
+    palette_focus: bool,
+    /// Параметры мастера отверстий.
+    hole_wizard: HoleWizard,
+    /// Текст ошибки мастера отверстий (показывается в диалоге).
+    hole_error: Option<String>,
+    /// Путь к STEP-файлу для импорта.
+    import_path: String,
 }
 
 impl QcApp {
@@ -1802,6 +2069,13 @@ impl QcApp {
             dialog: Dialog::None,
             check_report: String::new(),
             sketch: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_focus: false,
+            hole_wizard: HoleWizard::default(),
+            hole_error: None,
+            import_path: "part.step".to_string(),
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
@@ -2160,6 +2434,158 @@ impl QcApp {
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
             .cloned();
         self.editor.select(selected, feature.as_ref());
+    }
+
+    /// Добавляет в историю отверстие под стандартный крепёж (JSON-фича из
+    /// [`bolt_hole_feature`]) и пересчитывает тело. Верхняя поверхность `z`
+    /// берётся из габарита текущего тела (`max.z`), если тело уже построено.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`] — нет детали, неизвестный крепёж или
+    /// отверстие не построилось.
+    pub fn add_bolt_hole(
+        &mut self,
+        bolt: &str,
+        through: bool,
+        depth: Option<f64>,
+        xy: [f64; 2],
+    ) -> Result<(), CadError> {
+        let Some(mut part) = self.part.clone() else {
+            return self.fail(CadError::InvalidParameter(
+                "нет загруженной детали — отверстие добавляется к телу".to_string(),
+            ));
+        };
+        let z_top = self
+            .solid()
+            .map(|solid| {
+                let [_min, max] = solid.bounding_box();
+                max.z
+            })
+            .unwrap_or(0.0);
+        let value = match bolt_hole_feature(bolt, through, depth, xy, z_top) {
+            Ok(value) => value,
+            Err(message) => return self.fail(CadError::InvalidParameter(message)),
+        };
+        let mut feature: Feature = match serde_json::from_value(value) {
+            Ok(feature) => feature,
+            Err(err) => return self.fail(CadError::Json(err)),
+        };
+        let index = part.features.len();
+        let id = part.next_feature_id.max(1);
+        feature.id = id;
+        feature.name = Some(format!("Отверстие {}", bolt.trim()));
+        part.features.push(feature);
+        part.next_feature_id = id.saturating_add(1);
+        let report = part.evaluate_report();
+        if report.failed_at == Some(index) {
+            let message = match report.statuses.get(index) {
+                Some(FeatureStatus::Error { message }) => message.clone(),
+                _ => "отверстие не построилось".to_string(),
+            };
+            self.status = Status::Error(message.clone());
+            return Err(CadError::InvalidParameter(message));
+        }
+        self.commit_part(part, "отверстие под крепёж")?;
+        let _ = self.select_feature(Some(index));
+        if let Some((name, diameter)) = BOLT_TABLE
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(bolt.trim()))
+            && let Some(volume) = self.volume()
+        {
+            self.status = Status::Ok(format!(
+                "Отверстие {name} Ø{diameter:.1} мм: объём {volume:.2} мм³"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Добавляет фичу-операцию над всем телом (`fillet_all` / `chamfer_all`)
+    /// и пересчитывает деталь со снимком undo.
+    fn append_body_feature(
+        &mut self,
+        kind: FeatureKind,
+        name: &str,
+        label: &str,
+    ) -> Result<(), CadError> {
+        let Some(mut part) = self.part.clone() else {
+            return self.fail(CadError::InvalidParameter(
+                "нет загруженной детали — операция применяется к телу".to_string(),
+            ));
+        };
+        if let Err(err) = validate_kind(&kind) {
+            return self.fail(err);
+        }
+        let index = part.features.len();
+        let id = part.next_feature_id.max(1);
+        let mut feature = Feature::with_kind(kind, id);
+        feature.name = Some(name.to_string());
+        part.features.push(feature);
+        part.next_feature_id = id.saturating_add(1);
+        let report = part.evaluate_report();
+        if report.failed_at == Some(index) {
+            let message = match report.statuses.get(index) {
+                Some(FeatureStatus::Error { message }) => message.clone(),
+                _ => format!("фича {} не построилась", index + 1),
+            };
+            self.status = Status::Error(message.clone());
+            return Err(CadError::InvalidParameter(message));
+        }
+        self.commit_part(part, label)?;
+        let _ = self.select_feature(Some(index));
+        Ok(())
+    }
+
+    /// Импортирует STEP-файл как готовую деталь без истории (`step`-фича).
+    fn import_step_file(&mut self, path: &Path) -> Result<(), CadError> {
+        let meta = std::fs::metadata(path).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                CadError::StepImport(format!("файл STEP не найден: {}", path.display()))
+            } else {
+                CadError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            }
+        })?;
+        if !meta.is_file() {
+            return self.fail(CadError::StepImport(format!(
+                "{}: ожидается файл STEP, а не каталог",
+                path.display()
+            )));
+        }
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("imported")
+            .to_string();
+        let kind = FeatureKind::Step {
+            path: path.display().to_string(),
+            at: [0.0; 3],
+            scale: None,
+            mode: Mode::Add,
+        };
+        let mut part = crate::template::build_part(&name, vec![kind]);
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        part.base_dir =
+            Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+        let json_path = parent.join(format!("{name}.part.json"));
+        let step_path = path.display().to_string();
+        let stl_path = parent.join(format!("{name}.stl")).display().to_string();
+        let threemf_path = parent.join(format!("{name}.3mf")).display().to_string();
+        let gcode_path = parent.join(format!("{name}.gcode")).display().to_string();
+        self.load_part_with(part)?;
+        self.path_input = json_path.display().to_string();
+        self.save_path = json_path.display().to_string();
+        self.step_path = step_path;
+        self.stl_path = stl_path;
+        self.threemf_path = threemf_path;
+        self.slice_output = gcode_path;
+        self.status = Status::Ok(self.report_summary("Импортировано"));
+        Ok(())
     }
 
     /// Применяет действие таймлайна (выбор, подавить/включить, удалить,
@@ -2783,6 +3209,139 @@ impl QcApp {
         None
     }
 
+    /// Открывает палитру команд по одиночному нажатию `S` (без модификаторов),
+    /// если фокус не в текстовом поле и не открыт модальный диалог.
+    fn poll_palette_open(&mut self, ctx: &egui::Context) {
+        if self.palette_open || self.sketch.is_some() || self.dialog != Dialog::None {
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let modifiers = ctx.input(|input| input.modifiers);
+        if modifiers.ctrl || modifiers.command || modifiers.alt || modifiers.shift {
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::S)) {
+            self.palette_open = true;
+            self.palette_query.clear();
+            self.palette_selected = 0;
+            self.palette_focus = true;
+        }
+    }
+
+    /// Модальное окно палитры команд: поле фильтра с автофокусом, список
+    /// команд, ↑/↓ — выбор, Enter — выполнить, Esc — закрыть.
+    fn palette_ui(&mut self, ctx: &egui::Context) -> PanelAction {
+        if !self.palette_open {
+            return PanelAction::None;
+        }
+        let mut action = PanelAction::None;
+        let mut close = false;
+        let mut chosen: Option<PaletteCommand> = None;
+
+        egui::Window::new("Палитра команд")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .desired_width(440.0)
+                        .hint_text("Команда… (например: skr, отвер, экспорт)"),
+                );
+                if self.palette_focus {
+                    response.request_focus();
+                    self.palette_focus = false;
+                }
+                if response.changed() {
+                    self.palette_selected = 0;
+                }
+                let results = palette_filter(&self.palette_query);
+                if results.is_empty() {
+                    self.palette_selected = 0;
+                } else if self.palette_selected >= results.len() {
+                    self.palette_selected = results.len() - 1;
+                }
+                let up = ui.input(|input| input.key_pressed(egui::Key::ArrowUp));
+                let down = ui.input(|input| input.key_pressed(egui::Key::ArrowDown));
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                if !results.is_empty() {
+                    if up {
+                        self.palette_selected = if self.palette_selected == 0 {
+                            results.len() - 1
+                        } else {
+                            self.palette_selected - 1
+                        };
+                    }
+                    if down {
+                        self.palette_selected = (self.palette_selected + 1) % results.len();
+                    }
+                }
+                if escape {
+                    close = true;
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("qc-palette-list")
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        if results.is_empty() {
+                            ui.weak("Ничего не найдено");
+                        }
+                        for (index, command) in results.iter().enumerate() {
+                            let selected = index == self.palette_selected;
+                            let response = ui
+                                .selectable_label(selected, command.label())
+                                .on_hover_text(command.keywords());
+                            if response.clicked() {
+                                chosen = Some(*command);
+                            }
+                        }
+                    });
+                if enter && !results.is_empty() {
+                    chosen = Some(results[self.palette_selected]);
+                }
+            });
+
+        if let Some(command) = chosen {
+            close = true;
+            action = Self::palette_panel_action(command);
+        }
+        if close {
+            self.palette_open = false;
+            self.palette_focus = false;
+            self.palette_query.clear();
+            self.palette_selected = 0;
+        }
+        action
+    }
+
+    /// Переводит команду палитры в существующее действие GUI.
+    fn palette_panel_action(command: PaletteCommand) -> PanelAction {
+        match command {
+            PaletteCommand::NewPart => PanelAction::NewPart,
+            PaletteCommand::Open => PanelAction::OpenDialog,
+            PaletteCommand::Save => PanelAction::Save,
+            PaletteCommand::ExportStep => PanelAction::ExportStepDialog,
+            PaletteCommand::ExportStl => PanelAction::ExportStlDialog,
+            PaletteCommand::Export3mf => PanelAction::Export3mfDialog,
+            PaletteCommand::Slice => PanelAction::Slice,
+            PaletteCommand::Sketch => PanelAction::StartSketch,
+            PaletteCommand::HoleWizard => PanelAction::HoleWizardDialog,
+            PaletteCommand::FilletAll => PanelAction::AddFilletAll,
+            PaletteCommand::ChamferAll => PanelAction::AddChamferAll,
+            PaletteCommand::Undo => PanelAction::Undo,
+            PaletteCommand::Redo => PanelAction::Redo,
+            PaletteCommand::Fit => PanelAction::ResetCamera,
+            PaletteCommand::ImportStep => PanelAction::ImportStepDialog,
+            PaletteCommand::OpenExample(name) => PanelAction::OpenExample(name),
+            PaletteCommand::About => PanelAction::AboutDialog,
+        }
+    }
+
     /// Открывает нативное окно eframe (wgpu-бэкенд).
     ///
     /// На headless-сервере без X11/Wayland окно не откроется — это ожидаемо:
@@ -2898,6 +3457,7 @@ impl QcApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let mut action = PanelAction::None;
         self.poll_slice();
+        self.poll_palette_open(ui.ctx());
 
         // Drag&drop: перетащенные файлы открываются как деталь.
         let dropped: Vec<PathBuf> = ui.ctx().input(|input| {
@@ -2965,7 +3525,11 @@ impl QcApp {
         if dialog_action != PanelAction::None {
             action = dialog_action;
         }
-        let shortcut_action = if self.sketch.is_none() {
+        let palette_action = self.palette_ui(ui.ctx());
+        if palette_action != PanelAction::None {
+            action = palette_action;
+        }
+        let shortcut_action = if self.sketch.is_none() && !self.palette_open {
             self.shortcut_action(ui.ctx())
         } else {
             PanelAction::None
@@ -3022,10 +3586,24 @@ impl QcApp {
                     action = PanelAction::Reload;
                     ui.close();
                 }
+                if ui.button("Импорт STEP…").clicked() {
+                    action = PanelAction::ImportStepDialog;
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("Новый эскиз…  (2D → выдавливание)").clicked()
                 {
                     action = PanelAction::StartSketch;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        has_part && self.sketch.is_none(),
+                        egui::Button::new("Отверстие…  (мастер крепежа)"),
+                    )
+                    .clicked()
+                {
+                    action = PanelAction::HoleWizardDialog;
                     ui.close();
                 }
                 ui.separator();
@@ -3239,6 +3817,16 @@ impl QcApp {
                 .clicked()
             {
                 action = PanelAction::StartSketch;
+            }
+            if ui
+                .add_enabled(
+                    has_part && self.sketch.is_none(),
+                    egui::Button::new("Отверстие…"),
+                )
+                .on_hover_text("Мастер отверстий под стандартный крепёж (M2–M10)")
+                .clicked()
+            {
+                action = PanelAction::HoleWizardDialog;
             }
             ui.separator();
             let undo_hover = self
@@ -3540,6 +4128,7 @@ impl QcApp {
                     ui.set_min_width(360.0);
                     for line in [
                         "F — вписать деталь в кадр",
+                        "S — палитра команд",
                         "Ctrl+O — открыть part.json",
                         "Ctrl+S — сохранить",
                         "Ctrl+Z — отменить",
@@ -3589,6 +4178,81 @@ impl QcApp {
                     if ui.button("Закрыть").clicked() {
                         close = true;
                     }
+                });
+            }
+            Dialog::HoleWizard => {
+                window("Отверстие под крепёж").show(ctx, |ui| {
+                    ui.set_min_width(400.0);
+                    let selected = self.hole_wizard.bolt.min(BOLT_TABLE.len() - 1);
+                    self.hole_wizard.bolt = selected;
+                    let (bolt_name, bolt_diameter) = BOLT_TABLE[selected];
+                    ui.horizontal(|ui| {
+                        ui.label("Крепёж:");
+                        egui::ComboBox::from_id_salt("qc-hole-bolt")
+                            .selected_text(format!("{bolt_name} — Ø{bolt_diameter:.1} мм"))
+                            .show_ui(ui, |ui| {
+                                for (index, (name, diameter)) in BOLT_TABLE.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut self.hole_wizard.bolt,
+                                        index,
+                                        format!("{name} — Ø{diameter:.1} мм"),
+                                    );
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Тип:");
+                        ui.radio_value(&mut self.hole_wizard.through, true, "Сквозное");
+                        ui.radio_value(&mut self.hole_wizard.through, false, "Глухое");
+                    });
+                    if !self.hole_wizard.through {
+                        ui.horizontal(|ui| {
+                            ui.label("Глубина, мм:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.hole_wizard.depth)
+                                    .speed(0.5)
+                                    .range(0.0..=10000.0),
+                            );
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("X центра, мм:");
+                        ui.add(egui::DragValue::new(&mut self.hole_wizard.x).speed(0.5));
+                        ui.label("Y центра, мм:");
+                        ui.add(egui::DragValue::new(&mut self.hole_wizard.y).speed(0.5));
+                    });
+                    if let Some(error) = &self.hole_error {
+                        ui.colored_label(egui::Color32::from_rgb(230, 110, 100), error);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Создать").clicked() {
+                            action = PanelAction::CreateHole;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::ImportStep => {
+                window("Импорт STEP").show(ctx, |ui| {
+                    ui.set_min_width(440.0);
+                    ui.label("Путь к файлу STEP (.stp / .step):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.import_path)
+                            .desired_width(420.0)
+                            .hint_text("part.step"),
+                    );
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button("Импортировать").clicked() || enter {
+                            action = PanelAction::ImportStep;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
                 });
             }
         }
@@ -3945,6 +4609,57 @@ impl QcApp {
             PanelAction::SetView(view) => self.set_view(view),
             PanelAction::OpenExample(name) => {
                 let _ = self.open_example(name);
+            }
+            PanelAction::HoleWizardDialog => {
+                self.hole_error = None;
+                self.dialog = Dialog::HoleWizard;
+            }
+            PanelAction::CreateHole => {
+                let wizard = self.hole_wizard.clone();
+                let bolt = BOLT_TABLE
+                    .get(wizard.bolt)
+                    .map(|(name, _)| *name)
+                    .unwrap_or("M3");
+                let depth = if wizard.through {
+                    None
+                } else {
+                    Some(wizard.depth)
+                };
+                match self.add_bolt_hole(bolt, wizard.through, depth, [wizard.x, wizard.y]) {
+                    Ok(()) => {
+                        self.dialog = Dialog::None;
+                        self.hole_error = None;
+                    }
+                    Err(err) => {
+                        self.hole_error = Some(err.to_string());
+                    }
+                }
+            }
+            PanelAction::ImportStepDialog => self.dialog = Dialog::ImportStep,
+            PanelAction::ImportStep => {
+                let path = PathBuf::from(self.import_path.trim());
+                if path.as_os_str().is_empty() {
+                    self.status = Status::Error("путь к STEP пуст".to_string());
+                } else {
+                    match self.import_step_file(&path) {
+                        Ok(()) => self.dialog = Dialog::None,
+                        Err(err) => self.status = Status::Error(err.to_string()),
+                    }
+                }
+            }
+            PanelAction::AddFilletAll => {
+                let _ = self.append_body_feature(
+                    FeatureKind::FilletAll { radius: 1.0 },
+                    "Скругление всех рёбер",
+                    "скругление всех рёбер",
+                );
+            }
+            PanelAction::AddChamferAll => {
+                let _ = self.append_body_feature(
+                    FeatureKind::ChamferAll { distance: 1.0 },
+                    "Фаска всех рёбер",
+                    "фаска всех рёбер",
+                );
             }
             PanelAction::StartSketch => self.start_sketch(),
             PanelAction::SketchDone => {
