@@ -8,6 +8,10 @@ default = []
 # Offscreen-рендер вьюпорта (wgpu + glam + bytemuck). Без фичи крейт собирается
 # только с геометрическим ядром; см. `src/viewport.rs`.
 viewport = ["dep:wgpu", "dep:glam", "dep:bytemuck", "dep:pollster", "dep:png"]
+# Окно Qubite CAD на eframe/egui поверх `viewport`; см. `src/gui.rs`.
+# `default_fonts` обязательна: без неё egui паникует с «No fonts loaded»
+# при первой же раскладке текста.
+gui = ["viewport", "dep:eframe"]
 
 [dependencies]
 cadrum = "0.9.3"
@@ -24,6 +28,18 @@ bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
 pollster = { version = "1.0.3", optional = true }
 png = { version = "0.18.1", optional = true }
 
+# --- зависимости feature `gui` (опциональные) ---
+# eframe 0.38 тянет egui-wgpu 0.38 → тот же wgpu 30, что и `viewport`, поэтому
+# в графе остаётся одна версия wgpu (см. `qc-gui-proto/docs/GUI-PROTO.md`).
+# `default-features = false`: без accesskit/clipboard/persistence/system_fonts,
+# но с `default_fonts` — иначе egui паникует «No fonts loaded».
+eframe = { version = "0.38", default-features = false, features = [
+    "wgpu",
+    "x11",
+    "wayland",
+    "default_fonts",
+], optional = true }
+
 [dev-dependencies]
 serde_json = "1.0.157"
 
@@ -31,3 +47,14 @@ serde_json = "1.0.157"
 name = "viewport"
 path = "tests/viewport.rs"
 required-features = ["viewport"]
+
+[[bin]]
+name = "qc-gui"
+path = "src/bin/qc-gui.rs"
+required-features = ["gui"]
+
+[[test]]
+name = "gui"
+path = "tests/gui.rs"
+required-features = ["gui"]
+

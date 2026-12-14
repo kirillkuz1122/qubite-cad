@@ -34,6 +34,18 @@ cargo test --features viewport --test viewport   # камера, сетка ку
 
 Нужен любой wgpu-адаптер (GPU или software: Vulkan/lavapipe, GL/llvmpipe). Если адаптера нет, тесты печатают `skip: no adapter` и проходят.
 
+### Окно (feature `gui`, eframe 0.38)
+
+```bash
+cargo run --release --features gui --bin qc-gui                 # пустое окно
+cargo run --release --features gui --bin qc-gui -- examples/parts/flange.json
+cargo test --features gui --test gui                            # логика без запуска окна
+```
+
+Окно: слева путь к part.json, список фич, экспорт STEP/STL, габарит/объём/грани; справа 3D-вьюпорт (ЛКМ — орбита, колесо — зум, `F` — вписать деталь). Картинка считается тем же `OffscreenRenderer`, что и в `viewport`, и заливается в одну RGBA-текстуру egui.
+
+Запуск окна требует X11/Wayland и GPU; на headless-сервере проверяются только сборка и тесты (`gui` не входит в `default`).
+
 ## Архитектура
 
 | Модуль | Назначение |
@@ -43,6 +55,7 @@ cargo test --features viewport --test viewport   # камера, сетка ку
 | `io` | Экспорт STEP и STL |
 | `part` | Параметрическая модель детали (JSON) → тело |
 | `viewport` | Offscreen-рендер без окна: камера, сетка из `Solid`, PNG (feature `viewport`) |
+| `gui` | Окно eframe/egui: панель детали, 3D-вьюпорт, экспорт (feature `gui`) |
 | `error` | Единый тип ошибок |
 | `cli` | Командный интерфейс `qc` (clap): `demo`, `build`, `export`, `info`, `validate` |
 

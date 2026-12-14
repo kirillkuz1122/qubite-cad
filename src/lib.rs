@@ -14,6 +14,8 @@
 pub mod boolean;
 pub mod error;
 pub mod fillet;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod io;
 pub mod kernel;
 pub mod part;
