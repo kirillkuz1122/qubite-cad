@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use qubite_cad::gui::{QcApp, Status};
+use qubite_cad::gui::{
+    EXAMPLE_PARTS, QcApp, Shortcut, Status, UNDO_LIMIT, ViewPreset, resolve_shortcut,
+};
 use qubite_cad::part::{FeatureKind, Part};
 
 /// Куб 10×10×10 с центром в начале координат.
@@ -311,4 +313,201 @@ fn sketch_extrude_and_revolve_load_and_edit_through_gui() {
     }
     app.select_feature(Some(0)).expect("выбор фичи");
     app.ui_pass();
+}
+
+#[test]
+fn undo_redo_restores_part_selection_and_camera() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON)
+        .expect("куб должен загружаться");
+    app.select_feature(Some(0)).expect("выбор фичи");
+    let camera_before = *app.camera();
+
+    app.set_feature_param(0, "size_x", 20.0)
+        .expect("size_x должен применяться");
+    assert!((app.volume().expect("объём") - 2000.0).abs() < 1e-6);
+    assert!(app.can_undo());
+    assert!(!app.can_redo());
+    assert_eq!(app.undo_count(), 1);
+    assert_eq!(app.redo_count(), 0);
+
+    // Камера меняется после правки; undo обязан вернуть и ракурс снимка.
+    app.set_view(ViewPreset::Front);
+    assert_ne!(*app.camera(), camera_before, "вид спереди меняет камеру");
+
+    assert!(app.undo(), "первый undo должен сработать");
+    assert!((app.volume().expect("объём после undo") - 1000.0).abs() < 1e-6);
+    assert_eq!(app.selected_feature(), Some(0));
+    assert_eq!(*app.camera(), camera_before, "undo возвращает камеру");
+    assert!(!app.can_undo());
+    assert!(app.can_redo());
+    assert_eq!(app.undo_count(), 0);
+    assert_eq!(app.redo_count(), 1);
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Box { size, .. } => assert!((size[0] - 10.0).abs() < 1e-12, "{:?}", size),
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+
+    assert!(app.redo(), "redo должен сработать");
+    assert!((app.volume().expect("объём после redo") - 2000.0).abs() < 1e-6);
+    assert_eq!(app.selected_feature(), Some(0));
+    assert_eq!(app.undo_count(), 1);
+    assert!(!app.can_redo());
+
+    // Новая правка после undo очищает стек повтора.
+    assert!(app.undo());
+    app.set_feature_param(0, "size_y", 15.0)
+        .expect("size_y должен применяться");
+    assert!(!app.can_redo());
+    assert_eq!(app.redo_count(), 0);
+    assert_eq!(app.undo_count(), 1);
+}
+
+#[test]
+fn undo_stack_is_limited_to_undo_limit() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON)
+        .expect("куб должен загружаться");
+    let edits = UNDO_LIMIT + 5;
+    for index in 0..edits {
+        app.set_feature_param(0, "size_x", 10.0 + index as f64 + 1.0)
+            .expect("правка должна применяться");
+    }
+    assert_eq!(app.undo_count(), UNDO_LIMIT, "стек ограничен лимитом");
+
+    let mut undone = 0;
+    while app.undo() {
+        undone += 1;
+    }
+    assert_eq!(undone, UNDO_LIMIT);
+    assert!(!app.can_undo(), "ранние снимки вытеснены лимитом");
+    assert_eq!(app.redo_count(), UNDO_LIMIT);
+    // Осталось самое старое из сохранённых состояний.
+    let expected = 10.0 + (edits - UNDO_LIMIT) as f64;
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Box { size, .. } => {
+            assert!(
+                (size[0] - expected).abs() < 1e-9,
+                "{} != {expected}",
+                size[0]
+            );
+        }
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+}
+
+#[test]
+fn start_screen_examples_and_new_part() {
+    let mut app = QcApp::new(None);
+    assert!(app.is_start_screen());
+    assert!(matches!(app.status(), Status::Empty));
+    assert_eq!(
+        EXAMPLE_PARTS,
+        &[
+            "cube",
+            "flange",
+            "bracket",
+            "plate_hole",
+            "l_beam",
+            "rounded_plate",
+            "rounded_block",
+            "flange_rounded",
+        ]
+    );
+    // Стартовый экран рисуется без паники на headless-контексте.
+    app.ui_pass();
+
+    app.open_example("cube").expect("пример cube открывается");
+    assert!(!app.is_start_screen());
+    assert!(matches!(app.status(), Status::Ok(_)), "{:?}", app.status());
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("cube"));
+    assert!(!app.can_undo(), "открытие файла очищает историю");
+    app.ui_pass();
+
+    let mut fresh = QcApp::new(None);
+    fresh.new_part().expect("новая деталь создаётся");
+    assert!(!fresh.is_start_screen());
+    assert!(fresh.part().is_some());
+    assert!(fresh.solid().is_some());
+    assert!(fresh.mesh().is_some());
+    assert!(!fresh.can_undo());
+
+    let mut missing = QcApp::new(None);
+    assert!(missing.open_example("no_such_example").is_err());
+    assert!(matches!(missing.status(), Status::Error(_)));
+    assert!(missing.is_start_screen());
+}
+
+#[test]
+fn shortcut_logic_respects_keyboard_focus() {
+    assert_eq!(
+        resolve_shortcut("F", false, false, false),
+        Some(Shortcut::Fit)
+    );
+    assert_eq!(
+        resolve_shortcut("Z", true, false, false),
+        Some(Shortcut::Undo)
+    );
+    assert_eq!(
+        resolve_shortcut("Y", true, false, false),
+        Some(Shortcut::Redo)
+    );
+    assert_eq!(
+        resolve_shortcut("Z", true, true, false),
+        Some(Shortcut::Redo),
+        "Ctrl+Shift+Z — тоже повтор"
+    );
+    assert_eq!(
+        resolve_shortcut("S", true, false, false),
+        Some(Shortcut::Save)
+    );
+    assert_eq!(
+        resolve_shortcut("O", true, false, false),
+        Some(Shortcut::Open)
+    );
+    assert_eq!(
+        resolve_shortcut("E", true, false, false),
+        Some(Shortcut::ExportStep)
+    );
+    assert_eq!(
+        resolve_shortcut("Delete", false, false, false),
+        Some(Shortcut::Delete)
+    );
+    assert_eq!(resolve_shortcut("S", false, false, false), None);
+
+    // Пока фокус в текстовом поле, ничего не перехватываем.
+    for (key, ctrl, shift) in [
+        ("F", false, false),
+        ("Z", true, false),
+        ("Y", true, false),
+        ("S", true, false),
+        ("O", true, false),
+        ("E", true, false),
+        ("Delete", false, false),
+    ] {
+        assert_eq!(
+            resolve_shortcut(key, ctrl, shift, true),
+            None,
+            "{key} при фокусе в поле не должен перехватываться"
+        );
+    }
+}
+
+#[test]
+fn dropped_paths_open_json_and_reject_other_extensions() {
+    let dir = scratch_dir("drop");
+    let json_path = dir.join("cube.json");
+    std::fs::write(&json_path, CUBE_JSON).expect("запись json");
+    let txt_path = dir.join("note.txt");
+    std::fs::write(&txt_path, "это не деталь").expect("запись txt");
+
+    let mut app = QcApp::new(None);
+    app.handle_dropped_paths(std::slice::from_ref(&txt_path));
+    assert!(matches!(app.status(), Status::Error(_)));
+    assert!(app.part().is_none(), "не-JSON не открывается");
+
+    app.handle_dropped_paths(std::slice::from_ref(&json_path));
+    assert!(matches!(app.status(), Status::Ok(_)), "{:?}", app.status());
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("куб"));
+    assert!(!app.can_undo());
 }
