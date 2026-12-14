@@ -7,9 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use qubite_cad::gui::{
-    EXAMPLE_PARTS, QcApp, Shortcut, Status, UNDO_LIMIT, ViewPreset, resolve_shortcut,
+    EXAMPLE_PARTS, QcApp, Shortcut, SketchEditor, SketchEntity, SketchTool, SnapKind, Status,
+    UNDO_LIMIT, ViewPreset, resolve_shortcut,
 };
-use qubite_cad::part::{FeatureKind, Part};
+use qubite_cad::part::{FeatureKind, Mode, Part, Profile};
 
 /// Куб 10×10×10 с центром в начале координат.
 const CUBE_JSON: &str = r#"{
@@ -510,4 +511,282 @@ fn dropped_paths_open_json_and_reject_other_extensions() {
     assert!(matches!(app.status(), Status::Ok(_)), "{:?}", app.status());
     assert_eq!(app.part().map(|part| part.name.as_str()), Some("куб"));
     assert!(!app.can_undo());
+}
+
+#[test]
+fn sketch_rect_clicks_build_polygon_profile() {
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Rect);
+    editor.click_at([0.0, 0.0]).expect("первый угол");
+    editor.click_at([80.0, 40.0]).expect("второй угол");
+
+    assert_eq!(editor.entities.len(), 4, "прямоугольник — 4 линии");
+    assert!(
+        editor
+            .entities
+            .iter()
+            .all(|entity| matches!(entity, SketchEntity::Line { .. }))
+    );
+    assert_eq!(editor.point_count(), 4, "4 уникальные вершины");
+    assert_eq!(editor.counts(), (4, 0, 0));
+
+    let result = editor.build_profile().expect("замкнутый контур");
+    match result.profile {
+        Profile::Polygon { points } => {
+            assert_eq!(points.len(), 4, "в полигоне 4 вершины");
+            let mut has_min = false;
+            let mut has_max = false;
+            for point in &points {
+                if (point[0] - 0.0).abs() < 1e-9 && (point[1] - 0.0).abs() < 1e-9 {
+                    has_min = true;
+                }
+                if (point[0] - 80.0).abs() < 1e-9 && (point[1] - 40.0).abs() < 1e-9 {
+                    has_max = true;
+                }
+            }
+            assert!(has_min && has_max, "углы прямоугольника: {points:?}");
+        }
+        other => panic!("ожидался Polygon, получено {other:?}"),
+    }
+}
+
+#[test]
+fn sketch_plate_with_two_holes_matches_volume() {
+    let mut app = QcApp::new(None);
+    app.start_sketch();
+    assert!(app.is_sketch_mode());
+    assert!(!app.is_start_screen());
+
+    {
+        let editor = app.sketch_editor_mut().expect("редактор эскиза");
+        editor.set_tool(SketchTool::Rect);
+        editor.click_at([0.0, 0.0]).expect("угол 0");
+        editor.click_at([80.0, 40.0]).expect("угол 1");
+        editor.set_tool(SketchTool::Circle);
+        // Отверстие 1: центр (20, 20), r=5.
+        editor.click_at([20.0, 20.0]).expect("центр 1");
+        editor.click_at([25.0, 20.0]).expect("радиус 1");
+        // Отверстие 2: центр (60, 20), r=5.
+        editor.click_at([60.0, 20.0]).expect("центр 2");
+        editor.click_at([65.0, 20.0]).expect("радиус 2");
+        editor.height = 5.0;
+    }
+
+    let profile = app
+        .sketch()
+        .expect("эскиз на месте")
+        .build_profile()
+        .expect("профиль")
+        .profile;
+    app.ui_pass();
+    match &profile {
+        Profile::Plate { outer, holes } => {
+            assert_eq!(outer.len(), 4, "внешний контур — 4 вершины");
+            assert_eq!(holes.len(), 2, "два отверстия");
+            for hole in holes {
+                assert!((hole.radius - 5.0).abs() < 1e-9, "r={}", hole.radius);
+            }
+        }
+        other => panic!("ожидался Plate, получено {other:?}"),
+    }
+
+    app.finish_sketch().expect("выдавливание строится");
+    assert!(!app.is_sketch_mode(), "после «Готово» — снова 3D");
+    assert!(
+        matches!(app.status(), Status::Ok(_)),
+        "статус: {:?}",
+        app.status()
+    );
+
+    let expected = 80.0 * 40.0 * 5.0 - 2.0 * std::f64::consts::PI * 25.0 * 5.0;
+    let volume = app.volume().expect("объём тела");
+    assert!(
+        (volume - expected).abs() < expected * 1e-6,
+        "объём {volume} не равен ожидаемому {expected}"
+    );
+    assert_eq!(app.part().expect("деталь").features.len(), 1);
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Extrude {
+            profile,
+            height,
+            at,
+            mode,
+            ..
+        } => {
+            assert!(matches!(profile, Profile::Plate { holes, .. } if holes.len() == 2));
+            assert!((height - 5.0).abs() < 1e-9, "{height}");
+            assert_eq!(*at, [0.0, 0.0, 0.0]);
+            assert_eq!(*mode, Mode::Add);
+        }
+        other => panic!("ожидался Extrude, получено {other:?}"),
+    }
+    assert_eq!(app.selected_feature(), Some(0));
+    app.ui_pass();
+}
+
+#[test]
+fn sketch_single_circle_builds_circle_profile() {
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Circle);
+    editor.click_at([10.0, 20.0]).expect("центр");
+    editor.click_at([13.0, 24.0]).expect("точка на радиусе");
+
+    let result = editor.build_profile().expect("профиль-окружность");
+    match result.profile {
+        Profile::Circle { radius } => assert!((radius - 5.0).abs() < 1e-9, "r={radius}"),
+        other => panic!("ожидался Circle, получено {other:?}"),
+    }
+}
+
+#[test]
+fn sketch_snap_to_point_center_and_grid() {
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Line);
+    editor.click_at([10.0, 20.0]).expect("p0");
+    editor.click_at([30.0, 20.0]).expect("p1");
+
+    // px_per_mm = 2 → допуск 10 px = 5 мм. Курсор в ~2 мм от конца линии.
+    let snap = editor.snap([31.2, 21.5], 2.0);
+    assert_eq!(snap.kind, SnapKind::Point, "{snap:?}");
+    assert_eq!(snap.pos, [30.0, 20.0], "привязка к концу линии");
+
+    // Центр окружности — отдельная привязка.
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Circle);
+    editor.click_at([0.0, 0.0]).expect("центр");
+    editor.click_at([10.0, 0.0]).expect("радиус");
+    let snap = editor.snap([1.0, -1.0], 2.0);
+    assert_eq!(snap.kind, SnapKind::Center, "{snap:?}");
+    assert_eq!(snap.pos, [0.0, 0.0]);
+
+    // Вдали от всего — узел сетки 1 мм.
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Line);
+    let snap = editor.snap([3.4, 7.6], 4.0);
+    assert_eq!(snap.kind, SnapKind::Grid, "{snap:?}");
+    assert_eq!(snap.pos, [3.0, 8.0]);
+
+    // Горизонталь относительно последней точки.
+    editor.click_at([0.0, 0.0]).expect("начало линии");
+    let snap = editor.snap([7.2, 1.1], 4.0);
+    assert_eq!(snap.kind, SnapKind::Horizontal, "{snap:?}");
+    assert_eq!(snap.pos, [7.0, 0.0]);
+}
+
+#[test]
+fn sketch_open_contour_returns_error() {
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Line);
+    editor.click_at([0.0, 0.0]).expect("p0");
+    editor.click_at([10.0, 0.0]).expect("p1");
+    editor.click_at([10.0, 0.0]).expect("p2");
+    editor.click_at([10.0, 10.0]).expect("p3");
+
+    let error = editor
+        .build_profile()
+        .expect_err("незамкнутый контур должен отвергаться");
+    assert!(error.contains("не замкнут"), "текст ошибки: {error}");
+
+    // «Готово» в GUI тоже даёт ошибку в статусе и оставляет эскиз открытым.
+    let mut app = QcApp::new(None);
+    app.start_sketch();
+    app.ui_pass(); // пустой холст эскиза без детали
+    {
+        let editor = app.sketch_editor_mut().expect("редактор");
+        editor.set_tool(SketchTool::Line);
+        editor.click_at([0.0, 0.0]).expect("p0");
+        editor.click_at([10.0, 0.0]).expect("p1");
+    }
+    app.ui_pass();
+    assert!(app.finish_sketch().is_err());
+    assert!(app.is_sketch_mode(), "при ошибке эскиз остаётся открытым");
+    assert!(app.part().is_none());
+    match app.status() {
+        Status::Error(message) => assert!(message.contains("не замкнут"), "{message}"),
+        other => panic!("ожидалась ошибка, статус {other:?}"),
+    }
+}
+
+#[test]
+fn sketch_undo_removes_last_entity() {
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Line);
+    editor.click_at([0.0, 0.0]).expect("p0");
+    editor.click_at([10.0, 0.0]).expect("p1");
+    editor.set_tool(SketchTool::Circle);
+    editor.click_at([0.0, 0.0]).expect("центр");
+    editor.click_at([2.0, 0.0]).expect("радиус");
+    assert_eq!(editor.entities.len(), 2);
+
+    assert!(editor.undo(), "undo должен сработать");
+    assert_eq!(editor.entities.len(), 1, "окружность отменена");
+    assert!(matches!(editor.entities[0], SketchEntity::Line { .. }));
+
+    assert!(editor.undo(), "второй undo");
+    assert!(editor.entities.is_empty());
+    assert!(!editor.undo(), "отменять нечего");
+}
+
+#[test]
+fn sketch_arc_joins_line_into_closed_profile() {
+    let mut editor = SketchEditor::new();
+    editor.set_tool(SketchTool::Arc);
+    editor.click_at([0.0, 0.0]).expect("начало дуги");
+    editor.click_at([5.0, 5.0]).expect("середина дуги");
+    editor.click_at([10.0, 0.0]).expect("конец дуги");
+    assert_eq!(editor.counts(), (0, 0, 1));
+
+    editor.set_tool(SketchTool::Line);
+    editor.click_at([0.0, 0.0]).expect("p0");
+    editor.click_at([10.0, 0.0]).expect("p1");
+
+    let result = editor
+        .build_profile()
+        .expect("дуга + хорда — замкнутый контур");
+    match result.profile {
+        Profile::Polygon { points } => {
+            assert_eq!(
+                points.len(),
+                1 + qubite_cad::gui::ARC_SEGMENTS,
+                "12 сегментов дуги + хорда"
+            );
+        }
+        other => panic!("ожидался Polygon, получено {other:?}"),
+    }
+}
+
+#[test]
+fn sketch_cut_appends_extrude_to_existing_part_and_undo_restores() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON).expect("куб загружается");
+    let cube_volume = app.volume().expect("объём куба");
+    assert!((cube_volume - 1000.0).abs() < 1e-6);
+
+    app.start_sketch();
+    {
+        let editor = app.sketch_editor_mut().expect("редактор");
+        editor.set_tool(SketchTool::Circle);
+        editor.click_at([0.0, 0.0]).expect("центр");
+        editor.click_at([2.0, 0.0]).expect("r=2");
+        editor.height = 5.0;
+        editor.mode = Mode::Cut;
+    }
+    app.finish_sketch().expect("вырез строится");
+    assert!(!app.is_sketch_mode());
+
+    let expected = 1000.0 - std::f64::consts::PI * 4.0 * 5.0;
+    let volume = app.volume().expect("объём после выреза");
+    assert!(
+        (volume - expected).abs() < expected * 1e-6,
+        "объём {volume}, ожидалось {expected}"
+    );
+    let part = app.part().expect("деталь");
+    assert_eq!(part.features.len(), 2, "фича добавилась в таймлайн");
+    assert_eq!(app.selected_feature(), Some(1), "новая фича выбрана");
+    assert!(app.can_undo(), "снимок для undo создан");
+
+    assert!(app.undo(), "undo убирает выдавливание");
+    assert_eq!(app.part().expect("деталь").features.len(), 1);
+    let restored = app.volume().expect("объём после undo");
+    assert!((restored - cube_volume).abs() < 1e-6, "{restored}");
 }
