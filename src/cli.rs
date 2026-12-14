@@ -38,7 +38,8 @@ use qubite_cad::io::{
 use qubite_cad::kernel::{make_box, make_cylinder};
 use qubite_cad::part::{EvalReport, FeatureKind, FeatureStatus, Part};
 use qubite_cad::slicer::{self, SliceRequest, SlicerError};
-use qubite_cad::threemf::export_3mf_parts;
+use qubite_cad::template::{self, Catalog, TemplateDef};
+use qubite_cad::threemf::{PlateStats, export_3mf_meshes, export_3mf_parts};
 
 /// Допуск булевой операции демо (валидируется, но OpenCASCADE его не использует).
 const BOOLEAN_TOL: f64 = 1.0e-6;
@@ -107,6 +108,10 @@ pub enum Command {
     Slice(SliceArgs),
     /// Показать сводку по G-code: слои, время, пластик, цена.
     GcodeInfo(GcodeInfoArgs),
+    /// Посмотреть каталог шаблонов печати и раскрыть шаблон в part.json.
+    Template(TemplateArgs),
+    /// Собрать несколько разных деталей в один 3MF на столе.
+    Plate(PlateArgs),
 }
 
 /// Параметры демо.
@@ -448,6 +453,90 @@ pub struct FeatureRenameArgs {
     pub name: String,
 }
 
+/// Параметры `qc plate`: разные детали в один 3MF.
+#[derive(Debug, Args)]
+pub struct PlateArgs {
+    /// JSON-описания деталей (каждая — одно тело).
+    #[arg(value_name = "PART.json", required = true)]
+    pub parts: Vec<PathBuf>,
+
+    /// Куда писать 3MF.
+    #[arg(short, long, value_name = "OUT.3mf")]
+    pub out: PathBuf,
+
+    /// Зазор между деталями на столе, мм.
+    #[arg(long, alias = "gap", default_value_t = 5.0)]
+    pub spacing: f64,
+
+    /// Размер стола XxYxZ, мм.
+    #[arg(long, value_name = "XxYxZ", default_value = "250x210x210")]
+    pub bed: String,
+
+    /// Число копий всего набора.
+    #[arg(long, default_value_t = 1)]
+    pub copies: usize,
+
+    /// Допуск тесселяции, мм.
+    #[arg(long, alias = "stl-tolerance", default_value_t = DEFAULT_STL_TOLERANCE)]
+    pub tolerance: f64,
+
+    /// Поставить детали на стол (min_z = 0).
+    #[arg(long)]
+    pub place_on_bed: bool,
+}
+
+/// Параметры `qc template`.
+#[derive(Debug, Args)]
+pub struct TemplateArgs {
+    #[command(subcommand)]
+    pub command: TemplateCommand,
+
+    /// Каталог шаблонов (по умолчанию examples/templates).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+}
+
+/// Подкоманды `qc template`.
+#[derive(Debug, Subcommand)]
+pub enum TemplateCommand {
+    /// Список шаблонов каталога.
+    List,
+    /// Подробности одного шаблона: параметры, диапазоны, части, эталоны.
+    Info(TemplateInfoArgs),
+    /// Раскрыть шаблон в part.json по частям и manifest.json.
+    Expand(TemplateExpandArgs),
+    /// Проверить все шаблоны: строятся ли части, объёмы, стол.
+    Check,
+}
+
+/// Аргументы `qc template info`.
+#[derive(Debug, Args)]
+pub struct TemplateInfoArgs {
+    /// Имя шаблона (`enclosure`, `gridfinity-box`).
+    #[arg(value_name = "NAME")]
+    pub name: String,
+}
+
+/// Аргументы `qc template expand`.
+#[derive(Debug, Args)]
+pub struct TemplateExpandArgs {
+    /// Имя шаблона (`enclosure`, `gridfinity-box`).
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Переопределить параметр: `--param length=120` (можно несколько раз).
+    #[arg(long = "param", value_name = "K=V")]
+    pub params: Vec<String>,
+
+    /// Выбрать переключатель: `--variant magnet`, `--variant variant=plain`.
+    #[arg(long = "variant", value_name = "NAME|K=V")]
+    pub variants: Vec<String>,
+
+    /// Каталог для part.json и manifest.json (по умолчанию out/<name>).
+    #[arg(short, long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+}
+
 /// Формат экспорта.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -516,6 +605,8 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::CheckPrint(args)) => cmd_check_print(cli, args),
         Some(Command::Slice(args)) => cmd_slice(cli, args),
         Some(Command::GcodeInfo(args)) => cmd_gcode_info(cli, args),
+        Some(Command::Template(args)) => cmd_template(cli, args),
+        Some(Command::Plate(args)) => cmd_plate(cli, args),
         None => {
             cmd_demo(cli, &DemoArgs::default())?;
             Ok(ExitCode::SUCCESS)
@@ -1538,6 +1629,443 @@ fn format_seconds(seconds: f64) -> String {
     } else {
         format!("{secs}с")
     }
+}
+
+/// `qc template list|info|expand|check`: каталог шаблонов печати.
+fn cmd_template(cli: &Cli, args: &TemplateArgs) -> Result<ExitCode, CadError> {
+    let root = template::resolve_catalog_dir(args.dir.as_deref())?;
+    let catalog = Catalog::load(&root)?;
+    let names = catalog
+        .entries()
+        .iter()
+        .map(|entry| entry.def.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    match &args.command {
+        TemplateCommand::List => {
+            if cli.json {
+                print_json(&catalog.list_json())?;
+            } else if !cli.quiet {
+                println!("Шаблоны печати: {}", root.display());
+                if catalog.entries().is_empty() {
+                    println!("  (пусто)");
+                }
+                for entry in catalog.entries() {
+                    let def = &entry.def;
+                    let parts: Vec<&str> =
+                        def.parts.iter().map(|part| part.file.as_str()).collect();
+                    println!(
+                        "  {:<16} {} — {}; части: {}",
+                        def.name,
+                        def.title,
+                        def.kind.as_str(),
+                        parts.join(", ")
+                    );
+                }
+                for warning in &catalog.warnings {
+                    eprintln!("предупреждение: {warning}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TemplateCommand::Info(info) => {
+            let entry = find_template(&catalog, &info.name, &names)?;
+            if cli.json {
+                print_json(&catalog.info_json(entry))?;
+            } else if !cli.quiet {
+                let def: &TemplateDef = &entry.def;
+                println!("Шаблон: {} ({})", def.name, def.title);
+                println!(
+                    "Тип: {}, версия шаблона {}",
+                    def.kind.as_str(),
+                    def.template_version
+                );
+                println!("Части:");
+                for part in &def.parts {
+                    println!("  {} → {}  {}", part.id, part.file, part.note);
+                }
+                println!("Параметры ({}):", def.parameters.len());
+                for (name, default) in &def.parameters {
+                    let spec = def.param_specs.get(name);
+                    let range = spec
+                        .map(|spec| format!("{}..={}", spec.min, spec.max))
+                        .unwrap_or_else(|| "—".to_string());
+                    let label = spec.map(|spec| spec.label.as_str()).unwrap_or("");
+                    println!("  {name:<22} = {default:<8} [{range}] {label}");
+                }
+                for (name, spec) in &def.variants {
+                    println!(
+                        "Переключатель {name}: {} (по умолчанию {})",
+                        spec.options.join("|"),
+                        spec.default
+                    );
+                }
+                println!(
+                    "Печать: {} {}, сопло {}, слой {}, периметров {}, поддержки: {}",
+                    def.print.material,
+                    def.print.density_g_cm3,
+                    def.print.nozzle,
+                    def.print.layer,
+                    def.print.perimeters,
+                    if def.print.supports { "да" } else { "нет" }
+                );
+                for (id, volume) in &def.expect.volumes_mm3 {
+                    println!("Эталон: {id} = {:.2} см³", volume / 1000.0);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TemplateCommand::Expand(request) => {
+            let entry = find_template(&catalog, &request.name, &names)?;
+            let params = parse_param_pairs(&request.params)?;
+            let variants = parse_variant_pairs(&request.variants)?;
+            let out = request
+                .out
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("out").join(&entry.def.name));
+            let expanded = template::expand_to_dir(&entry.def, &params, &variants, &out)?;
+            if cli.json {
+                let parts: Vec<Value> = expanded
+                    .parts
+                    .iter()
+                    .map(|part| {
+                        json!({
+                            "id": part.id,
+                            "file": part.file,
+                            "part": part.part_name,
+                            "volume_mm3": part.volume_mm3,
+                            "volume_cm3": part.volume_mm3 / 1000.0,
+                            "mass_mono_g": part.mass_mono_g,
+                            "time_est_min": part.time_est_min,
+                            "bbox": {"min": part.bbox_min, "max": part.bbox_max},
+                            "sha256": part.sha256,
+                        })
+                    })
+                    .collect();
+                print_json(&json!({
+                    "command": "template-expand",
+                    "template": entry.def.name,
+                    "variant": expanded.variants,
+                    "params": expanded.params,
+                    "out": out.display().to_string(),
+                    "manifest": expanded.manifest_path.display().to_string(),
+                    "parts": parts,
+                }))?;
+            } else if !cli.quiet {
+                println!(
+                    "Шаблон «{}» → {} (вариант: {})",
+                    entry.def.name,
+                    out.display(),
+                    expanded
+                        .variants
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                for part in &expanded.parts {
+                    println!(
+                        "  {}: {} — {:.2} см³, {:.1} г, ~{:.0} мин, sha256 {}…",
+                        part.id,
+                        part.path.display(),
+                        part.volume_mm3 / 1000.0,
+                        part.mass_mono_g,
+                        part.time_est_min,
+                        &part.sha256[..12]
+                    );
+                }
+                println!("  manifest: {}", expanded.manifest_path.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        TemplateCommand::Check => {
+            let checks: Vec<template::TemplateCheck> = catalog
+                .entries()
+                .iter()
+                .map(|entry| template::check_template(&entry.def))
+                .collect();
+            let all_ok = checks.iter().all(|check| check.ok);
+            if cli.json {
+                print_json(&template::check_json(&checks))?;
+            } else if !cli.quiet {
+                for check in &checks {
+                    if check.ok {
+                        println!("OK   {}", check.name);
+                    } else {
+                        println!(
+                            "FAIL {} — {}",
+                            check.name,
+                            check.error.as_deref().unwrap_or("ошибка")
+                        );
+                    }
+                    for part in &check.parts {
+                        let deviation = part
+                            .deviation_percent
+                            .map(|dev| format!(", отклонение {dev:+.2} %"))
+                            .unwrap_or_default();
+                        println!(
+                            "       {} ({}) — {:.2} см³{deviation}, стол: {}",
+                            part.id,
+                            part.file,
+                            part.volume_mm3 / 1000.0,
+                            if part.fits_bed {
+                                "ok"
+                            } else {
+                                "НЕ помещается"
+                            }
+                        );
+                    }
+                    println!(
+                        "       масса монолита {:.1} г, время ≈{:.0} мин",
+                        check
+                            .parts
+                            .iter()
+                            .map(|part| part.volume_mm3 / 1000.0 * template::PLA_DENSITY)
+                            .sum::<f64>(),
+                        check
+                            .parts
+                            .iter()
+                            .map(|part| template::estimate_time_min(part.volume_mm3))
+                            .sum::<f64>()
+                    );
+                }
+            }
+            Ok(if all_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_MODEL)
+            })
+        }
+    }
+}
+
+/// Находит шаблон по имени или отдаёт ошибку со списком известных.
+fn find_template<'a>(
+    catalog: &'a Catalog,
+    name: &str,
+    names: &str,
+) -> Result<&'a template::CatalogEntry, CadError> {
+    catalog.get(name).ok_or_else(|| {
+        CadError::InvalidParameter(format!(
+            "шаблон «{name}» не найден; известные: {}",
+            if names.is_empty() { "—" } else { names }
+        ))
+    })
+}
+
+/// Разбирает `--param key=value` в числовые параметры.
+fn parse_param_pairs(
+    params: &[String],
+) -> Result<std::collections::BTreeMap<String, f64>, CadError> {
+    let mut out = std::collections::BTreeMap::new();
+    for param in params {
+        let (key, value) = param.split_once('=').ok_or_else(|| {
+            CadError::InvalidParameter(format!("--param «{param}»: ожидается ключ=значение"))
+        })?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(CadError::InvalidParameter(format!(
+                "--param «{param}»: пустое имя параметра"
+            )));
+        }
+        let value: f64 = value.trim().parse().map_err(|_| {
+            CadError::InvalidParameter(format!(
+                "--param «{param}»: значение «{}» не число",
+                value.trim()
+            ))
+        })?;
+        out.insert(key.to_string(), value);
+    }
+    Ok(out)
+}
+
+/// Разбирает `--variant name` (ключ `variant`) или `--variant key=value`.
+fn parse_variant_pairs(
+    variants: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, CadError> {
+    let mut out = std::collections::BTreeMap::new();
+    for item in variants {
+        let (key, value) = match item.split_once('=') {
+            Some((key, value)) => (key.trim().to_string(), value.trim().to_string()),
+            None => ("variant".to_string(), item.trim().to_string()),
+        };
+        if key.is_empty() || value.is_empty() {
+            return Err(CadError::InvalidParameter(format!(
+                "--variant «{item}»: ожидается имя или ключ=значение"
+            )));
+        }
+        out.insert(key, value);
+    }
+    Ok(out)
+}
+
+/// `qc plate`: несколько разных деталей в один 3MF на столе.
+///
+/// Детали собираются, раскладываются полками с зазором `--spacing` и
+/// проверяются по `--bed`. Если стол мал — exit 5, файл не пишется.
+fn cmd_plate(cli: &Cli, args: &PlateArgs) -> Result<ExitCode, CadError> {
+    let bed = parse_plate_bed(&args.bed)?;
+
+    let mut items: Vec<(String, Solid)> = Vec::with_capacity(args.parts.len());
+    for path in &args.parts {
+        let part = read_part(path)?;
+        let solid = part.evaluate()?;
+        let mut name = part.name.clone();
+        let mut suffix = 2;
+        while items.iter().any(|(existing, _)| existing == &name) {
+            name = format!("{}_{}", part.name, suffix);
+            suffix += 1;
+        }
+        items.push((name, solid));
+    }
+
+    let refs: Vec<(&str, &Solid)> = items
+        .iter()
+        .map(|(name, solid)| (name.as_str(), solid))
+        .collect();
+    let stats = export_3mf_meshes(
+        &refs,
+        &args.out,
+        args.tolerance,
+        args.spacing,
+        args.place_on_bed,
+        Some(bed),
+        args.copies,
+    )?;
+
+    let mass_g = stats.volume_mm3 / 1000.0 * template::PLA_DENSITY;
+    let time_min = template::estimate_time_min(stats.volume_mm3);
+
+    if !stats.fits_bed {
+        let size = [
+            stats.bbox_max[0] - stats.bbox_min[0],
+            stats.bbox_max[1] - stats.bbox_min[1],
+            stats.bbox_max[2] - stats.bbox_min[2],
+        ];
+        let message = format!(
+            "детали не помещаются в стол {}×{}×{} мм: габарит {:.1}×{:.1}×{:.1} мм ({} объектов, зазор {:.1})",
+            bed[0], bed[1], bed[2], size[0], size[1], size[2], stats.objects, args.spacing
+        );
+        if cli.json {
+            let value = json!({
+                "error": { "kind": "bed", "message": message, "fits_bed": false },
+                "code": EXIT_PRINT_CHECK,
+            });
+            eprintln!("{}", serde_json::to_string(&value)?);
+        } else {
+            eprintln!("qc: {message}");
+        }
+        return Ok(ExitCode::from(EXIT_PRINT_CHECK));
+    }
+
+    if cli.json {
+        print_json(&plate_json(args, &stats, bed, mass_g, time_min))?;
+    } else if !cli.quiet {
+        let size = [
+            stats.bbox_max[0] - stats.bbox_min[0],
+            stats.bbox_max[1] - stats.bbox_min[1],
+            stats.bbox_max[2] - stats.bbox_min[2],
+        ];
+        println!(
+            "Стол: {} объектов, {:.1}×{:.1}×{:.1} мм, объём {:.2} см³, масса ≈{:.1} г, время ≈{:.0} мин",
+            stats.objects,
+            size[0],
+            size[1],
+            size[2],
+            stats.volume_mm3 / 1000.0,
+            mass_g,
+            time_min
+        );
+        for placement in &stats.placements {
+            println!(
+                "  {:<20} x={:.1} y={:.1}  {:.1}×{:.1}×{:.1} мм",
+                placement.name,
+                placement.x,
+                placement.y,
+                placement.size[0],
+                placement.size[1],
+                placement.size[2]
+            );
+        }
+        println!(
+            "3MF: {} — {} байт ({} треугольников)",
+            args.out.display(),
+            stats.bytes,
+            stats.triangles
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+/// JSON-отчёт `qc plate`.
+fn plate_json(
+    args: &PlateArgs,
+    stats: &PlateStats,
+    bed: [f64; 3],
+    mass_g: f64,
+    time_min: f64,
+) -> Value {
+    let placements: Vec<Value> = stats
+        .placements
+        .iter()
+        .map(|placement| {
+            json!({
+                "name": placement.name,
+                "x": placement.x,
+                "y": placement.y,
+                "z_shift": placement.z_shift,
+                "size_mm": placement.size,
+                "volume_mm3": placement.volume_mm3,
+            })
+        })
+        .collect();
+    json!({
+        "command": "plate",
+        "output": {"path": args.out.display().to_string(), "bytes": stats.bytes},
+        "objects": stats.objects,
+        "copies": args.copies,
+        "spacing": args.spacing,
+        "bed_mm": bed,
+        "fits_bed": stats.fits_bed,
+        "written": stats.written,
+        "triangles": stats.triangles,
+        "vertices": stats.vertices,
+        "volume_mm3": stats.volume_mm3,
+        "mass_g": mass_g,
+        "time_min": time_min,
+        "bbox": {"min": stats.bbox_min, "max": stats.bbox_max},
+        "placements": placements,
+    })
+}
+
+/// Разбирает стол для `qc plate`: `XxY` (Z = 210) или `XxYxZ`.
+fn parse_plate_bed(text: &str) -> Result<[f64; 3], CadError> {
+    let parts: Vec<&str> = text.split(['x', 'X', '*']).map(str::trim).collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(CadError::InvalidParameter(format!(
+            "--bed: ожидается XxY или XxYxZ (например 250x210 или 250x210x210), получено \"{text}\""
+        )));
+    }
+    let mut bed = [0.0; 3];
+    for (index, part) in parts.iter().enumerate() {
+        let value: f64 = part.parse().map_err(|_| {
+            CadError::InvalidParameter(format!(
+                "--bed: не число \"{part}\" в \"{text}\" (ожидается XxY или XxYxZ)"
+            ))
+        })?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(CadError::InvalidParameter(format!(
+                "--bed: размеры стола должны быть положительными, получено {value}"
+            )));
+        }
+        bed[index] = value;
+    }
+    if parts.len() == 2 {
+        bed[2] = 210.0;
+    }
+    Ok(bed)
 }
 
 /// Разбирает размер стола `250x210x210` в миллиметры.

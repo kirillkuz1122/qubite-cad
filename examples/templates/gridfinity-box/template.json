@@ -1,0 +1,55 @@
+{
+  "template_version": 1,
+  "name": "gridfinity-box",
+  "title": "Бокс Gridfinity 42 мм / 7U",
+  "kind": "gridfinity",
+  "units": "mm",
+  "tags": ["gridfinity", "box", "organizer", "storage"],
+  "parameters": {
+    "nx": 1,
+    "ny": 1,
+    "units_z": 6,
+    "wall": 1.6,
+    "floor": 1.2,
+    "magnet_diameter": 6.5,
+    "magnet_depth": 2.4,
+    "magnet_offset": 13.0,
+    "screw_diameter": 3.0,
+    "screw_depth": 6.0
+  },
+  "param_specs": {
+    "nx": {"min": 1, "max": 8, "step": 1, "label": "Ячеек по X", "integer": true},
+    "ny": {"min": 1, "max": 8, "step": 1, "label": "Ячеек по Y", "integer": true},
+    "units_z": {"min": 2, "max": 12, "step": 1, "label": "Высота в юнитах 7 мм", "integer": true},
+    "wall": {"min": 1.2, "max": 2.4, "step": 0.1, "label": "Толщина стенки"},
+    "floor": {"min": 0.8, "max": 2.0, "step": 0.1, "label": "Толщина дна над ножкой"},
+    "magnet_diameter": {"min": 4.0, "max": 8.0, "step": 0.1, "label": "Диаметр отверстия магнита"},
+    "magnet_depth": {"min": 1.0, "max": 2.6, "step": 0.1, "label": "Глубина отверстия магнита"},
+    "magnet_offset": {"min": 8.0, "max": 16.0, "step": 0.5, "label": "Отступ центра магнита от центра ячейки"},
+    "screw_diameter": {"min": 2.0, "max": 3.0, "step": 0.5, "label": "Винт M3 (вариант screw)"},
+    "screw_depth": {"min": 3.0, "max": 6.0, "step": 0.5, "label": "Глубина отверстия под винт"}
+  },
+  "variants": {
+    "variant": {
+      "options": ["magnet", "plain", "screw"],
+      "default": "magnet"
+    }
+  },
+  "parts": [
+    {"id": "box", "file": "box.json", "note": "Бокс: ножки 42/7U, стенка 1.6, дно 1.2, отверстия под магниты/винты"}
+  ],
+  "print": {
+    "material": "PLA",
+    "density_g_cm3": 1.24,
+    "nozzle": 0.4,
+    "layer": 0.2,
+    "perimeters": 3,
+    "infill": 0.15,
+    "supports": false,
+    "bed": [250, 210, 210],
+    "gap": 5
+  },
+  "expect": {
+    "volumes_mm3": {"box": 17581}
+  }
+}
