@@ -29,7 +29,7 @@ use eframe::egui;
 
 use crate::error::CadError;
 use crate::io;
-use crate::part::{Feature, Mode, Part};
+use crate::part::{Feature, Mode, Part, Profile};
 use crate::viewport::{Camera, MeshData, OffscreenRenderer};
 
 /// Заголовок окна.
@@ -675,29 +675,51 @@ fn feature_kind(feature: &Feature) -> &'static str {
         Feature::Cylinder { .. } => "Cylinder",
         Feature::Sphere { .. } => "Sphere",
         Feature::Cone { .. } => "Cone",
+        Feature::Extrude { .. } => "Extrude",
+        Feature::FilletAll { .. } => "Fillet",
+        Feature::ChamferAll { .. } => "Chamfer",
     }
 }
 
 /// Параметры фичи и режим применения одной строкой.
 fn feature_params(feature: &Feature) -> String {
-    let (params, mode) = match *feature {
+    // Операции над телом не имеют режима: режим показывается только у примитивов.
+    let (params, mode) = match feature {
         Feature::Box { size, mode, .. } => (
             format!("{:.2}×{:.2}×{:.2}", size[0], size[1], size[2]),
-            mode,
+            Some(*mode),
         ),
         Feature::Cylinder {
             radius,
             height,
             mode,
             ..
-        } => (format!("r={radius:.2}, h={height:.2}"), mode),
-        Feature::Sphere { radius, mode, .. } => (format!("r={radius:.2}"), mode),
+        } => (format!("r={radius:.2}, h={height:.2}"), Some(*mode)),
+        Feature::Sphere { radius, mode, .. } => (format!("r={radius:.2}"), Some(*mode)),
         Feature::Cone {
             radius,
             height,
             mode,
             ..
-        } => (format!("r={radius:.2}, h={height:.2}"), mode),
+        } => (format!("r={radius:.2}, h={height:.2}"), Some(*mode)),
+        Feature::Extrude {
+            profile,
+            height,
+            mode,
+            ..
+        } => {
+            let kind = match profile {
+                Profile::Circle { .. } => "круг",
+                Profile::Polygon { .. } => "полигон",
+                Profile::Plate { .. } => "пластина",
+            };
+            (format!("{kind}, h={height:.2}"), Some(*mode))
+        }
+        Feature::FilletAll { radius } => (format!("r={radius:.2}"), None),
+        Feature::ChamferAll { distance } => (format!("d={distance:.2}"), None),
+    };
+    let Some(mode) = mode else {
+        return params;
     };
     let mode = match mode {
         Mode::Add => "add",

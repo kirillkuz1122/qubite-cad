@@ -45,7 +45,7 @@ fn check_segments(segments: u32) -> Result<(), CadError> {
 }
 
 /// Проверяет координаты точки позиционирования и переводит их в [`DVec3`].
-fn point(at: [f64; 3]) -> Result<DVec3, CadError> {
+pub(crate) fn point(at: [f64; 3]) -> Result<DVec3, CadError> {
     for (axis, value) in ["x", "y", "z"].iter().zip(at.iter()) {
         if !value.is_finite() {
             return Err(CadError::InvalidParameter(format!(
