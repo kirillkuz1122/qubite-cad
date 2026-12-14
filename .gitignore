@@ -1,0 +1,14 @@
+# Build artifacts
+/target
+**/target
+/examples_output
+*.stp
+*.step
+*.stl
+*.obj
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
