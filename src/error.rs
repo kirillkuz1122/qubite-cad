@@ -30,4 +30,9 @@ pub enum CadError {
     /// STEP-документ не прошёл обратный разбор.
     #[error("STEP validation failed: {0}")]
     StepValidation(String),
+
+    /// Система ограничений эскиза несовместна: решатель не смог обнулить
+    /// остатки за отведённые итерации.
+    #[error("sketch constraints cannot be satisfied: {0}")]
+    SketchUnsatisfied(String),
 }
