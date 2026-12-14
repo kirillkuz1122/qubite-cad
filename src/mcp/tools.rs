@@ -664,13 +664,13 @@ fn check_first_feature(features: &[Feature]) -> Result<(), ToolError> {
     }
 }
 
-/// Новая деталь с тем же именем/схемой и заданной историей (rollback = None).
-fn make_part(base: &Part, features: Vec<Feature>) -> Part {
+/// Новая деталь с тем же именем/схемой/rollback и заданной историей.
+fn make_part(base: &Part, features: Vec<Feature>, rollback: Option<usize>) -> Part {
     Part {
         schema_version: base.schema_version,
         name: base.name.clone(),
         units: base.units.clone(),
-        rollback: None,
+        rollback,
         next_feature_id: base.next_feature_id,
         features,
     }
@@ -681,6 +681,7 @@ fn part_prefix(part: &Part, count: usize) -> Part {
     let count = count.min(part.features.len());
     Part {
         features: part.features[..count].to_vec(),
+        rollback: None,
         ..part.clone()
     }
 }
@@ -731,37 +732,32 @@ fn remap_patch_error(mut err: ToolError) -> ToolError {
 }
 
 fn parse_part_text(text: &str) -> Result<Part, ToolError> {
-    Part::from_json(text).map_err(|err| match err {
+    let part = Part::from_json(text).map_err(|err| match err {
         CadError::Json(source) => ToolError::new(
             E_SCHEMA,
             format!("не удалось разобрать part.json: {source}"),
         )
         .with_retryable(false),
         other => cad_error_tool(&other),
-    })
+    })?;
+    if part.features.len() > MAX_FEATURES {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!(
+                "в детали {} фич — предел {MAX_FEATURES}",
+                part.features.len()
+            ),
+        )
+        .with_retryable(false));
+    }
+    Ok(part)
 }
 
-fn extract_meta(text: &str) -> (Vec<Option<String>>, Option<Value>) {
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return (Vec::new(), None);
-    };
-    let names = value
-        .get("features")
-        .and_then(Value::as_array)
-        .map(|features| {
-            features
-                .iter()
-                .map(|feature| {
-                    feature
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let material = value.get("material").cloned();
-    (names, material)
+fn extract_material(text: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(text)
+        .ok()?
+        .get("material")
+        .cloned()
 }
 
 fn open_result(doc: &PartDoc) -> Value {
@@ -808,9 +804,7 @@ fn tool_new_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
         next_feature_id: 0,
         features: Vec::new(),
     };
-    let part_id = server
-        .store
-        .insert(part, path, rel.clone(), Vec::new(), None)?;
+    let part_id = server.store.insert(part, path, rel.clone(), None)?;
     Ok(json!({
         "part_id": part_id,
         "name": name,
@@ -841,13 +835,10 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
             }
             let (_, _, text) = server.sandbox.read_text(raw, MAX_MODEL_BYTES)?;
             let part = parse_part_text(&text)?;
-            let (names, material) = extract_meta(&text);
+            let material = extract_material(&text);
             let doc = server.store.get_mut(&id)?;
             doc.part = part;
-            doc.feature_names = names;
-            doc.sync_names();
             doc.material = material;
-            doc.rollback = None;
             doc.revision += 1;
             doc.dirty = false;
             doc.cached = None;
@@ -861,10 +852,10 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
 
     let (_, rel_text, text) = server.sandbox.read_text(raw, MAX_MODEL_BYTES)?;
     let part = parse_part_text(&text)?;
-    let (names, material) = extract_meta(&text);
+    let material = extract_material(&text);
     let id = server
         .store
-        .insert(part, Some(abs), Some(rel_text), names, material)?;
+        .insert(part, Some(abs), Some(rel_text), material)?;
     let doc = server.store.get_mut(&id)?;
     doc.path_owned = true;
     let doc = server.store.get(&id)?;
@@ -878,6 +869,14 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
 
     let (abs, rel, own, text, revision) = {
         let doc = server.store.get(&part_id)?;
+        if doc.part.features.is_empty() {
+            return Err(ToolError::new(
+                E_STATE,
+                "нельзя сохранить пустую деталь: в истории нет фич",
+            )
+            .with_hint("добавьте первую фичу через add_feature")
+            .with_retryable(false));
+        }
         let (abs, rel) = match path_arg {
             Some(raw) => server.sandbox.resolve(&raw)?,
             None => match (&doc.path, &doc.rel_path) {
@@ -926,21 +925,17 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let index_arg = opt_usize(obj, "index")?;
     let check = opt_bool(obj, "check", true)?;
 
-    let (mut feature, feature_name) = parse_feature(feature_json)?;
-    let (len, rollback) = {
+    let mut feature = parse_feature(feature_json)?;
+    let (base_part, len, rollback) = {
         let doc = server.store.get(&part_id)?;
-        (doc.part.features.len(), doc.rollback)
+        (doc.part.clone(), doc.part.features.len(), doc.part.rollback)
     };
     // Новый id по тем же правилам, что в history::apply (монотонно, >= 1).
     let new_id = {
-        let doc = server.store.get(&part_id)?;
-        let max_id = doc.part.features.iter().map(|f| f.id).max().unwrap_or(0);
-        doc.part.next_feature_id.max(max_id + 1).max(1)
+        let max_id = base_part.features.iter().map(|f| f.id).max().unwrap_or(0);
+        base_part.next_feature_id.max(max_id + 1).max(1)
     };
     feature.id = new_id;
-    if feature.name.is_none() {
-        feature.name = feature_name.clone();
-    }
     if len >= MAX_FEATURES {
         return Err(ToolError::new(
             E_LIMIT,
@@ -957,12 +952,12 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         );
     }
 
-    let mut candidate_features = server.store.get(&part_id)?.part.features.clone();
+    let mut candidate_features = base_part.features.clone();
     candidate_features.insert(index, feature.clone());
     let candidate = Part {
-        schema_version: SCHEMA_VERSION,
-        name: server.store.get(&part_id)?.part.name.clone(),
-        units: UNITS_MM.to_string(),
+        schema_version: base_part.schema_version,
+        name: base_part.name.clone(),
+        units: base_part.units.clone(),
         rollback: None,
         next_feature_id: new_id + 1,
         features: candidate_features,
@@ -1002,11 +997,13 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let doc = server.store.get_mut(&part_id)?;
     doc.part.features.insert(index, feature);
     doc.part.next_feature_id = doc.part.next_feature_id.max(new_id + 1);
-    if doc.feature_names.len() < doc.part.features.len() - 1 {
-        doc.feature_names.resize(doc.part.features.len() - 1, None);
+    if let Some(active) = doc.part.rollback
+        && index <= active
+    {
+        doc.part.rollback = Some(active + 1);
     }
-    doc.feature_names.insert(index, feature_name);
-    doc.sync_names();
+    let new_len = doc.part.features.len();
+    doc.part.rollback = normalize_rollback(doc.part.rollback, new_len);
     doc.mark_dirty();
     let revision = doc.revision;
     let feature_count = doc.part.features.len();
@@ -1051,7 +1048,7 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
             .with_retryable(false));
     }
 
-    let (old_feature, old_name, base_part, base_features, base_names, rollback_cur) = {
+    let (old_feature, base_part, base_features, rollback_cur) = {
         let doc = server.store.get(&part_id)?;
         let feature = doc.part.features.get(index).cloned().ok_or_else(|| {
             ToolError::arg(format!(
@@ -1063,11 +1060,9 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         })?;
         (
             feature,
-            doc.feature_name(index).map(str::to_string),
             doc.part.clone(),
             doc.part.features.clone(),
-            doc.feature_names.clone(),
-            doc.rollback,
+            doc.part.rollback,
         )
     };
 
@@ -1100,7 +1095,7 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         .with_retryable(false));
     }
 
-    let mut merged = feature_value(&old_feature, old_name.as_deref());
+    let mut merged = feature_value(&old_feature);
     merge_json(&mut merged, patch_raw);
     if let Some(map) = merged.as_object_mut() {
         map.insert("id".to_string(), json!(old_feature.id));
@@ -1124,7 +1119,7 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
     let mut features = base_features;
     features[index] = new_feature.clone();
     check_first_feature(&features)?;
-    let candidate = make_part(&base_part, features);
+    let candidate = make_part(&base_part, features, rollback);
 
     let solid = match checked_solid(&candidate, check_count, check) {
         Ok(solid) => solid,
@@ -1138,15 +1133,8 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
     };
     let evaluation = evaluation_value(solid.as_ref(), check && check_count > 0);
 
-    let mut names = base_names;
-    names.resize(len, None);
-    names[index] = new_feature.name.clone();
-
     let doc = server.store.get_mut(&part_id)?;
     doc.part = candidate;
-    doc.rollback = rollback;
-    doc.feature_names = names;
-    doc.sync_names();
     doc.mark_dirty();
     let revision = doc.revision;
     if let Some(solid) = solid
@@ -1155,7 +1143,7 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         doc.cached = Some(solid);
         doc.cached_key = Some((revision, check_count));
     }
-    let feature_json = feature_value(&new_feature, doc.feature_name(index));
+    let feature_json = feature_value(&new_feature);
     Ok(json!({
         "index": index,
         "feature": feature_json,
@@ -1168,7 +1156,7 @@ fn tool_delete_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
     let part_id = need_str(obj, "part_id")?.to_string();
     let index = need_index(obj, "index")?;
     let check = opt_bool(obj, "check", true)?;
-    let (base_part, mut features, mut names, rollback_cur) = {
+    let (base_part, mut features, rollback_cur) = {
         let doc = server.store.get(&part_id)?;
         let len = doc.part.features.len();
         if index >= len {
@@ -1189,14 +1177,10 @@ fn tool_delete_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         (
             doc.part.clone(),
             doc.part.features.clone(),
-            doc.feature_names.clone(),
-            doc.rollback,
+            doc.part.rollback,
         )
     };
-    let len = features.len();
-    names.resize(len, None);
     let removed_feature = features.remove(index);
-    let removed_name = names.remove(index);
     let new_len = features.len();
     let rollback = match rollback_cur {
         Some(value) if index < value => Some(value - 1),
@@ -1204,7 +1188,7 @@ fn tool_delete_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
     };
     let rollback = normalize_rollback(rollback, new_len);
     check_first_feature(&features)?;
-    let candidate = make_part(&base_part, features);
+    let candidate = make_part(&base_part, features, rollback);
     let count = rollback.unwrap_or(new_len);
     let solid = match checked_solid(&candidate, count, check) {
         Ok(solid) => solid,
@@ -1217,13 +1201,10 @@ fn tool_delete_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         }
     };
     let evaluation = evaluation_value(solid.as_ref(), check && count > 0);
-    let removed = feature_value(&removed_feature, removed_name.as_deref());
+    let removed = feature_value(&removed_feature);
 
     let doc = server.store.get_mut(&part_id)?;
     doc.part = candidate;
-    doc.rollback = rollback;
-    doc.feature_names = names;
-    doc.sync_names();
     doc.mark_dirty();
     let revision = doc.revision;
     if let Some(solid) = solid
@@ -1247,7 +1228,7 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
     let from = need_index(obj, "from")?;
     let to = need_index(obj, "to")?;
     let check = opt_bool(obj, "check", true)?;
-    let (base_part, base_features, base_names, rollback_cur) = {
+    let (base_part, base_features, rollback_cur) = {
         let doc = server.store.get(&part_id)?;
         let len = doc.part.features.len();
         if from >= len {
@@ -1268,8 +1249,7 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
         (
             doc.part.clone(),
             doc.part.features.clone(),
-            doc.feature_names.clone(),
-            doc.rollback,
+            doc.part.rollback,
         )
     };
     let len = base_features.len();
@@ -1277,7 +1257,7 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
     if from == to {
         check_first_feature(&base_features)?;
         let rollback = normalize_rollback(rollback_cur, len);
-        let candidate = make_part(&base_part, base_features);
+        let candidate = make_part(&base_part, base_features, rollback);
         let count = rollback.unwrap_or(len);
         let solid = checked_solid(&candidate, count, check)?;
         let evaluation = evaluation_value(solid.as_ref(), check && count > 0);
@@ -1292,12 +1272,8 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
     }
 
     let mut features = base_features;
-    let mut names = base_names;
-    names.resize(len, None);
     let feature = features.remove(from);
-    let name = names.remove(from);
     features.insert(to, feature);
-    names.insert(to, name);
     let rollback = rollback_cur.map(|value| {
         let after_delete = if from < value { value - 1 } else { value };
         if to <= after_delete {
@@ -1308,7 +1284,7 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
     });
     let rollback = normalize_rollback(rollback, len);
     check_first_feature(&features)?;
-    let candidate = make_part(&base_part, features);
+    let candidate = make_part(&base_part, features, rollback);
     let count = rollback.unwrap_or(len);
     let solid = match checked_solid(&candidate, count, check) {
         Ok(solid) => solid,
@@ -1325,9 +1301,6 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
 
     let doc = server.store.get_mut(&part_id)?;
     doc.part = candidate;
-    doc.rollback = rollback;
-    doc.feature_names = names;
-    doc.sync_names();
     doc.mark_dirty();
     let revision = doc.revision;
     if let Some(solid) = solid
@@ -1398,8 +1371,9 @@ fn tool_freeze_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
     };
 
     let doc = server.store.get_mut(&part_id)?;
-    doc.rollback = rollback;
+    doc.part.rollback = rollback;
     doc.last_error = None;
+    doc.dirty = true;
     let revision = doc.revision;
     if let Some(solid) = solid
         && count == doc.active_count()
@@ -1431,7 +1405,7 @@ fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<V
         .iter()
         .enumerate()
         .map(|(index, feature)| {
-            let name = doc.feature_name(index);
+            let name = feature.name.as_deref();
             let mut map = Map::new();
             map.insert("index".to_string(), json!(index));
             map.insert("type".to_string(), json!(feature_type_name(feature)));
@@ -1442,7 +1416,7 @@ fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<V
                 map.insert("mode".to_string(), json!(mode));
             }
             map.insert("active".to_string(), json!(index < active));
-            map.insert("summary".to_string(), json!(feature_summary(feature, name)));
+            map.insert("summary".to_string(), json!(feature_summary(feature)));
             Value::Object(map)
         })
         .collect::<Vec<_>>();
@@ -1465,11 +1439,10 @@ fn tool_get_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         .with_path("/index")
         .with_retryable(false)
     })?;
-    let name = doc.feature_name(index);
     Ok(json!({
         "index": index,
         "active": index < doc.active_count(),
-        "feature": feature_value(feature, name),
+        "feature": feature_value(feature),
     }))
 }
 
@@ -1583,8 +1556,7 @@ fn tool_validate(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
         ));
     }
     for (index, feature) in doc.part.features.iter().enumerate() {
-        let name = doc.feature_name(index);
-        let value = feature_value(feature, name);
+        let value = feature_value(feature);
         if let Err(err) = validate_feature_value(&value) {
             let raw_path = err.path.unwrap_or_else(|| "/feature".to_string());
             let path = match raw_path.strip_prefix("/feature") {
@@ -2030,8 +2002,8 @@ fn tool_get_example(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     result.insert("part".to_string(), part_json);
     if open {
         let part = parse_part_text(example.json)?;
-        let (names, material) = extract_meta(example.json);
-        let part_id = server.store.insert(part, None, None, names, material)?;
+        let material = extract_material(example.json);
+        let part_id = server.store.insert(part, None, None, material)?;
         result.insert("part_id".to_string(), json!(part_id));
     }
     Ok(Value::Object(result))

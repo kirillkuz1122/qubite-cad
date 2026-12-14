@@ -24,6 +24,9 @@ use cadrum::Solid;
 use crate::error::CadError;
 use crate::io::tessellate_mesh;
 
+/// Максимум копий детали в одном 3MF (`export_3mf_parts`).
+pub const MAX_3MF_PARTS: usize = 500;
+
 /// Статистика записанного 3MF-файла.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreeMfStats {
@@ -75,6 +78,11 @@ pub fn export_3mf_parts(
     if parts == 0 {
         return Err(CadError::InvalidParameter(format!(
             "parts must be positive, got {parts}"
+        )));
+    }
+    if parts > MAX_3MF_PARTS {
+        return Err(CadError::InvalidParameter(format!(
+            "parts: допустимо 1..={MAX_3MF_PARTS}, получено {parts}"
         )));
     }
     if !spacing.is_finite() || spacing < 0.0 {
@@ -538,7 +546,7 @@ fn build_model_xml(
         for v in positions {
             out.push_str(&format!(
                 "          <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n",
-                fmt_num(v[0] + z_offset),
+                fmt_num(v[0]),
                 fmt_num(v[1]),
                 fmt_num(v[2] + z_offset)
             ));
@@ -581,10 +589,13 @@ fn copy_name(name: &str, part: usize) -> String {
     }
 }
 
-/// Габариты сетки: `(min, size)` по X/Y/Z.
+/// Габариты сетки: `(min, size)` по X/Y/Z. Для пустого списка — нули.
 fn mesh_bounds(positions: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
-    let mut min = positions[0];
-    let mut max = positions[0];
+    let Some(first) = positions.first() else {
+        return ([0.0; 3], [0.0; 3]);
+    };
+    let mut min = *first;
+    let mut max = *first;
     for v in positions.iter().skip(1) {
         for axis in 0..3 {
             min[axis] = min[axis].min(v[axis]);

@@ -1,14 +1,15 @@
 //! Состояние документов MCP-сервера, доменные ошибки и работа с фичами.
 //!
 //! `PartDoc` — сессионная оболочка над [`qubite_cad::part::Part`]: ревизия,
-//! dirty-флаг, кэш построенного тела и rollback-граница. Мутации увеличивают
-//! `revision` и сбрасывают кэш; `evaluate` ленивый.
+//! dirty-флаг и кэш построенного тела. Rollback и имена фич живут в самом
+//! `Part` (`rollback`, `Feature.name`). Мутации увеличивают `revision` и
+//! сбрасывают кэш; `evaluate` ленивый.
 
 use std::path::{Path, PathBuf};
 
 use qubite_cad::Solid;
 use qubite_cad::error::CadError;
-use qubite_cad::part::{Feature, FeatureKind, Mode, Part};
+use qubite_cad::part::{Feature, FeatureKind, MAX_PATTERN_COUNT, Mode, Part};
 use serde_json::{Map, Value, json};
 
 /// Коды доменных ошибок (см. `docs/ideas/mcp-server.md`, §2).
@@ -29,9 +30,11 @@ pub const E_INTERNAL: &str = "E_INTERNAL";
 /// Максимум фич в детали.
 pub const MAX_FEATURES: usize = 500;
 /// Максимум точек скетча.
-pub const MAX_SKETCH_POINTS: usize = 2000;
+pub const MAX_SKETCH_POINTS: usize = 300;
 /// Максимум линий скетча.
-pub const MAX_SKETCH_LINES: usize = 4000;
+pub const MAX_SKETCH_LINES: usize = 600;
+/// Максимум ограничений скетча.
+pub const MAX_SKETCH_CONSTRAINTS: usize = 600;
 /// Максимум символов в имени.
 pub const MAX_NAME_LEN: usize = 128;
 /// Предел модуля координат/размеров, мм.
@@ -191,41 +194,28 @@ fn parse_feature_index(message: &str) -> Option<usize> {
     rest[..end].parse().ok()
 }
 
-/// Ищет первую падающую фичу перебором префиксов (только для коротких деталей).
-fn find_failing_index(part: &Part) -> Option<usize> {
-    if part.features.len() < 2 || part.features.len() > 32 {
-        return None;
-    }
-    for count in 1..part.features.len() {
-        let prefix = Part {
-            schema_version: part.schema_version,
-            name: part.name.clone(),
-            units: part.units.clone(),
-            rollback: None,
-            next_feature_id: part.next_feature_id,
-            features: part.features[..count].to_vec(),
-        };
-        if prefix.evaluate().is_err() {
-            return Some(count - 1);
-        }
-    }
-    None
-}
-
 /// Строит тело детали, обогащая ошибку номером фичи.
 pub fn build_solid(part: &Part) -> Result<Solid, ToolError> {
-    match part.evaluate() {
-        Ok(solid) => Ok(solid),
-        Err(err) => {
-            let message = err.to_string();
-            let mut tool = cad_error_tool(&err);
-            if tool.feature_index.is_none() {
-                tool.feature_index =
-                    parse_feature_index(&message).or_else(|| find_failing_index(part));
-            }
-            Err(tool)
+    let (report, error) = part.evaluate_detailed();
+    if report.failed_at.is_some()
+        && let Some(err) = error
+    {
+        let message = err.to_string();
+        let mut tool = cad_error_tool(&err);
+        if tool.feature_index.is_none() {
+            tool.feature_index = parse_feature_index(&message).or(report.failed_at);
         }
+        return Err(tool);
     }
+    if let Some(solid) = report.solid {
+        return Ok(solid);
+    }
+    if let Some(err) = error {
+        return Err(cad_error_tool(&err));
+    }
+    Err(cad_error_tool(&CadError::InvalidParameter(
+        "нет построенного тела: все фичи до маркера подавлены или rollback равен 0".to_string(),
+    )))
 }
 
 // ==================== Геометрия ====================
@@ -608,10 +598,10 @@ fn validate_sketch(sketch: &Value, base: &str) -> Result<(), ToolError> {
             return Err(ToolError::new(E_ARG, "constraints: ожидается массив")
                 .with_path(format!("{base}/constraints")));
         };
-        if array.len() > MAX_SKETCH_LINES {
+        if array.len() > MAX_SKETCH_CONSTRAINTS {
             return Err(ToolError::new(
                 E_LIMIT,
-                format!("ограничений больше предела {MAX_SKETCH_LINES}"),
+                format!("ограничений больше предела {MAX_SKETCH_CONSTRAINTS}"),
             )
             .with_path(format!("{base}/constraints")));
         }
@@ -807,11 +797,18 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
             optional_number(obj, "dx", BASE)?;
             optional_number(obj, "dy", BASE)?;
             optional_number(obj, "dz", BASE)?;
-            if let Some(count) = optional_uint(obj, "count", BASE)?
-                && count == 0
-            {
-                return Err(ToolError::new(E_ARG, "count: ожидается не меньше 1")
+            if let Some(count) = optional_uint(obj, "count", BASE)? {
+                if count == 0 {
+                    return Err(ToolError::new(E_ARG, "count: ожидается не меньше 1")
+                        .with_path(format!("{BASE}/count")));
+                }
+                if count > u64::from(MAX_PATTERN_COUNT) {
+                    return Err(ToolError::new(
+                        E_LIMIT,
+                        format!("count: допустимо 1..={MAX_PATTERN_COUNT}, получено {count}"),
+                    )
                     .with_path(format!("{BASE}/count")));
+                }
             }
         }
         "mirror" => {
@@ -840,19 +837,15 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Разбирает JSON фичи в [`Feature`] и возвращает её имя, если задано.
-pub fn parse_feature(value: &Value) -> Result<(Feature, Option<String>), ToolError> {
+/// Разбирает JSON фичи в [`Feature`] (имя хранится в `Feature.name`).
+pub fn parse_feature(value: &Value) -> Result<Feature, ToolError> {
     validate_feature_value(value)?;
-    let name = value
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let feature: Feature = serde_json::from_value(value.clone()).map_err(|err| {
         ToolError::new(E_SCHEMA, format!("не удалось разобрать фичу: {err}"))
             .with_path("/feature")
             .with_retryable(false)
     })?;
-    Ok((feature, name))
+    Ok(feature)
 }
 
 // ==================== Сериализация фич ====================
@@ -921,7 +914,7 @@ fn vec3_text(at: [f64; 3]) -> String {
 }
 
 /// Короткое описание фичи для `list_features`.
-pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
+pub fn feature_summary(feature: &Feature) -> String {
     let body = match &feature.kind {
         FeatureKind::Box { size, at, .. } => format!(
             "box {}×{}×{} @ {}",
@@ -1025,7 +1018,7 @@ pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
             format!("mirror of=#{of} {plane} off={}", num(*offset))
         }
     };
-    match name.filter(|n| !n.is_empty()) {
+    match feature.name.as_deref().filter(|n| !n.is_empty()) {
         Some(name) => format!("{name}: {body}"),
         None => body,
     }
@@ -1039,42 +1032,19 @@ fn profile_name(profile: &qubite_cad::part::Profile) -> &'static str {
     }
 }
 
-/// JSON фичи с восстановленным полем `name`.
-pub fn feature_value(feature: &Feature, name: Option<&str>) -> Value {
-    let mut value = serde_json::to_value(feature).unwrap_or(Value::Null);
-    if let (Some(obj), Some(name)) = (value.as_object_mut(), name)
-        && !name.is_empty()
-    {
-        obj.insert("name".to_string(), json!(name));
-    }
-    value
+/// JSON фичи по serde-схеме (включая `name`).
+pub fn feature_value(feature: &Feature) -> Value {
+    serde_json::to_value(feature).unwrap_or(Value::Null)
 }
 
-/// Полный `part.json` документа: фичи в порядке истории, с именами и material.
+/// Полный `part.json` документа: `Part` целиком (rollback, next_feature_id,
+/// имена/статусы фич) плюс необязательный `material`.
 pub fn part_value(doc: &PartDoc) -> Value {
-    let features = doc
-        .part
-        .features
-        .iter()
-        .enumerate()
-        .map(|(index, feature)| {
-            feature_value(
-                feature,
-                doc.feature_names
-                    .get(index)
-                    .and_then(|name| name.as_deref()),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut map = Map::new();
-    map.insert("schema_version".to_string(), json!(doc.part.schema_version));
-    map.insert("name".to_string(), json!(doc.part.name));
-    map.insert("units".to_string(), json!(doc.part.units));
-    if let Some(material) = &doc.material {
+    let mut value = serde_json::to_value(&doc.part).unwrap_or(Value::Null);
+    if let (Some(map), Some(material)) = (value.as_object_mut(), &doc.material) {
         map.insert("material".to_string(), material.clone());
     }
-    map.insert("features".to_string(), Value::Array(features));
-    Value::Object(map)
+    value
 }
 
 // ==================== Документы ====================
@@ -1100,10 +1070,6 @@ pub struct PartDoc {
     pub cached: Option<Solid>,
     /// Ключ кэша.
     pub cached_key: Option<(u64, usize)>,
-    /// Rollback-граница: сколько первых фич активно (`None` — все).
-    pub rollback: Option<usize>,
-    /// Имена фич (модель `Feature` имён не хранит).
-    pub feature_names: Vec<Option<String>>,
     /// Необязательный блок `material` из `part.json`.
     pub material: Option<Value>,
     /// Текст последней ошибки построения.
@@ -1113,7 +1079,6 @@ pub struct PartDoc {
 impl PartDoc {
     /// Новый документ.
     pub fn new(id: String, part: Part, path: Option<PathBuf>, rel_path: Option<String>) -> Self {
-        let feature_names = vec![None; part.features.len()];
         Self {
             id,
             path,
@@ -1124,30 +1089,19 @@ impl PartDoc {
             dirty: false,
             cached: None,
             cached_key: None,
-            rollback: None,
-            feature_names,
             material: None,
             last_error: None,
         }
     }
 
-    /// Сколько фич активно с учётом rollback.
+    /// Сколько фич активно с учётом `Part.rollback`.
     pub fn active_count(&self) -> usize {
-        self.rollback
-            .unwrap_or(self.part.features.len())
-            .min(self.part.features.len())
+        self.part.built_count()
     }
 
     /// Последний активный индекс (0-based) или `None` для пустой детали.
     pub fn active_through(&self) -> Option<usize> {
         self.active_count().checked_sub(1)
-    }
-
-    /// Имя фичи по индексу.
-    pub fn feature_name(&self, index: usize) -> Option<&str> {
-        self.feature_names
-            .get(index)
-            .and_then(|name| name.as_deref())
     }
 
     /// Мутация: новая ревизия, dirty, сброс кэша.
@@ -1157,12 +1111,6 @@ impl PartDoc {
         self.cached = None;
         self.cached_key = None;
         self.last_error = None;
-    }
-
-    /// Синхронизирует длину массива имён с числом фич.
-    pub fn sync_names(&mut self) {
-        let len = self.part.features.len();
-        self.feature_names.resize(len, None);
     }
 
     /// Префикс детали из первых `count` фич.
@@ -1229,7 +1177,6 @@ impl DocStore {
         part: Part,
         path: Option<PathBuf>,
         rel_path: Option<String>,
-        feature_names: Vec<Option<String>>,
         material: Option<Value>,
     ) -> Result<String, ToolError> {
         if self.docs.len() >= self.max_docs {
@@ -1243,8 +1190,6 @@ impl DocStore {
         let id = format!("p{}", self.next_id);
         self.next_id += 1;
         let mut doc = PartDoc::new(id.clone(), part, path, rel_path);
-        doc.feature_names = feature_names;
-        doc.sync_names();
         doc.material = material;
         self.docs.push(doc);
         Ok(id)

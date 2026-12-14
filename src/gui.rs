@@ -472,7 +472,8 @@ impl FeatureEditor {
 /// Приложение eframe: 3D-вьюпорт + боковая панель детали.
 pub struct QcApp {
     part: Option<Part>,
-    solid: Option<Solid>,
+    /// Последний отчёт о построении: тело хранится здесь же.
+    last_report: Option<EvalReport>,
     mesh: Option<MeshData>,
     camera: Camera,
     stats: Option<ModelStats>,
@@ -522,7 +523,7 @@ impl QcApp {
     pub fn new(initial: Option<PathBuf>) -> Self {
         let mut app = Self {
             part: None,
-            solid: None,
+            last_report: None,
             mesh: None,
             camera: Camera::new(),
             stats: None,
@@ -627,24 +628,23 @@ impl QcApp {
     /// статусы фич (для таймлайна). Тело может отсутствовать (ошибка на первой
     /// фиче или `rollback = 0`) — это не ошибка.
     fn apply_report(&mut self, report: EvalReport) -> Result<(), CadError> {
-        let EvalReport {
-            solid,
-            statuses,
-            failed_at,
-            last_applied: _,
-        } = report;
-        self.statuses = statuses;
-        self.failed_at = failed_at;
-        match solid {
+        let meshed = match report.solid.as_ref() {
             Some(solid) => {
-                let stats = ModelStats::from_solid(&solid);
-                let mesh = MeshData::from_solid(&solid, stats.tolerance)?;
-                self.solid = Some(solid);
+                let stats = ModelStats::from_solid(solid);
+                let mesh = MeshData::from_solid(solid, stats.tolerance)?;
+                Some((stats, mesh))
+            }
+            None => None,
+        };
+        self.statuses = report.statuses.clone();
+        self.failed_at = report.failed_at;
+        self.last_report = Some(report);
+        match meshed {
+            Some((stats, mesh)) => {
                 self.mesh = Some(mesh);
                 self.stats = Some(stats);
             }
             None => {
-                self.solid = None;
                 self.mesh = None;
                 self.stats = None;
             }
@@ -652,6 +652,16 @@ impl QcApp {
         self.sync_editor_selection();
         self.dirty = true;
         Ok(())
+    }
+
+    /// Применяет отчёт, у которого геометрия не менялась (rename/no-op):
+    /// обновляет статусы/имена без тесселяции сети.
+    fn apply_report_metadata(&mut self, report: EvalReport) {
+        self.statuses = report.statuses.clone();
+        self.failed_at = report.failed_at;
+        self.last_report = Some(report);
+        self.sync_editor_selection();
+        self.dirty = true;
     }
 
     /// Короткая сводка для строки статуса.
@@ -691,6 +701,13 @@ impl QcApp {
         let report = part.evaluate_report();
         self.part = Some(part);
         self.apply_report(report)?;
+        self.refresh_commit_status();
+        // Камера не сбрасывается: правка параметров не должна менять ракурс.
+        Ok(())
+    }
+
+    /// Статус после применения команды: ошибка построения или сводка.
+    fn refresh_commit_status(&mut self) {
         if let Some(failed) = self.failed_at {
             if let Some(FeatureStatus::Error { message }) = self.statuses.get(failed).cloned() {
                 self.status = Status::Error(message);
@@ -700,8 +717,6 @@ impl QcApp {
         } else {
             self.status = Status::Ok(self.report_summary("Применено"));
         }
-        // Камера не сбрасывается: правка параметров не должна менять ракурс.
-        Ok(())
     }
 
     /// Записывает статус-ошибку и возвращает её же — для ранних выходов.
@@ -735,7 +750,7 @@ impl QcApp {
     }
 
     fn require_solid(&self) -> Result<&Solid, CadError> {
-        self.solid.as_ref().ok_or_else(|| {
+        self.solid().ok_or_else(|| {
             CadError::InvalidParameter("нет загруженной детали — загрузите part.json".to_string())
         })
     }
@@ -930,9 +945,18 @@ impl QcApp {
         let Some(mut part) = self.part.clone() else {
             return;
         };
-        match history::apply(&mut part, command) {
-            Ok(_change) => {
-                let _ = self.commit_part(part);
+        match history::apply_with_previous(&mut part, command, &mut self.last_report) {
+            Ok(change) => {
+                self.part = Some(part);
+                if change.geometry_changed {
+                    match self.apply_report(change.report) {
+                        Ok(()) => self.refresh_commit_status(),
+                        Err(err) => self.status = Status::Error(err.to_string()),
+                    }
+                } else {
+                    self.apply_report_metadata(change.report);
+                    self.refresh_commit_status();
+                }
             }
             Err(err) => {
                 self.status = Status::Error(err.to_string());
@@ -1021,7 +1045,9 @@ impl QcApp {
 
     /// Загруженное тело, если есть.
     pub fn solid(&self) -> Option<&Solid> {
-        self.solid.as_ref()
+        self.last_report
+            .as_ref()
+            .and_then(|report| report.solid.as_ref())
     }
 
     /// Построенная вьюпорт-сетка, если есть.
@@ -1162,7 +1188,7 @@ impl QcApp {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.step_path).desired_width(280.0));
                     if ui
-                        .add_enabled(self.solid.is_some(), egui::Button::new("Экспорт STEP"))
+                        .add_enabled(self.solid().is_some(), egui::Button::new("Экспорт STEP"))
                         .clicked()
                     {
                         action = PanelAction::ExportStep;
@@ -1174,7 +1200,7 @@ impl QcApp {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.stl_path).desired_width(280.0));
                     if ui
-                        .add_enabled(self.solid.is_some(), egui::Button::new("Экспорт STL"))
+                        .add_enabled(self.solid().is_some(), egui::Button::new("Экспорт STL"))
                         .clicked()
                     {
                         action = PanelAction::ExportStl;
@@ -1191,7 +1217,7 @@ impl QcApp {
             });
 
             ui.menu_button("Печать", |ui| {
-                let can_slice = self.solid.is_some() && self.slice_rx.is_none();
+                let can_slice = self.solid().is_some() && self.slice_rx.is_none();
                 if ui
                     .add_enabled(can_slice, egui::Button::new("Нарезать (OrcaSlicer)"))
                     .clicked()
@@ -1597,7 +1623,7 @@ impl QcApp {
 
         let busy = self.slice_rx.is_some();
         let can_slice = self.part.is_some()
-            && self.solid.is_some()
+            && self.solid().is_some()
             && !busy
             && !self.slice_output.trim().is_empty();
         ui.horizontal(|ui| {
@@ -1664,7 +1690,7 @@ impl QcApp {
             self.slice_error = Some("деталь не загружена".to_string());
             return;
         };
-        if self.solid.is_none() {
+        if self.solid().is_none() {
             self.slice_error = Some("нет построенного тела для нарезки".to_string());
             return;
         }

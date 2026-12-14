@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use qubite_cad::part::Part;
+
 /// Уникальный временный каталог в `std::env::temp_dir()`.
 fn scratch_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -33,9 +35,16 @@ struct Client {
 
 impl Client {
     fn spawn(root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_qc-mcp"))
-            .arg("--root")
-            .arg(root)
+        Self::spawn_with_limit(root, None)
+    }
+
+    fn spawn_with_limit(root: &Path, limit: Option<u64>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_qc-mcp"));
+        command.arg("--root").arg(root);
+        if let Some(limit) = limit {
+            command.env("QC_MCP_MAX_MSG_BYTES", limit.to_string());
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -881,6 +890,232 @@ fn mcp_broken_json_returns_parse_error() {
     assert_eq!(response["error"]["code"], -32700, "ответ: {response}");
     assert_eq!(response["jsonrpc"], "2.0");
     // Цикл продолжает работать.
+    let pong = client.request("ping", json!({}));
+    assert!(pong["result"].is_object());
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_part_roundtrip_keeps_rollback_names_enabled_next_id() {
+    let root = scratch_dir("roundtrip");
+    let source = json!({
+        "schema_version": 2,
+        "name": "roundtrip",
+        "units": "mm",
+        "rollback": 2,
+        "next_feature_id": 9,
+        "features": [
+            { "id": 1, "name": "plate", "type": "box", "size": [20.0, 20.0, 10.0], "at": [0.0, 0.0, 5.0], "mode": "add" },
+            { "id": 2, "name": "hole", "enabled": false, "type": "hole", "radius": 2.0, "at": [0.0, 0.0, 10.0], "mode": "cut" },
+            { "id": 3, "name": "tower", "type": "box", "size": [5.0, 5.0, 5.0], "at": [0.0, 0.0, 12.5], "mode": "add" }
+        ]
+    });
+    std::fs::write(
+        root.join("rt.json"),
+        serde_json::to_string_pretty(&source).expect("JSON"),
+    )
+    .expect("записать rt.json");
+
+    let mut client = Client::spawn(&root);
+    let opened = client.call("open_part", json!({ "path": "rt.json" }));
+    assert_eq!(opened["isError"], false, "open_part: {opened}");
+    assert_eq!(structured(&opened)["active_through"], 1);
+    let part_id = structured(&opened)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(evaluated["isError"], false, "evaluate: {evaluated}");
+    let eval_sc = structured(&evaluated);
+    assert_eq!(eval_sc["active_features"], 2);
+    let volume = eval_sc["geometry"]["volume_mm3"].as_f64().expect("volume");
+    assert!(
+        (volume - 4000.0).abs() < 1e-3,
+        "rollback=2 должен строить только box 20×20×10: {volume}"
+    );
+
+    let saved = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "path": "saved/rt.json" }),
+    );
+    assert_eq!(saved["isError"], false, "save_part: {saved}");
+
+    let text = std::fs::read_to_string(root.join("saved/rt.json")).expect("saved/rt.json");
+    let part = Part::from_json(&text).expect("CLI должен открыть сохранённый файл");
+    assert_eq!(part.name, "roundtrip");
+    assert_eq!(part.rollback, Some(2));
+    assert_eq!(part.next_feature_id, 9);
+    assert_eq!(part.features.len(), 3);
+    assert_eq!(part.features[0].id, 1);
+    assert_eq!(part.features[0].name.as_deref(), Some("plate"));
+    assert_eq!(part.features[1].id, 2);
+    assert_eq!(part.features[1].name.as_deref(), Some("hole"));
+    assert!(!part.features[1].enabled);
+    assert_eq!(part.features[2].name.as_deref(), Some("tower"));
+
+    // Пустую деталь сохранять нельзя: CLI такой файл не откроет.
+    let empty = client.call("new_part", json!({ "name": "empty" }));
+    let empty_id = structured(&empty)["part_id"].as_str().expect("part_id");
+    let rejected = client.call(
+        "save_part",
+        json!({ "part_id": empty_id, "path": "empty.json" }),
+    );
+    assert_eq!(rejected["isError"], true, "пустую деталь сохранять нельзя");
+    assert_eq!(structured(&rejected)["error"]["code"], "E_STATE");
+    assert!(structured(&rejected)["error"]["hint"].is_string());
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_error_on_last_feature_reports_feature_index() {
+    let root = scratch_dir("last-error");
+    let source = json!({
+        "schema_version": 2,
+        "name": "bad_last",
+        "units": "mm",
+        "next_feature_id": 3,
+        "features": [
+            { "id": 1, "name": "plate", "type": "box", "size": [20.0, 20.0, 10.0], "at": [0.0, 0.0, 5.0], "mode": "add" },
+            { "id": 2, "name": "too_big_fillet", "type": "fillet_all", "radius": 100.0 }
+        ]
+    });
+    std::fs::write(
+        root.join("bad.json"),
+        serde_json::to_string(&source).unwrap(),
+    )
+    .unwrap();
+
+    let mut client = Client::spawn(&root);
+    let opened = client.call("open_part", json!({ "path": "bad.json" }));
+    assert_eq!(opened["isError"], false, "open_part: {opened}");
+    let part_id = structured(&opened)["part_id"].as_str().expect("part_id");
+
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(
+        evaluated["isError"], true,
+        "ошибка в последней фиче: {evaluated}"
+    );
+    let error = &structured(&evaluated)["error"];
+    assert_eq!(error["code"], "E_KERNEL", "{error}");
+    assert_eq!(error["feature_index"], 1, "индекс последней фичи: {error}");
+
+    let validated = client.call("validate", json!({ "part_id": part_id }));
+    assert_eq!(validated["isError"], false, "validate: {validated}");
+    let problems = structured(&validated)["problems"]
+        .as_array()
+        .expect("problems");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem["path"].as_str() == Some("/features/1")),
+        "validate должен указать на /features/1: {problems:?}"
+    );
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_limits_reject_huge_pattern_sketch_and_feature_count() {
+    let root = scratch_dir("limits");
+    let mut client = Client::spawn(&root);
+    let created = client.call("new_part", json!({ "name": "limits" }));
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [10, 10, 10], "at": [0, 0, 0] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "add box: {added}");
+
+    let pattern = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "linear_pattern", "of": 0, "dx": 1, "count": 1001 },
+        }),
+    );
+    assert_eq!(pattern["isError"], true, "count>1000: {pattern}");
+    assert_eq!(structured(&pattern)["error"]["code"], "E_LIMIT");
+
+    let mut points = Vec::new();
+    for index in 0..301 {
+        points.push(json!([index as f64, 0.0]));
+    }
+    let sketch = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": {
+                "type": "sketch_extrude",
+                "height": 5,
+                "sketch": { "points": points, "lines": [[0, 1]] }
+            },
+        }),
+    );
+    assert_eq!(sketch["isError"], true, "301 точек: {sketch}");
+    assert_eq!(structured(&sketch)["error"]["code"], "E_LIMIT");
+
+    // open_part: деталь с > MAX_FEATURES фич отклоняется.
+    let mut features = Vec::new();
+    for id in 1..=501 {
+        features.push(json!({
+            "id": id,
+            "type": "box",
+            "size": [1.0, 1.0, 1.0],
+            "at": [0.0, 0.0, 0.0],
+            "mode": "add"
+        }));
+    }
+    let huge = json!({
+        "schema_version": 2,
+        "name": "huge",
+        "units": "mm",
+        "next_feature_id": 502,
+        "features": features
+    });
+    std::fs::write(
+        root.join("huge.json"),
+        serde_json::to_string(&huge).unwrap(),
+    )
+    .unwrap();
+    let opened = client.call("open_part", json!({ "path": "huge.json" }));
+    assert_eq!(opened["isError"], true, "501 фича: {opened}");
+    assert_eq!(structured(&opened)["error"]["code"], "E_LIMIT");
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_rejects_oversized_stdin_line_without_oom() {
+    let root = scratch_dir("oversized");
+    let mut client = Client::spawn_with_limit(&root, Some(256));
+    {
+        let stdin = client.stdin.as_mut().expect("stdin открыт");
+        // Строка без '\n' длиннее лимита — сервер должен дренировать её
+        // до перевода строки и ответить ошибкой, не падая.
+        stdin.write_all(&vec![b'x'; 600]).expect("записать начало");
+        stdin.flush().expect("flush");
+        stdin.write_all(&vec![b'y'; 600]).expect("записать хвост");
+        stdin.write_all(b"\n").expect("перевод строки");
+        stdin.flush().expect("flush");
+    }
+    let response = client.read_response();
+    assert_eq!(response["error"]["code"], -32600, "ответ: {response}");
+    let message = response["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("E_LIMIT"), "нет E_LIMIT: {response}");
+
+    // После ошибки цикл продолжает работать.
     let pong = client.request("ping", json!({}));
     assert!(pong["result"].is_object());
     client.shutdown();

@@ -26,6 +26,9 @@ pub struct Server {
     pub sandbox: Sandbox,
     /// Документы сессии.
     pub store: DocStore,
+    /// Максимум одного сообщения, байт (`QC_MCP_MAX_MSG_BYTES` или
+    /// [`MAX_MESSAGE_BYTES`]).
+    max_message_bytes: u64,
 }
 
 impl Server {
@@ -34,6 +37,7 @@ impl Server {
         Self {
             sandbox,
             store: DocStore::new(max_docs),
+            max_message_bytes: max_message_bytes_from_env(),
         }
     }
 
@@ -44,30 +48,29 @@ impl Server {
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
         loop {
-            let mut buffer = Vec::new();
-            match reader.read_until(b'\n', &mut buffer) {
-                Ok(0) => break,
-                Ok(_) => {}
+            let buffer = match read_line_limited(&mut reader, self.max_message_bytes) {
+                Ok(LineRead::Eof) => break,
+                Ok(LineRead::TooLong) => {
+                    let response = error(
+                        Value::Null,
+                        INVALID_REQUEST,
+                        format!(
+                            "E_LIMIT: сообщение больше предела {} байт",
+                            self.max_message_bytes
+                        ),
+                    );
+                    if write_response(&mut writer, response).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(LineRead::Line(buffer)) => buffer,
                 Err(err) => {
                     eprintln!("qc-mcp: ошибка чтения stdin: {err}");
                     break;
                 }
-            }
+            };
             if buffer.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            if buffer.len() as u64 > MAX_MESSAGE_BYTES {
-                let response = error(
-                    Value::Null,
-                    INVALID_REQUEST,
-                    format!(
-                        "сообщение больше предела {} МиБ",
-                        MAX_MESSAGE_BYTES / (1024 * 1024)
-                    ),
-                );
-                if write_response(&mut writer, response).is_err() {
-                    break;
-                }
                 continue;
             }
             let Ok(text) = std::str::from_utf8(&buffer) else {
@@ -88,6 +91,69 @@ impl Server {
                 break;
             }
         }
+    }
+}
+
+/// Ограничение из окружения (для тестов) или [`MAX_MESSAGE_BYTES`].
+fn max_message_bytes_from_env() -> u64 {
+    std::env::var("QC_MCP_MAX_MSG_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(MAX_MESSAGE_BYTES)
+}
+
+enum LineRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Читает строку до `\n`, не накапливая больше `limit` байт. При превышении
+/// остаток строки дренируется до `\n` без роста памяти.
+fn read_line_limited<R: BufRead>(reader: &mut R, limit: u64) -> std::io::Result<LineRead> {
+    let mut buffer = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else if buffer.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line(buffer)
+            });
+        }
+        if let Some(position) = available.iter().position(|&byte| byte == b'\n') {
+            if !too_long {
+                let total = buffer.len() as u64 + position as u64 + 1;
+                if total > limit {
+                    too_long = true;
+                    buffer.clear();
+                    buffer.shrink_to_fit();
+                } else {
+                    buffer.extend_from_slice(&available[..=position]);
+                }
+            }
+            reader.consume(position + 1);
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line(buffer)
+            });
+        }
+        let length = available.len();
+        if !too_long {
+            if buffer.len() as u64 + length as u64 > limit {
+                too_long = true;
+                buffer.clear();
+                buffer.shrink_to_fit();
+            } else {
+                buffer.extend_from_slice(available);
+            }
+        }
+        reader.consume(length);
     }
 }
 
