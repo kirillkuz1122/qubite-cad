@@ -20,6 +20,7 @@ pub mod history;
 pub mod io;
 pub mod kernel;
 pub mod part;
+pub mod shell;
 pub mod sketch;
 #[cfg(feature = "viewport")]
 pub mod viewport;

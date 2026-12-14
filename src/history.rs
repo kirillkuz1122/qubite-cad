@@ -8,7 +8,7 @@
 
 use crate::error::CadError;
 use crate::part::{
-    EvalReport, Feature, FeatureKind, MAX_FEATURE_NAME_LEN, Mode, Part, validate_kind,
+    EdgeSelector, EvalReport, Feature, FeatureKind, MAX_FEATURE_NAME_LEN, Mode, Part, validate_kind,
 };
 
 /// Команда изменения истории.
@@ -307,6 +307,8 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
         "extrude" => FeatureKind::Extrude {
             profile: crate::part::Profile::Circle { radius: 10.0 },
             height: 20.0,
+            symmetric: false,
+            on_plane: None,
             at,
             mode: Mode::Add,
         },
@@ -320,6 +322,36 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
         },
         "fillet_all" => FeatureKind::FilletAll { radius: 1.0 },
         "chamfer_all" => FeatureKind::ChamferAll { distance: 1.0 },
+        "hole" => FeatureKind::Hole {
+            radius: 3.0,
+            depth: None,
+            at,
+            mode: Mode::Cut,
+        },
+        "shell" => FeatureKind::Shell {
+            thickness: 2.0,
+            open_top: true,
+        },
+        "fillet_edges" => FeatureKind::FilletEdges {
+            radius: 1.0,
+            edges: EdgeSelector::Indices { indices: vec![0] },
+        },
+        "chamfer_edges" => FeatureKind::ChamferEdges {
+            distance: 1.0,
+            edges: EdgeSelector::Indices { indices: vec![0] },
+        },
+        "linear_pattern" => FeatureKind::LinearPattern {
+            of: 0,
+            dx: 10.0,
+            dy: 0.0,
+            dz: 0.0,
+            count: 2,
+        },
+        "mirror" => FeatureKind::Mirror {
+            of: 0,
+            plane: "yz".to_string(),
+            offset: 0.0,
+        },
         "sketch_extrude" => {
             return Err(CadError::InvalidParameter(
                 "sketch_extrude: задайте фичу через --feature-json".to_string(),
@@ -327,7 +359,9 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
         }
         other => {
             return Err(CadError::InvalidParameter(format!(
-                "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, fillet_all, chamfer_all)"
+                "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, \
+                 fillet_all, chamfer_all, hole, shell, fillet_edges, chamfer_edges, \
+                 linear_pattern, mirror)"
             )));
         }
     };

@@ -32,7 +32,8 @@ use crate::error::CadError;
 use crate::history::{self, HistoryCommand};
 use crate::io;
 use crate::part::{
-    EvalReport, Feature, FeatureKind, FeatureStatus, Mode, Part, Profile, validate_kind,
+    EdgeSelector, EvalReport, Feature, FeatureKind, FeatureStatus, Mode, Part, Profile,
+    validate_kind,
 };
 use crate::viewport::{Camera, MeshData, OffscreenRenderer};
 
@@ -164,11 +165,34 @@ struct FeatureEditor {
     size: [String; 3],
     /// Черновик `at` для любой фичи.
     at: [String; 3],
-    /// Черновик `radius` для `Cylinder`/`Sphere`/`Cone`.
+    /// Черновик `radius` для `Cylinder`/`Sphere`/`Cone`, а также `Hole`,
+    /// `FilletEdges` и `ChamferEdges` (для фаски — расстояние).
     radius: String,
     /// Черновик `height` для `Cylinder`/`Cone`/`Extrude`/`SketchExtrude`
     /// и `angle_deg` для `Revolve`.
     height: String,
+    /// Черновик `depth` для `Hole` (пусто — насквозь).
+    depth: String,
+    /// Черновик `symmetric` для `Extrude`.
+    symmetric: bool,
+    /// Черновик `on_plane` для `Extrude` (`xy`/`xz`/`yz`).
+    on_plane: String,
+    /// Черновик `thickness` для `Shell`.
+    thickness: String,
+    /// Черновик `open_top` для `Shell`.
+    open_top: bool,
+    /// Черновик `edges` (JSON-селектор) для `FilletEdges`/`ChamferEdges`.
+    edges: String,
+    /// Черновик `of` (индекс фичи-источника) для `LinearPattern`/`Mirror`.
+    of: String,
+    /// Черновик `count` для `LinearPattern`.
+    count: String,
+    /// Черновики шага `dx`/`dy`/`dz` для `LinearPattern`.
+    step: [String; 3],
+    /// Черновик `plane` для `Mirror`.
+    mirror_plane: String,
+    /// Черновик `offset` для `Mirror`.
+    offset: String,
     /// Черновик режима `add`/`cut`/`intersect`.
     mode: Mode,
 }
@@ -181,6 +205,17 @@ impl FeatureEditor {
             at: std::array::from_fn(|_| "0".to_string()),
             radius: "0".to_string(),
             height: "0".to_string(),
+            depth: String::new(),
+            symmetric: false,
+            on_plane: "xy".to_string(),
+            thickness: "0".to_string(),
+            open_top: true,
+            edges: String::new(),
+            of: "0".to_string(),
+            count: "2".to_string(),
+            step: std::array::from_fn(|_| "0".to_string()),
+            mirror_plane: "yz".to_string(),
+            offset: "0".to_string(),
             mode: Mode::Add,
         }
     }
@@ -228,13 +263,6 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            FeatureKind::Extrude {
-                height, at, mode, ..
-            } => {
-                self.height = format_value(height);
-                self.at = std::array::from_fn(|i| format_value(at[i]));
-                self.mode = mode;
-            }
             FeatureKind::SketchExtrude {
                 height, at, mode, ..
             } => {
@@ -259,6 +287,62 @@ impl FeatureEditor {
             }
             FeatureKind::ChamferAll { distance } => {
                 self.radius = format_value(distance);
+            }
+            FeatureKind::Hole {
+                radius,
+                depth,
+                at,
+                mode,
+            } => {
+                self.radius = format_value(radius);
+                self.depth = depth.map(format_value).unwrap_or_default();
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+            FeatureKind::Extrude {
+                height,
+                symmetric,
+                on_plane,
+                at,
+                mode,
+                ..
+            } => {
+                self.height = format_value(height);
+                self.symmetric = symmetric;
+                self.on_plane = on_plane.unwrap_or_else(|| "xy".to_string());
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
+            FeatureKind::Shell {
+                thickness,
+                open_top,
+            } => {
+                self.thickness = format_value(thickness);
+                self.open_top = open_top;
+            }
+            FeatureKind::FilletEdges { radius, edges } => {
+                self.radius = format_value(radius);
+                self.edges = serde_json::to_string(&edges).unwrap_or_default();
+            }
+            FeatureKind::ChamferEdges { distance, edges } => {
+                self.radius = format_value(distance);
+                self.edges = serde_json::to_string(&edges).unwrap_or_default();
+            }
+            FeatureKind::LinearPattern {
+                of,
+                dx,
+                dy,
+                dz,
+                count,
+            } => {
+                self.of = of.to_string();
+                self.count = count.to_string();
+                self.step = [format_value(dx), format_value(dy), format_value(dz)];
+            }
+            FeatureKind::Mirror { of, plane, offset } => {
+                self.of = of.to_string();
+                self.mirror_plane = plane;
+                self.offset = format_value(offset);
             }
         }
     }
@@ -314,6 +398,8 @@ impl FeatureEditor {
             FeatureKind::Extrude { profile, .. } => FeatureKind::Extrude {
                 profile,
                 height: parse_number("height", &self.height)?,
+                symmetric: self.symmetric,
+                on_plane: parse_optional_plane(&self.on_plane),
                 at,
                 mode,
             },
@@ -334,6 +420,40 @@ impl FeatureEditor {
             },
             FeatureKind::ChamferAll { .. } => FeatureKind::ChamferAll {
                 distance: parse_number("distance", &self.radius)?,
+            },
+            FeatureKind::Hole { .. } => FeatureKind::Hole {
+                radius: parse_number("radius", &self.radius)?,
+                depth: if self.depth.trim().is_empty() {
+                    None
+                } else {
+                    Some(parse_number("depth", &self.depth)?)
+                },
+                at,
+                mode,
+            },
+            FeatureKind::Shell { .. } => FeatureKind::Shell {
+                thickness: parse_number("thickness", &self.thickness)?,
+                open_top: self.open_top,
+            },
+            FeatureKind::FilletEdges { .. } => FeatureKind::FilletEdges {
+                radius: parse_number("radius", &self.radius)?,
+                edges: parse_edges(&self.edges)?,
+            },
+            FeatureKind::ChamferEdges { .. } => FeatureKind::ChamferEdges {
+                distance: parse_number("distance", &self.radius)?,
+                edges: parse_edges(&self.edges)?,
+            },
+            FeatureKind::LinearPattern { .. } => FeatureKind::LinearPattern {
+                of: parse_uint("of", &self.of)? as usize,
+                dx: parse_number("dx", &self.step[0])?,
+                dy: parse_number("dy", &self.step[1])?,
+                dz: parse_number("dz", &self.step[2])?,
+                count: parse_uint("count", &self.count)?,
+            },
+            FeatureKind::Mirror { .. } => FeatureKind::Mirror {
+                of: parse_uint("of", &self.of)? as usize,
+                plane: self.mirror_plane.trim().to_string(),
+                offset: parse_number("offset", &self.offset)?,
             },
         };
         Ok(Feature {
@@ -1585,6 +1705,35 @@ fn parse_number(field: &str, raw: &str) -> Result<f64, CadError> {
     Ok(value)
 }
 
+/// Разбирает неотрицательное целое из поля редактора (`of`, `count`).
+fn parse_uint(field: &str, raw: &str) -> Result<u32, CadError> {
+    let text = raw.trim();
+    text.parse().map_err(|_| {
+        CadError::InvalidParameter(format!(
+            "{field}: ожидается целое неотрицательное число, получено «{text}»"
+        ))
+    })
+}
+
+/// Пустая строка/`xy` → `None` (плоскость XY по умолчанию), иначе строка.
+fn parse_optional_plane(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("xy") {
+        None
+    } else {
+        Some(text.to_lowercase())
+    }
+}
+
+/// Разбирает JSON-селектор рёбер из поля редактора.
+fn parse_edges(raw: &str) -> Result<EdgeSelector, CadError> {
+    serde_json::from_str(raw.trim()).map_err(|err| {
+        CadError::InvalidParameter(format!(
+            "edges: ожидается JSON-селектор (например {{\"dir\":[0,0,1],\"tol\":0.05}}): {err}"
+        ))
+    })
+}
+
 /// Строка редактора «подпись — текстовое поле».
 fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(label);
@@ -1629,9 +1778,6 @@ fn feature_editor_ui(
                 FeatureKind::Sphere { .. } => {
                     number_row(ui, "radius", &mut editor.radius);
                 }
-                FeatureKind::Extrude { .. } => {
-                    number_row(ui, "height", &mut editor.height);
-                }
                 FeatureKind::SketchExtrude { .. } => {
                     number_row(ui, "height", &mut editor.height);
                 }
@@ -1643,6 +1789,43 @@ fn feature_editor_ui(
                 }
                 FeatureKind::ChamferAll { .. } => {
                     number_row(ui, "distance", &mut editor.radius);
+                }
+                FeatureKind::Hole { .. } => {
+                    number_row(ui, "radius", &mut editor.radius);
+                    number_row(ui, "depth (пусто — насквозь)", &mut editor.depth);
+                }
+                FeatureKind::Extrude { .. } => {
+                    number_row(ui, "height", &mut editor.height);
+                    ui.label("symmetric");
+                    ui.checkbox(&mut editor.symmetric, "");
+                    ui.end_row();
+                    number_row(ui, "plane (xy/xz/yz)", &mut editor.on_plane);
+                }
+                FeatureKind::Shell { .. } => {
+                    number_row(ui, "thickness", &mut editor.thickness);
+                    ui.label("open top");
+                    ui.checkbox(&mut editor.open_top, "");
+                    ui.end_row();
+                }
+                FeatureKind::FilletEdges { .. } => {
+                    number_row(ui, "radius", &mut editor.radius);
+                    number_row(ui, "edges JSON", &mut editor.edges);
+                }
+                FeatureKind::ChamferEdges { .. } => {
+                    number_row(ui, "distance", &mut editor.radius);
+                    number_row(ui, "edges JSON", &mut editor.edges);
+                }
+                FeatureKind::LinearPattern { .. } => {
+                    number_row(ui, "of (индекс)", &mut editor.of);
+                    number_row(ui, "count", &mut editor.count);
+                    number_row(ui, "dx", &mut editor.step[0]);
+                    number_row(ui, "dy", &mut editor.step[1]);
+                    number_row(ui, "dz", &mut editor.step[2]);
+                }
+                FeatureKind::Mirror { .. } => {
+                    number_row(ui, "of (индекс)", &mut editor.of);
+                    number_row(ui, "plane (yz/xz/xy)", &mut editor.mirror_plane);
+                    number_row(ui, "offset", &mut editor.offset);
                 }
             }
             number_row(ui, "at x", &mut editor.at[0]);
@@ -1683,6 +1866,12 @@ fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::Revolve { .. } => "↻",
         FeatureKind::FilletAll { .. } => "◜",
         FeatureKind::ChamferAll { .. } => "◸",
+        FeatureKind::Hole { .. } => "⊙",
+        FeatureKind::Shell { .. } => "▣",
+        FeatureKind::FilletEdges { .. } => "◜",
+        FeatureKind::ChamferEdges { .. } => "◸",
+        FeatureKind::LinearPattern { .. } => "⋯",
+        FeatureKind::Mirror { .. } => "⇄",
     }
 }
 
@@ -1731,10 +1920,20 @@ fn feature_params(feature: &Feature) -> String {
         FeatureKind::Extrude {
             profile,
             height,
+            symmetric,
+            on_plane,
             mode,
             ..
         } => (
-            format!("{}, h={height:.2}", profile_kind(profile)),
+            format!(
+                "{}, h={height:.2}{}{}",
+                profile_kind(profile),
+                if *symmetric { ", sym" } else { "" },
+                on_plane
+                    .as_deref()
+                    .map(|plane| format!(", {plane}"))
+                    .unwrap_or_default()
+            ),
             Some(*mode),
         ),
         FeatureKind::SketchExtrude {
@@ -1757,6 +1956,36 @@ fn feature_params(feature: &Feature) -> String {
         ),
         FeatureKind::FilletAll { radius } => (format!("r={radius:.2}"), None),
         FeatureKind::ChamferAll { distance } => (format!("d={distance:.2}"), None),
+        FeatureKind::Hole {
+            radius,
+            depth,
+            mode,
+            ..
+        } => (
+            format!(
+                "r={radius:.2}, {}",
+                depth
+                    .map(|depth| format!("h={depth:.2}"))
+                    .unwrap_or_else(|| "насквозь".to_string())
+            ),
+            Some(*mode),
+        ),
+        FeatureKind::Shell { thickness, .. } => (format!("t={thickness:.2}"), None),
+        FeatureKind::FilletEdges { radius, .. } => (format!("r={radius:.2}"), None),
+        FeatureKind::ChamferEdges { distance, .. } => (format!("d={distance:.2}"), None),
+        FeatureKind::LinearPattern {
+            of,
+            dx,
+            dy,
+            dz,
+            count,
+        } => (
+            format!("of={of}, {count}×({dx:.2}, {dy:.2}, {dz:.2})"),
+            None,
+        ),
+        FeatureKind::Mirror { of, plane, offset } => {
+            (format!("of={of}, {plane}, off={offset:.2}"), None)
+        }
     };
     let Some(mode) = mode else {
         return params;
