@@ -28,32 +28,35 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build (release, CLI + GUI)
-        run: cargo build --release --features gui --verbose
+      - name: Build (release, CLI + GUI + MCP)
+        run: cargo build --release --features gui,mcp --verbose
         timeout-minutes: 40
 
       - name: Test (release)
-        run: cargo test --release --features gui
+        run: cargo test --release --features gui,mcp
         timeout-minutes: 20
 
       - name: Strip binaries
         run: |
           strip target/release/qubite-cad
           strip target/release/qc-gui
+          strip target/release/qc-mcp
 
       - name: Inspect artifact
         run: |
-          ls -lh target/release/qubite-cad target/release/qc-gui
-          du -h target/release/qubite-cad target/release/qc-gui
-          sha256sum target/release/qubite-cad target/release/qc-gui
+          ls -lh target/release/qubite-cad target/release/qc-gui target/release/qc-mcp
+          du -h target/release/qubite-cad target/release/qc-gui target/release/qc-mcp
+          sha256sum target/release/qubite-cad target/release/qc-gui target/release/qc-mcp
 
       - name: Package
         run: |
           mkdir -p dist
           cp target/release/qubite-cad dist/
           cp target/release/qc-gui dist/
+          cp target/release/qc-mcp dist/
           cp README.md LICENSE dist/
           cp -r examples dist/
+          cp docs/MCP.md dist/MCP.md
           tar -C dist -czf qubite-cad-${GITHUB_REF_NAME}-linux-x86_64.tar.gz .
           sha256sum qubite-cad-${GITHUB_REF_NAME}-linux-x86_64.tar.gz > SHA256SUMS
 
