@@ -72,6 +72,12 @@ mcp_servers:
 Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`) и `coil`
 (`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) описаны в `docs/USAGE.md` §4.5;
 `scale` (`factor`, `center?`), `split` (`point`, `normal`, `keep`) и `offset` (`distance`) — в §4.6.
+`revolve`, `loft`, `sweep`, `coil`, `thread`, `step`, `hole`, `shell`, `fillet_all`, `chamfer_all`,
+`fillet_edges`, `chamfer_edges`, `linear_pattern`, `mirror` (20 типов).
+Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`),
+`coil` (`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) и `thread`
+(`kind: external|internal`, `standard` или `diameter`+`pitch`, `length`, `at?`, `axis?`,
+`handedness?`, `clearance?`) описаны в `docs/USAGE.md` §4.5.
 
 ## Пример сессии
 

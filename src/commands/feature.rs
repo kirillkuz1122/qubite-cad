@@ -62,6 +62,9 @@ pub struct FeatureAddArgs {
     /// coil, scale, split, offset, fillet_all, chamfer_all, hole, shell,
     /// fillet_edges, chamfer_edges, linear_pattern, mirror; для
     /// step/sketch_extrude используйте --feature-json.
+    /// coil, thread, fillet_all, chamfer_all, hole, shell, fillet_edges,
+    /// chamfer_edges, linear_pattern, mirror; для step/sketch_extrude
+    /// используйте --feature-json.
     #[arg(long = "type", value_name = "TYPE")]
     pub kind_type: Option<String>,
 

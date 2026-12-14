@@ -1134,7 +1134,10 @@ fn is_eval_safe(part: &Part) -> bool {
                 )
         }
         FeatureKind::Step { .. } => false,
-        FeatureKind::Loft { .. } | FeatureKind::Sweep { .. } | FeatureKind::Coil { .. } => false,
+        FeatureKind::Loft { .. }
+        | FeatureKind::Sweep { .. }
+        | FeatureKind::Coil { .. }
+        | FeatureKind::Thread { .. } => false,
         FeatureKind::Scale { .. } | FeatureKind::Split { .. } | FeatureKind::Offset { .. } => false,
     })
 }
@@ -1418,8 +1421,8 @@ fn examples_roundtrip_preserves_volume() {
     assert!(!files.is_empty(), "в examples/parts нет JSON-примеров");
     assert_eq!(
         files.len(),
-        13,
-        "ожидаются все 13 примеров из examples/parts"
+        14,
+        "ожидаются все 14 примеров из examples/parts"
     );
 
     for path in files {

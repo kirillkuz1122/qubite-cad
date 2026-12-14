@@ -473,6 +473,18 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
             keep: crate::part::SplitKeep::Positive,
         },
         "offset" => FeatureKind::Offset { distance: 1.0 },
+        "thread" => FeatureKind::Thread {
+            kind: crate::part::ThreadKind::External,
+            standard: Some("M10x1.5".to_string()),
+            diameter: None,
+            pitch: None,
+            length: 12.0,
+            at,
+            axis: crate::part::Axis::Z,
+            handedness: crate::part::Handedness::Right,
+            clearance: None,
+            mode: None,
+        },
         "fillet_all" => FeatureKind::FilletAll { radius: 1.0 },
         "chamfer_all" => FeatureKind::ChamferAll { distance: 1.0 },
         "hole" => FeatureKind::Hole {
@@ -518,8 +530,8 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
         other => {
             return Err(CadError::InvalidParameter(format!(
                 "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, \
-                 loft, sweep, coil, scale, split, offset, step, fillet_all, chamfer_all, hole, \
-                 shell, fillet_edges, chamfer_edges, linear_pattern, mirror)"
+                 loft, sweep, coil, thread, scale, split, offset, step, fillet_all, chamfer_all, \
+                 hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror)"
             )));
         }
     };

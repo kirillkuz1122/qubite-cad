@@ -1810,7 +1810,10 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            FeatureKind::Scale { .. } | FeatureKind::Split { .. } | FeatureKind::Offset { .. } => {}
+            FeatureKind::Scale { .. }
+            | FeatureKind::Split { .. }
+            | FeatureKind::Offset { .. }
+            | FeatureKind::Thread { .. } => {}
         }
     }
 
@@ -1974,6 +1977,7 @@ impl FeatureEditor {
                 keep,
             },
             FeatureKind::Offset { distance } => FeatureKind::Offset { distance },
+            FeatureKind::Thread { .. } => base.kind.clone(),
         };
         Ok(Feature {
             id: base.id,
@@ -5830,7 +5834,8 @@ fn feature_editor_ui(
                 }
                 FeatureKind::Scale { .. }
                 | FeatureKind::Split { .. }
-                | FeatureKind::Offset { .. } => {
+                | FeatureKind::Offset { .. }
+                | FeatureKind::Thread { .. } => {
                     ui.label("параметры");
                     ui.weak("задаются в JSON");
                     ui.end_row();
@@ -5887,6 +5892,7 @@ fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::Scale { .. } => "⤢",
         FeatureKind::Split { .. } => "✂",
         FeatureKind::Offset { .. } => "⇲",
+        FeatureKind::Thread { .. } => "⌇",
     }
 }
 
@@ -6090,6 +6096,29 @@ fn feature_params(feature: &Feature) -> String {
             None,
         ),
         FeatureKind::Offset { distance } => (format!("distance={distance:.2}"), None),
+        FeatureKind::Thread {
+            kind,
+            standard,
+            diameter,
+            pitch,
+            length,
+            mode,
+            ..
+        } => {
+            let size = match standard {
+                Some(standard) => standard.clone(),
+                None => format!(
+                    "⌀{:.2}×{:.2}",
+                    diameter.unwrap_or(0.0),
+                    pitch.unwrap_or(0.0)
+                ),
+            };
+            let kind_label = match kind {
+                crate::part::ThreadKind::External => "наруж.",
+                crate::part::ThreadKind::Internal => "внут.",
+            };
+            (format!("{size} {kind_label} l={length:.2}"), *mode)
+        }
     };
     let Some(mode) = mode else {
         return params;
