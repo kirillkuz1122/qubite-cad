@@ -56,7 +56,7 @@ jobs:
       - name: Smoke test — box with through-hole to STEP + STL
         run: |
           mkdir -p examples_output
-          cargo run --release
+          cargo run --release --bin qubite-cad
           ls -la examples_output/
           test -s examples_output/demo.stp
           test -s examples_output/demo.stl
