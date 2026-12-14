@@ -3,13 +3,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use qubite_cad::Solid;
 use qubite_cad::error::CadError;
 use qubite_cad::io;
-use qubite_cad::part::{Part, SCHEMA_VERSION, UNITS_MM};
+use qubite_cad::part::{Feature, Mode, Part, SCHEMA_VERSION, UNITS_MM};
+use qubite_cad::threemf;
 use serde_json::{Map, Value, json};
 
 use super::model::{
-    E_CONFLICT, E_INTERNAL, E_IO, E_LIMIT, E_MODEL, E_NOT_FOUND, E_SCHEMA, MAX_FEATURES,
+    E_CONFLICT, E_INTERNAL, E_IO, E_LIMIT, E_MODEL, E_NOT_FOUND, E_SCHEMA, E_STATE, MAX_FEATURES,
     MAX_NAME_LEN, PartDoc, ToolError, build_solid, cad_error_tool, feature_mode, feature_summary,
     feature_type_name, feature_value, geometry_value, parse_feature, part_value,
     validate_feature_value,
@@ -18,12 +20,16 @@ use super::render::{self, base64_encode};
 use super::sandbox::MAX_MODEL_BYTES;
 use super::server::Server;
 
-/// Имена всех инструментов MVP.
-pub const TOOL_NAMES: [&str; 15] = [
+/// Имена всех инструментов MCP-сервера.
+pub const TOOL_NAMES: [&str; 20] = [
     "new_part",
     "open_part",
     "save_part",
     "add_feature",
+    "update_feature",
+    "delete_feature",
+    "reorder_feature",
+    "freeze_feature",
     "list_features",
     "get_feature",
     "evaluate",
@@ -31,6 +37,7 @@ pub const TOOL_NAMES: [&str; 15] = [
     "validate",
     "export_step",
     "export_stl",
+    "export_3mf",
     "measure",
     "render_snapshot",
     "list_examples",
@@ -202,6 +209,76 @@ pub fn list_tools() -> Vec<Value> {
             false,
         ),
         tool_entry(
+            "update_feature",
+            "Изменить фичу",
+            "Точечно изменить параметры фичи по JSON merge patch (без смены type) и при check=true проверить построение; при ошибке изменение откатывается.",
+            schema_object(
+                json!({
+                    "part_id": part_id_prop(),
+                    "index": { "type": "integer", "minimum": 0, "description": "Индекс фичи (0-based)" },
+                    "patch": {
+                        "type": "object",
+                        "description": "JSON merge patch полей фичи, например {\"radius\":5} или {\"mode\":\"cut\"}; поле type менять нельзя",
+                    },
+                    "check": bool_prop("Проверить построение префикса до применения (по умолчанию true)"),
+                    "sketch_id": { "type": "string", "description": "Зарезервировано под подстановку SketchSpec (скетчи пока не поддерживаются)" },
+                }),
+                &["part_id", "index", "patch"],
+            ),
+            false,
+            true,
+        ),
+        tool_entry(
+            "delete_feature",
+            "Удалить фичу",
+            "Удалить фичу из истории; последнюю фичу удалить нельзя, первая оставшаяся должна быть add; при ошибке фича остаётся на месте.",
+            schema_object(
+                json!({
+                    "part_id": part_id_prop(),
+                    "index": { "type": "integer", "minimum": 0, "description": "Индекс удаляемой фичи (0-based)" },
+                    "check": bool_prop("Проверить построение префикса до применения (по умолчанию true)"),
+                }),
+                &["part_id", "index"],
+            ),
+            false,
+            true,
+        ),
+        tool_entry(
+            "reorder_feature",
+            "Переставить фичу",
+            "Переставить фичу из from в to (итоговый индекс); порядок применения и есть параметрика, первая фича должна остаться add; при ошибке порядок не меняется.",
+            schema_object(
+                json!({
+                    "part_id": part_id_prop(),
+                    "from": { "type": "integer", "minimum": 0, "description": "Текущий индекс фичи (0-based)" },
+                    "to": { "type": "integer", "minimum": 0, "description": "Новый индекс фичи в итоговом списке (0-based)" },
+                    "check": bool_prop("Проверить построение префикса до применения (по умолчанию true)"),
+                }),
+                &["part_id", "from", "to"],
+            ),
+            false,
+            false,
+        ),
+        tool_entry(
+            "freeze_feature",
+            "Заморозить историю",
+            "Rollback-бар: считать активными только первые N фич (through — сколько первых фич активно, 0..=len); null снимает ограничение; история и файл не меняются.",
+            schema_object(
+                json!({
+                    "part_id": part_id_prop(),
+                    "through": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "description": "Сколько первых фич считать активными (0 — ничего, len — все); null — снять ограничение",
+                    },
+                    "evaluate": bool_prop("Построить активный префикс и вернуть геометрию (по умолчанию true)"),
+                }),
+                &["part_id"],
+            ),
+            false,
+            false,
+        ),
+        tool_entry(
             "list_features",
             "Список фич",
             "Компактный список истории фич для планирования правок.",
@@ -286,6 +363,26 @@ pub fn list_tools() -> Vec<Value> {
                     "path": path_prop("Куда записать STL относительно --root"),
                     "tolerance_mm": { "type": "number", "exclusiveMinimum": 0, "description": "Допуск триангуляции, мм (по умолчанию 0.05)" },
                     "binary": bool_prop("Бинарный STL (по умолчанию true; поддерживается только true)"),
+                    "through": through_prop(),
+                    "overwrite": bool_prop("Перезаписать существующий файл (по умолчанию false)"),
+                }),
+                &["part_id", "path"],
+            ),
+            false,
+            true,
+        ),
+        tool_entry(
+            "export_3mf",
+            "Экспорт 3MF",
+            "Записать 3MF активного префикса детали (OPC/ZIP) для слайсеров, с необязательными копиями на полке.",
+            schema_object(
+                json!({
+                    "part_id": part_id_prop(),
+                    "path": path_prop("Куда записать 3MF относительно --root"),
+                    "tolerance_mm": { "type": "number", "exclusiveMinimum": 0, "description": "Допуск триангуляции, мм (по умолчанию 0.05)" },
+                    "parts": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Число копий детали в файле (по умолчанию 1)" },
+                    "spacing": { "type": "number", "minimum": 0, "description": "Зазор между копиями, мм (по умолчанию 5)" },
+                    "place_on_bed": bool_prop("Опустить копии на z=0 (по умолчанию false)"),
                     "through": through_prop(),
                     "overwrite": bool_prop("Перезаписать существующий файл (по умолчанию false)"),
                 }),
@@ -497,6 +594,140 @@ fn ensure_evaluated(doc: &mut PartDoc, count: usize) -> Result<(), ToolError> {
         return Err(empty_part_error());
     }
     doc.ensure_solid(count)
+}
+
+// ==================== Помощники правки истории ====================
+
+/// Нормализует rollback-границу к длине истории: `Some(len)` → `None`.
+fn normalize_rollback(rollback: Option<usize>, len: usize) -> Option<usize> {
+    rollback
+        .map(|value| value.min(len))
+        .filter(|value| *value < len)
+}
+
+fn mode_text(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Add => "add",
+        Mode::Cut => "cut",
+        Mode::Intersect => "intersect",
+    }
+}
+
+/// Проверяет, что первая активная фича — примитив режима add (не cut/fillet).
+fn check_first_feature(features: &[Feature]) -> Result<(), ToolError> {
+    let Some((index, feature)) = features
+        .iter()
+        .enumerate()
+        .find(|(_, feature)| feature.enabled)
+    else {
+        return Err(ToolError::new(
+            E_MODEL,
+            "в истории не осталось активных фич: первая фича должна быть add",
+        )
+        .with_hint("включите фичу или добавьте примитив с mode:add")
+        .with_retryable(false));
+    };
+    if feature.kind.is_body_operation() {
+        return Err(ToolError::new(
+            E_MODEL,
+            format!(
+                "фича #{index} ({}) не может быть первой: первая фича должна быть примитивом с mode:add",
+                feature.kind.type_name()
+            ),
+        )
+        .with_feature_index(index)
+        .with_hint("поставьте первой фичу режима add")
+        .with_retryable(false));
+    }
+    match feature.kind.mode() {
+        Some(Mode::Add) => Ok(()),
+        Some(mode) => Err(ToolError::new(
+            E_MODEL,
+            format!(
+                "первая активная фича #{index} ({}) имеет режим {}: нужна фича с mode:add",
+                feature.kind.type_name(),
+                mode_text(mode)
+            ),
+        )
+        .with_feature_index(index)
+        .with_hint("переставьте add-фичу в начало или добавьте её первой")
+        .with_retryable(false)),
+        None => Err(ToolError::new(
+            E_MODEL,
+            format!(
+                "фича #{index} ({}) не может быть первой: нужна фича с mode:add",
+                feature.kind.type_name()
+            ),
+        )
+        .with_feature_index(index)
+        .with_retryable(false)),
+    }
+}
+
+/// Новая деталь с тем же именем/схемой и заданной историей (rollback = None).
+fn make_part(base: &Part, features: Vec<Feature>) -> Part {
+    Part {
+        schema_version: base.schema_version,
+        name: base.name.clone(),
+        units: base.units.clone(),
+        rollback: None,
+        next_feature_id: base.next_feature_id,
+        features,
+    }
+}
+
+/// Префикс детали из первых `count` фич (без rollback).
+fn part_prefix(part: &Part, count: usize) -> Part {
+    let count = count.min(part.features.len());
+    Part {
+        features: part.features[..count].to_vec(),
+        ..part.clone()
+    }
+}
+
+/// Строит префикс, если проверка включена и он не пуст.
+fn checked_solid(part: &Part, count: usize, check: bool) -> Result<Option<Solid>, ToolError> {
+    if check && count > 0 {
+        build_solid(&part_prefix(part, count)).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn evaluation_value(solid: Option<&Solid>, checked: bool) -> Value {
+    match solid {
+        Some(solid) => json!({ "ok": true, "geometry": geometry_value(solid) }),
+        None => json!({ "ok": true, "checked": checked }),
+    }
+}
+
+/// JSON merge patch (объекты сливаются рекурсивно, `null` удаляет ключ).
+fn merge_json(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            for (key, value) in patch_map {
+                if value.is_null() {
+                    base_map.remove(key);
+                } else if let Some(existing) = base_map.get_mut(key) {
+                    merge_json(existing, value);
+                } else {
+                    base_map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        (base, patch) => *base = patch.clone(),
+    }
+}
+
+fn remap_patch_error(mut err: ToolError) -> ToolError {
+    if let Some(path) = err.path.take() {
+        err.path = Some(match path.strip_prefix("/feature") {
+            Some(rest) => format!("/patch{rest}"),
+            None => path,
+        });
+    }
+    err.retryable = Some(false);
+    err
 }
 
 fn parse_part_text(text: &str) -> Result<Part, ToolError> {
@@ -798,6 +1029,396 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         "revision": revision,
         "evaluation": evaluation,
     }))
+}
+
+fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let part_id = need_str(obj, "part_id")?.to_string();
+    let index = need_index(obj, "index")?;
+    let check = opt_bool(obj, "check", true)?;
+    if let Some(sketch_id) = opt_str(obj, "sketch_id")? {
+        return Err(ToolError::arg(format!(
+            "sketch_id «{sketch_id}»: скетчи пока не поддерживаются, задайте параметры фичи в patch"
+        ))
+        .with_path("/sketch_id")
+        .with_retryable(false));
+    }
+    let patch_raw = obj
+        .get("patch")
+        .ok_or_else(|| ToolError::arg("patch: обязательное поле").with_path("/patch"))?;
+    if !patch_raw.is_object() {
+        return Err(ToolError::arg("patch: ожидается JSON-объект (merge patch)")
+            .with_path("/patch")
+            .with_retryable(false));
+    }
+
+    let (old_feature, old_name, base_part, base_features, base_names, rollback_cur) = {
+        let doc = server.store.get(&part_id)?;
+        let feature = doc.part.features.get(index).cloned().ok_or_else(|| {
+            ToolError::arg(format!(
+                "index: фичи #{index} нет (всего {})",
+                doc.part.features.len()
+            ))
+            .with_path("/index")
+            .with_retryable(false)
+        })?;
+        (
+            feature,
+            doc.feature_name(index).map(str::to_string),
+            doc.part.clone(),
+            doc.part.features.clone(),
+            doc.feature_names.clone(),
+            doc.rollback,
+        )
+    };
+
+    let old_type = feature_type_name(&old_feature);
+    if let Some(kind) = patch_raw.get("type") {
+        match kind.as_str() {
+            Some(text) if text == old_type => {}
+            Some(text) => {
+                return Err(ToolError::arg(format!(
+                    "patch.type: смена типа фичи запрещена ({old_type} → {text}); удалите фичу и добавьте новую"
+                ))
+                .with_path("/patch/type")
+                .with_retryable(false));
+            }
+            None => {
+                return Err(ToolError::arg("patch.type: ожидается строка")
+                    .with_path("/patch/type")
+                    .with_retryable(false));
+            }
+        }
+    }
+    if let Some(id) = patch_raw.get("id")
+        && id.as_u64() != Some(old_feature.id as u64)
+    {
+        return Err(ToolError::arg(format!(
+            "patch.id: идентификатор фичи менять нельзя (сейчас {})",
+            old_feature.id
+        ))
+        .with_path("/patch/id")
+        .with_retryable(false));
+    }
+
+    let mut merged = feature_value(&old_feature, old_name.as_deref());
+    merge_json(&mut merged, patch_raw);
+    if let Some(map) = merged.as_object_mut() {
+        map.insert("id".to_string(), json!(old_feature.id));
+    }
+    validate_feature_value(&merged).map_err(remap_patch_error)?;
+    let new_feature: Feature = serde_json::from_value(merged).map_err(|err| {
+        ToolError::arg(format!("patch: не удалось собрать фичу: {err}"))
+            .with_path("/patch")
+            .with_retryable(false)
+    })?;
+
+    let len = base_features.len();
+    let rollback = normalize_rollback(rollback_cur, len);
+    let check_count = match rollback {
+        Some(active) if index >= active => active,
+        Some(active) => active + 1,
+        None => len,
+    }
+    .min(len);
+
+    let mut features = base_features;
+    features[index] = new_feature.clone();
+    check_first_feature(&features)?;
+    let candidate = make_part(&base_part, features);
+
+    let solid = match checked_solid(&candidate, check_count, check) {
+        Ok(solid) => solid,
+        Err(mut err) => {
+            if err.feature_index.is_none() {
+                err.feature_index = Some(index);
+            }
+            err.retryable = Some(true);
+            return Err(err);
+        }
+    };
+    let evaluation = evaluation_value(solid.as_ref(), check && check_count > 0);
+
+    let mut names = base_names;
+    names.resize(len, None);
+    names[index] = new_feature.name.clone();
+
+    let doc = server.store.get_mut(&part_id)?;
+    doc.part = candidate;
+    doc.rollback = rollback;
+    doc.feature_names = names;
+    doc.sync_names();
+    doc.mark_dirty();
+    let revision = doc.revision;
+    if let Some(solid) = solid
+        && check_count == doc.active_count()
+    {
+        doc.cached = Some(solid);
+        doc.cached_key = Some((revision, check_count));
+    }
+    let feature_json = feature_value(&new_feature, doc.feature_name(index));
+    Ok(json!({
+        "index": index,
+        "feature": feature_json,
+        "evaluation": evaluation,
+        "revision": revision,
+    }))
+}
+
+fn tool_delete_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let part_id = need_str(obj, "part_id")?.to_string();
+    let index = need_index(obj, "index")?;
+    let check = opt_bool(obj, "check", true)?;
+    let (base_part, mut features, mut names, rollback_cur) = {
+        let doc = server.store.get(&part_id)?;
+        let len = doc.part.features.len();
+        if index >= len {
+            return Err(
+                ToolError::arg(format!("index: фичи #{index} нет (всего {len})"))
+                    .with_path("/index")
+                    .with_retryable(false),
+            );
+        }
+        if len <= 1 {
+            return Err(ToolError::new(
+                E_STATE,
+                "нельзя удалить последнюю фичу: у детали должна остаться хотя бы одна фича",
+            )
+            .with_hint("измените её через update_feature")
+            .with_retryable(false));
+        }
+        (
+            doc.part.clone(),
+            doc.part.features.clone(),
+            doc.feature_names.clone(),
+            doc.rollback,
+        )
+    };
+    let len = features.len();
+    names.resize(len, None);
+    let removed_feature = features.remove(index);
+    let removed_name = names.remove(index);
+    let new_len = features.len();
+    let rollback = match rollback_cur {
+        Some(value) if index < value => Some(value - 1),
+        other => other,
+    };
+    let rollback = normalize_rollback(rollback, new_len);
+    check_first_feature(&features)?;
+    let candidate = make_part(&base_part, features);
+    let count = rollback.unwrap_or(new_len);
+    let solid = match checked_solid(&candidate, count, check) {
+        Ok(solid) => solid,
+        Err(mut err) => {
+            if err.feature_index.is_none() && index < new_len {
+                err.feature_index = Some(index);
+            }
+            err.retryable = Some(true);
+            return Err(err);
+        }
+    };
+    let evaluation = evaluation_value(solid.as_ref(), check && count > 0);
+    let removed = feature_value(&removed_feature, removed_name.as_deref());
+
+    let doc = server.store.get_mut(&part_id)?;
+    doc.part = candidate;
+    doc.rollback = rollback;
+    doc.feature_names = names;
+    doc.sync_names();
+    doc.mark_dirty();
+    let revision = doc.revision;
+    if let Some(solid) = solid
+        && count == doc.active_count()
+    {
+        doc.cached = Some(solid);
+        doc.cached_key = Some((revision, count));
+    }
+    let active_through = doc.active_through();
+    Ok(json!({
+        "removed": removed,
+        "feature_count": new_len,
+        "active_through": active_through,
+        "evaluation": evaluation,
+        "revision": revision,
+    }))
+}
+
+fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let part_id = need_str(obj, "part_id")?.to_string();
+    let from = need_index(obj, "from")?;
+    let to = need_index(obj, "to")?;
+    let check = opt_bool(obj, "check", true)?;
+    let (base_part, base_features, base_names, rollback_cur) = {
+        let doc = server.store.get(&part_id)?;
+        let len = doc.part.features.len();
+        if from >= len {
+            return Err(
+                ToolError::arg(format!("from: фичи #{from} нет (всего {len})"))
+                    .with_path("/from")
+                    .with_retryable(false),
+            );
+        }
+        if to >= len {
+            return Err(ToolError::arg(format!(
+                "to: индекс {to} вне диапазона 0..={}",
+                len.saturating_sub(1)
+            ))
+            .with_path("/to")
+            .with_retryable(false));
+        }
+        (
+            doc.part.clone(),
+            doc.part.features.clone(),
+            doc.feature_names.clone(),
+            doc.rollback,
+        )
+    };
+    let len = base_features.len();
+
+    if from == to {
+        check_first_feature(&base_features)?;
+        let rollback = normalize_rollback(rollback_cur, len);
+        let candidate = make_part(&base_part, base_features);
+        let count = rollback.unwrap_or(len);
+        let solid = checked_solid(&candidate, count, check)?;
+        let evaluation = evaluation_value(solid.as_ref(), check && count > 0);
+        let order: Vec<&'static str> = candidate.features.iter().map(feature_type_name).collect();
+        return Ok(json!({
+            "from": from,
+            "to": to,
+            "order": order,
+            "active_through": count.checked_sub(1),
+            "evaluation": evaluation,
+        }));
+    }
+
+    let mut features = base_features;
+    let mut names = base_names;
+    names.resize(len, None);
+    let feature = features.remove(from);
+    let name = names.remove(from);
+    features.insert(to, feature);
+    names.insert(to, name);
+    let rollback = rollback_cur.map(|value| {
+        let after_delete = if from < value { value - 1 } else { value };
+        if to <= after_delete {
+            after_delete + 1
+        } else {
+            after_delete
+        }
+    });
+    let rollback = normalize_rollback(rollback, len);
+    check_first_feature(&features)?;
+    let candidate = make_part(&base_part, features);
+    let count = rollback.unwrap_or(len);
+    let solid = match checked_solid(&candidate, count, check) {
+        Ok(solid) => solid,
+        Err(mut err) => {
+            if err.feature_index.is_none() {
+                err.feature_index = Some(to);
+            }
+            err.retryable = Some(true);
+            return Err(err);
+        }
+    };
+    let evaluation = evaluation_value(solid.as_ref(), check && count > 0);
+    let order: Vec<&'static str> = candidate.features.iter().map(feature_type_name).collect();
+
+    let doc = server.store.get_mut(&part_id)?;
+    doc.part = candidate;
+    doc.rollback = rollback;
+    doc.feature_names = names;
+    doc.sync_names();
+    doc.mark_dirty();
+    let revision = doc.revision;
+    if let Some(solid) = solid
+        && count == doc.active_count()
+    {
+        doc.cached = Some(solid);
+        doc.cached_key = Some((revision, count));
+    }
+    let active_through = doc.active_through();
+    Ok(json!({
+        "from": from,
+        "to": to,
+        "order": order,
+        "active_through": active_through,
+        "revision": revision,
+        "evaluation": evaluation,
+    }))
+}
+
+fn tool_freeze_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let part_id = need_str(obj, "part_id")?.to_string();
+    let evaluate = opt_bool(obj, "evaluate", true)?;
+    let (base_part, len) = {
+        let doc = server.store.get(&part_id)?;
+        (doc.part.clone(), doc.part.features.len())
+    };
+    let through = match obj.get("through") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let number = value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    ToolError::arg("through: ожидается целое число первых активных фич или null")
+                        .with_path("/through")
+                        .with_retryable(false)
+                })?;
+            if number > len {
+                return Err(ToolError::arg(format!(
+                    "through: {number} больше длины истории ({len})"
+                ))
+                .with_path("/through")
+                .with_retryable(false));
+            }
+            Some(number)
+        }
+    };
+    let rollback = match through {
+        None => None,
+        Some(count) if count >= len => None,
+        Some(count) => Some(count),
+    };
+    let count = rollback.unwrap_or(len);
+    let (solid, evaluation) = if evaluate {
+        if count > 0 {
+            let candidate = part_prefix(&base_part, count);
+            let solid = build_solid(&candidate).map_err(|mut err| {
+                err.retryable = Some(true);
+                err
+            })?;
+            let evaluation = evaluation_value(Some(&solid), true);
+            (Some(solid), Some(evaluation))
+        } else {
+            (None, Some(json!({ "ok": true, "checked": false })))
+        }
+    } else {
+        (None, None)
+    };
+
+    let doc = server.store.get_mut(&part_id)?;
+    doc.rollback = rollback;
+    doc.last_error = None;
+    let revision = doc.revision;
+    if let Some(solid) = solid
+        && count == doc.active_count()
+    {
+        doc.cached = Some(solid);
+        doc.cached_key = Some((revision, count));
+    }
+    let active_through = doc.active_through();
+    let active_features = doc.active_count();
+    let inactive_features = len - active_features;
+    let mut result = Map::new();
+    result.insert("active_through".to_string(), json!(active_through));
+    result.insert("active_features".to_string(), json!(active_features));
+    result.insert("inactive_features".to_string(), json!(inactive_features));
+    result.insert("revision".to_string(), json!(revision));
+    if let Some(evaluation) = evaluation {
+        result.insert("evaluation".to_string(), evaluation);
+    }
+    Ok(Value::Object(result))
 }
 
 fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
@@ -1111,6 +1732,64 @@ fn tool_export_stl(server: &mut Server, obj: &Map<String, Value>) -> Result<Valu
     }))
 }
 
+fn tool_export_3mf(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let part_id = need_str(obj, "part_id")?.to_string();
+    let raw_path = need_str(obj, "path")?.to_string();
+    let through = opt_usize(obj, "through")?;
+    let overwrite = opt_bool(obj, "overwrite", false)?;
+    let tolerance = opt_f64(obj, "tolerance_mm")?.unwrap_or(0.05);
+    if tolerance <= 0.0 || !tolerance.is_finite() {
+        return Err(
+            ToolError::arg("tolerance_mm: ожидается положительное число")
+                .with_path("/tolerance_mm")
+                .with_retryable(false),
+        );
+    }
+    let parts = match obj.get("parts") {
+        None | Some(Value::Null) => 1usize,
+        Some(value) => value
+            .as_u64()
+            .and_then(|number| usize::try_from(number).ok())
+            .filter(|number| (1..=1000).contains(number))
+            .ok_or_else(|| {
+                ToolError::arg("parts: ожидается целое число 1..=1000")
+                    .with_path("/parts")
+                    .with_retryable(false)
+            })?,
+    };
+    let spacing = opt_f64(obj, "spacing")?.unwrap_or(5.0);
+    if spacing < 0.0 || !spacing.is_finite() {
+        return Err(ToolError::arg("spacing: ожидается неотрицательное число")
+            .with_path("/spacing")
+            .with_retryable(false));
+    }
+    let place_on_bed = opt_bool(obj, "place_on_bed", false)?;
+    let (abs, rel) = resolve_output(server, &raw_path, overwrite)?;
+
+    let doc = server.store.get_mut(&part_id)?;
+    let count = active_or_through(doc, through)?;
+    ensure_evaluated(doc, count)?;
+    let doc = server.store.get(&part_id)?;
+    let solid = doc
+        .solid()
+        .ok_or_else(|| internal_error("тело не построено перед export_3mf"))?;
+    let name = doc.part.name.clone();
+    let stats =
+        threemf::export_3mf_parts(solid, &name, &abs, tolerance, parts, spacing, place_on_bed)
+            .map_err(|err| cad_error_tool(&err))?;
+    let geometry = geometry_value(solid);
+    Ok(json!({
+        "format": "3mf",
+        "path": rel,
+        "bytes": stats.bytes,
+        "objects": stats.objects,
+        "triangles": stats.triangles,
+        "parts": parts,
+        "tolerance_mm": tolerance,
+        "geometry": geometry,
+    }))
+}
+
 fn parse_between(value: &Value) -> Result<f64, ToolError> {
     let Some(pair) = value.as_array().filter(|array| array.len() == 2) else {
         return Err(
@@ -1372,6 +2051,10 @@ pub fn call_tool(
         "open_part" => Ok(ToolOutput::ok(tool_open_part(server, obj)?)),
         "save_part" => Ok(ToolOutput::ok(tool_save_part(server, obj)?)),
         "add_feature" => Ok(ToolOutput::ok(tool_add_feature(server, obj)?)),
+        "update_feature" => Ok(ToolOutput::ok(tool_update_feature(server, obj)?)),
+        "delete_feature" => Ok(ToolOutput::ok(tool_delete_feature(server, obj)?)),
+        "reorder_feature" => Ok(ToolOutput::ok(tool_reorder_feature(server, obj)?)),
+        "freeze_feature" => Ok(ToolOutput::ok(tool_freeze_feature(server, obj)?)),
         "list_features" => Ok(ToolOutput::ok(tool_list_features(server, obj)?)),
         "get_feature" => Ok(ToolOutput::ok(tool_get_feature(server, obj)?)),
         "evaluate" => Ok(ToolOutput::ok(tool_evaluate(server, obj)?)),
@@ -1379,6 +2062,7 @@ pub fn call_tool(
         "validate" => Ok(ToolOutput::ok(tool_validate(server, obj)?)),
         "export_step" => Ok(ToolOutput::ok(tool_export_step(server, obj)?)),
         "export_stl" => Ok(ToolOutput::ok(tool_export_stl(server, obj)?)),
+        "export_3mf" => Ok(ToolOutput::ok(tool_export_3mf(server, obj)?)),
         "measure" => Ok(ToolOutput::ok(tool_measure(server, obj)?)),
         "render_snapshot" => tool_render_snapshot(server, obj),
         "list_examples" => Ok(ToolOutput::ok(tool_list_examples(server, obj)?)),
