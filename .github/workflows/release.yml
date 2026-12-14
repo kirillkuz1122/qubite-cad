@@ -24,24 +24,49 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build (release)
-        run: cargo build --release --verbose
-        timeout-minutes: 30
+      - name: Build (release, CLI + GUI)
+        run: cargo build --release --features gui --verbose
+        timeout-minutes: 40
 
       - name: Test (release)
-        run: cargo test --release
+        run: cargo test --release --features gui
+        timeout-minutes: 20
 
-      - name: Strip binary
-        run: strip target/release/qubite-cad
+      - name: Strip binaries
+        run: |
+          strip target/release/qubite-cad
+          strip target/release/qc-gui
 
       - name: Inspect artifact
         run: |
-          ls -lh target/release/qubite-cad
-          du -h target/release/qubite-cad
-          sha256sum target/release/qubite-cad
+          ls -lh target/release/qubite-cad target/release/qc-gui
+          du -h target/release/qubite-cad target/release/qc-gui
+          sha256sum target/release/qubite-cad target/release/qc-gui
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/qubite-cad dist/
+          cp target/release/qc-gui dist/
+          cp README.md LICENSE dist/
+          cp -r examples dist/
+          tar -C dist -czf qubite-cad-${GITHUB_REF_NAME}-linux-x86_64.tar.gz .
+          sha256sum qubite-cad-${GITHUB_REF_NAME}-linux-x86_64.tar.gz > SHA256SUMS
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: qubite-cad-linux-x86_64
-          path: target/release/qubite-cad
+          path: |
+            dist/
+            qubite-cad-*-linux-x86_64.tar.gz
+            SHA256SUMS
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            qubite-cad-*-linux-x86_64.tar.gz
+            SHA256SUMS
+          generate_release_notes: true
