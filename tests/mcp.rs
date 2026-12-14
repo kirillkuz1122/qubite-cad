@@ -157,6 +157,109 @@ fn feature_types(result: &Value) -> Vec<String> {
 }
 
 #[test]
+fn mcp_advanced_features_loft_sweep_coil() {
+    let root = scratch_dir("advanced");
+    let mut client = Client::spawn(&root);
+
+    let u_len = 15.0 + 5.0 * std::f64::consts::FRAC_PI_2 + 5.0;
+    let coil_len = 6.0 * ((2.0 * std::f64::consts::PI * 10.0).powi(2) + 9.0).sqrt();
+    let cases = [
+        (
+            "loft",
+            json!({
+                "type": "loft", "mode": "add", "ruled": false,
+                "sections": [
+                    { "profile": { "type": "circle", "radius": 20 }, "at": [0, 0, 0] },
+                    { "profile": { "type": "circle", "radius": 20 }, "at": [0, 0, 30] }
+                ]
+            }),
+            std::f64::consts::PI * 400.0 * 30.0,
+            0.01,
+        ),
+        (
+            "sweep",
+            json!({
+                "type": "sweep", "mode": "add",
+                "profile": { "type": "circle", "radius": 3 },
+                "path": {
+                    "type": "polyline",
+                    "points": [[0, 0, 0], [0, 20, 0], [10, 20, 0]],
+                    "corner_radius": 5
+                },
+                "frame": { "type": "up", "axis": [0, 0, 1] }
+            }),
+            std::f64::consts::PI * 9.0 * u_len,
+            0.05,
+        ),
+        (
+            "coil",
+            json!({
+                "type": "coil", "mode": "add",
+                "radius": 10, "wire_radius": 1.0, "pitch": 3.0, "turns": 6.0,
+                "at": [0, 0, 0], "axis": "z", "handedness": "right"
+            }),
+            std::f64::consts::PI * coil_len,
+            0.03,
+        ),
+    ];
+
+    for (name, feature, expected, tol) in cases {
+        let created = client.call("new_part", json!({ "name": name }));
+        assert_eq!(created["isError"], false, "new_part {name}: {created}");
+        let part_id = structured(&created)["part_id"]
+            .as_str()
+            .expect("part_id")
+            .to_string();
+
+        let added = client.call(
+            "add_feature",
+            json!({ "part_id": part_id, "feature": feature, "check": true }),
+        );
+        assert_eq!(added["isError"], false, "add_feature {name}: {added}");
+
+        let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+        assert_eq!(evaluated["isError"], false, "evaluate {name}: {evaluated}");
+        let volume = structured(&evaluated)["geometry"]["volume_mm3"]
+            .as_f64()
+            .expect("volume_mm3");
+        assert!(
+            (volume - expected).abs() <= expected * tol,
+            "{name}: объём {volume} != {expected} (±{}%)",
+            tol * 100.0
+        );
+
+        let validated = client.call("validate", json!({ "part_id": part_id }));
+        assert_eq!(validated["isError"], false, "validate {name}: {validated}");
+        assert_eq!(
+            structured(&validated)["verdict"],
+            "ok",
+            "validate {name}: {validated}"
+        );
+    }
+
+    // Ошибка валидации новой фичи: шаг coil меньше диаметра провода.
+    let created = client.call("new_part", json!({ "name": "bad-coil" }));
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    let bad = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": {
+                "type": "coil", "radius": 10, "wire_radius": 1.0, "pitch": 1.5, "turns": 6
+            }
+        }),
+    );
+    assert_eq!(bad["isError"], true, "pitch < 2*wire_radius: {bad}");
+    assert_eq!(structured(&bad)["error"]["code"], "E_ARG");
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn mcp_import_step_scenario() {
     let root = scratch_dir("import-step");
     fs::create_dir_all(root.join("in")).expect("создать in");

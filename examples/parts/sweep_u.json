@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "sweep_u",
+  "units": "mm",
+  "features": [
+    {
+      "type": "sweep",
+      "mode": "add",
+      "name": "pipe",
+      "profile": { "type": "circle", "radius": 3 },
+      "path": {
+        "type": "polyline",
+        "points": [[0, 0, 0], [0, 20, 0], [10, 20, 0]],
+        "corner_radius": 5
+      },
+      "frame": { "type": "up", "axis": [0, 0, 1] }
+    }
+  ]
+}

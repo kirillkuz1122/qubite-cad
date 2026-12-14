@@ -1134,6 +1134,7 @@ fn is_eval_safe(part: &Part) -> bool {
                 )
         }
         FeatureKind::Step { .. } => false,
+        FeatureKind::Loft { .. } | FeatureKind::Sweep { .. } | FeatureKind::Coil { .. } => false,
     })
 }
 
@@ -1414,7 +1415,11 @@ fn examples_roundtrip_preserves_volume() {
         .collect();
     files.sort();
     assert!(!files.is_empty(), "в examples/parts нет JSON-примеров");
-    assert_eq!(files.len(), 8, "ожидаются все 8 примеров из examples/parts");
+    assert_eq!(
+        files.len(),
+        11,
+        "ожидаются все 11 примеров из examples/parts"
+    );
 
     for path in files {
         let json = fs::read_to_string(&path).expect("чтение примера");

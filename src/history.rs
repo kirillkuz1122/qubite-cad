@@ -430,6 +430,39 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
             at,
             mode: Mode::Add,
         },
+        "loft" => FeatureKind::Loft {
+            sections: vec![
+                crate::part::LoftSection {
+                    profile: crate::part::Profile::Circle { radius: 10.0 },
+                    at: [0.0, 0.0, 0.0],
+                },
+                crate::part::LoftSection {
+                    profile: crate::part::Profile::Circle { radius: 10.0 },
+                    at: [0.0, 0.0, 20.0],
+                },
+            ],
+            ruled: false,
+            mode: Mode::Add,
+        },
+        "sweep" => FeatureKind::Sweep {
+            profile: crate::part::Profile::Circle { radius: 3.0 },
+            path: crate::part::PathSpec::Polyline {
+                points: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [10.0, 20.0, 0.0]],
+                corner_radius: Some(5.0),
+            },
+            frame: None,
+            mode: Mode::Add,
+        },
+        "coil" => FeatureKind::Coil {
+            radius: 10.0,
+            wire_radius: 1.0,
+            pitch: 3.0,
+            turns: 6.0,
+            at,
+            axis: crate::part::Axis::Z,
+            handedness: crate::part::Handedness::Right,
+            mode: Mode::Add,
+        },
         "fillet_all" => FeatureKind::FilletAll { radius: 1.0 },
         "chamfer_all" => FeatureKind::ChamferAll { distance: 1.0 },
         "hole" => FeatureKind::Hole {
@@ -475,8 +508,8 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
         other => {
             return Err(CadError::InvalidParameter(format!(
                 "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, \
-                 step, fillet_all, chamfer_all, hole, shell, fillet_edges, chamfer_edges, \
-                 linear_pattern, mirror)"
+                 loft, sweep, coil, step, fillet_all, chamfer_all, hole, shell, fillet_edges, \
+                 chamfer_edges, linear_pattern, mirror)"
             )));
         }
     };

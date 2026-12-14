@@ -1571,6 +1571,19 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
+            FeatureKind::Loft { mode, .. } => {
+                self.mode = mode;
+            }
+            FeatureKind::Sweep { mode, .. } => {
+                self.mode = mode;
+            }
+            FeatureKind::Coil {
+                radius, at, mode, ..
+            } => {
+                self.radius = format_value(radius);
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
         }
     }
 
@@ -1686,6 +1699,41 @@ impl FeatureEditor {
                 path,
                 at,
                 scale,
+                mode,
+            },
+            FeatureKind::Loft {
+                sections, ruled, ..
+            } => FeatureKind::Loft {
+                sections,
+                ruled,
+                mode,
+            },
+            FeatureKind::Sweep {
+                profile,
+                path,
+                frame,
+                ..
+            } => FeatureKind::Sweep {
+                profile,
+                path,
+                frame,
+                mode,
+            },
+            FeatureKind::Coil {
+                wire_radius,
+                pitch,
+                turns,
+                axis,
+                handedness,
+                ..
+            } => FeatureKind::Coil {
+                radius: parse_number("radius", &self.radius)?,
+                wire_radius,
+                pitch,
+                turns,
+                at,
+                axis,
+                handedness,
                 mode,
             },
         };
@@ -5040,6 +5088,19 @@ fn feature_editor_ui(
                     ui.weak(path.as_str());
                     ui.end_row();
                 }
+                FeatureKind::Loft { .. } => {
+                    ui.label("сечения loop");
+                    ui.weak("задаются в JSON");
+                    ui.end_row();
+                }
+                FeatureKind::Sweep { .. } => {
+                    ui.label("траектория sweep");
+                    ui.weak("задаётся в JSON");
+                    ui.end_row();
+                }
+                FeatureKind::Coil { .. } => {
+                    number_row(ui, "radius", &mut editor.radius);
+                }
             }
             number_row(ui, "at x", &mut editor.at[0]);
             number_row(ui, "at y", &mut editor.at[1]);
@@ -5086,6 +5147,9 @@ fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::LinearPattern { .. } => "⋯",
         FeatureKind::Mirror { .. } => "⇄",
         FeatureKind::Step { .. } => "⬇",
+        FeatureKind::Loft { .. } => "◫",
+        FeatureKind::Sweep { .. } => "⤳",
+        FeatureKind::Coil { .. } => "◎",
     }
 }
 
@@ -5207,6 +5271,55 @@ fn feature_params(feature: &Feature) -> String {
                 Some(scale) => format!("STEP {path}, ×{scale:.3}"),
                 None => format!("STEP {path}"),
             },
+            Some(*mode),
+        ),
+        FeatureKind::Loft {
+            sections,
+            ruled,
+            mode,
+        } => (
+            format!(
+                "сечений: {}, {}",
+                sections.len(),
+                if *ruled {
+                    "линейчатый"
+                } else {
+                    "гладкий"
+                }
+            ),
+            Some(*mode),
+        ),
+        FeatureKind::Sweep {
+            profile,
+            path,
+            mode,
+            ..
+        } => (
+            format!(
+                "{}, {}",
+                profile_kind(profile),
+                match path {
+                    crate::part::PathSpec::Polyline { points, .. } => {
+                        format!("ломаная ({} точек)", points.len())
+                    }
+                    crate::part::PathSpec::Helix { .. } => "спираль".to_string(),
+                    crate::part::PathSpec::Spline { .. } => "сплайн".to_string(),
+                }
+            ),
+            Some(*mode),
+        ),
+        FeatureKind::Coil {
+            radius,
+            wire_radius,
+            pitch,
+            turns,
+            mode,
+            ..
+        } => (
+            format!(
+                "r={radius:.2}, провод {:.2}, шаг {pitch:.2}, витков {turns:.2}",
+                wire_radius
+            ),
             Some(*mode),
         ),
     };

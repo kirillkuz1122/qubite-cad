@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "coil",
+  "units": "mm",
+  "features": [
+    {
+      "type": "coil",
+      "mode": "add",
+      "name": "spring",
+      "radius": 10,
+      "wire_radius": 1.0,
+      "pitch": 3.0,
+      "turns": 6.0,
+      "at": [0, 0, 0],
+      "axis": "z",
+      "handedness": "right"
+    }
+  ]
+}
