@@ -2,7 +2,8 @@
 //!
 //! Поверх offscreen-вьюпорта ([`crate::viewport`]) добавлен оконный слой:
 //! верхнее меню (открыть/сохранить part.json, экспорт STEP/STL, Reload),
-//! боковая панель (список фич, редактор параметров выбранной фичи, статистика)
+//! боковая панель (список фич, редактор параметров выбранной фичи, панель
+//! «Печать» с фоновой нарезкой через OrcaSlicer CLI, статистика)
 //! и центральная панель с 3D-вьюпортом (орбита, зум, F — вписать).
 //!
 //! # Почему не каждый кадр
@@ -35,6 +36,7 @@ use crate::part::{
     EdgeSelector, EvalReport, Feature, FeatureKind, FeatureStatus, Mode, Part, Profile,
     validate_kind,
 };
+use crate::slicer;
 use crate::viewport::{Camera, MeshData, OffscreenRenderer};
 
 /// Заголовок окна.
@@ -130,6 +132,7 @@ enum PanelAction {
     ResetDraft,
     ExportStep,
     ExportStl,
+    Slice,
 }
 
 /// Действие таймлайна, накопленное во время отрисовки.
@@ -500,6 +503,17 @@ pub struct QcApp {
     dirty: bool,
     /// Время последнего реального рендера — для троттлинга.
     last_render_at: Option<Instant>,
+    /// Панель «Печать»: пути профилей и вывода G-code.
+    slice_printer: String,
+    slice_process: String,
+    slice_filament: String,
+    slice_output: String,
+    /// Канал фоновой нарезки: `Ok(строка итога)` / `Err(текст ошибки)`.
+    slice_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Строка последнего успешного результата нарезки.
+    slice_result: Option<String>,
+    /// Текст последней ошибки нарезки.
+    slice_error: Option<String>,
 }
 
 impl QcApp {
@@ -535,6 +549,13 @@ impl QcApp {
             view_size: (0, 0),
             dirty: false,
             last_render_at: None,
+            slice_printer: String::new(),
+            slice_process: String::new(),
+            slice_filament: String::new(),
+            slice_output: "part.gcode".to_string(),
+            slice_rx: None,
+            slice_result: None,
+            slice_error: None,
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
@@ -571,6 +592,7 @@ impl QcApp {
             .unwrap_or_else(|| Path::new("."));
         self.step_path = dir.join(format!("{stem}.step")).display().to_string();
         self.stl_path = dir.join(format!("{stem}.stl")).display().to_string();
+        self.slice_output = dir.join(format!("{stem}.gcode")).display().to_string();
         Ok(())
     }
 
@@ -1071,6 +1093,7 @@ impl QcApp {
     /// Строит всё окно: верхнее меню, панель слева, вьюпорт по центру.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let mut action = PanelAction::None;
+        self.poll_slice();
 
         egui::Panel::top("qc-top-menu").show(ui, |ui| {
             let top_action = self.top_menu(ui);
@@ -1093,6 +1116,9 @@ impl QcApp {
         // Действия выполняются после отрисовки, чтобы не держать заём на self
         // внутри виджетов. Статус нового действия виден со следующего кадра.
         self.run_action(action);
+        if self.slice_rx.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     /// Верхнее меню: открыть/сохранить part.json, экспорт STEP/STL, Reload,
@@ -1164,6 +1190,17 @@ impl QcApp {
                 }
             });
 
+            ui.menu_button("Печать", |ui| {
+                let can_slice = self.solid.is_some() && self.slice_rx.is_none();
+                if ui
+                    .add_enabled(can_slice, egui::Button::new("Нарезать (OrcaSlicer)"))
+                    .clicked()
+                {
+                    action = PanelAction::Slice;
+                    ui.close();
+                }
+            });
+
             if ui.button("Reload").clicked() {
                 action = PanelAction::Reload;
             }
@@ -1187,6 +1224,12 @@ impl QcApp {
         let mut action = PanelAction::None;
 
         ui.heading("Qubite CAD");
+        ui.separator();
+
+        let print_action = self.print_panel(ui);
+        if print_action != PanelAction::None {
+            action = print_action;
+        }
         ui.separator();
 
         // ---- таймлайн истории: строки со статусами, маркер, правки ----
@@ -1511,7 +1554,149 @@ impl QcApp {
                     Err(err) => self.status = Status::Error(err.to_string()),
                 }
             }
+            PanelAction::Slice => self.start_slice(),
         }
+    }
+
+    /// Панель «Печать»: профили, путь G-code, кнопка нарезки и строка итога.
+    fn print_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
+        let mut action = PanelAction::None;
+        ui.label(egui::RichText::new("Печать (OrcaSlicer)").strong());
+        ui.horizontal(|ui| {
+            ui.label("Принтер:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.slice_printer)
+                    .hint_text("machine.json")
+                    .desired_width(200.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Процесс:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.slice_process)
+                    .hint_text("process.json")
+                    .desired_width(200.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Филамент:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.slice_filament)
+                    .hint_text("filament.json")
+                    .desired_width(200.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("G-code:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.slice_output)
+                    .hint_text("part.gcode")
+                    .desired_width(215.0),
+            );
+        });
+
+        let busy = self.slice_rx.is_some();
+        let can_slice = self.part.is_some()
+            && self.solid.is_some()
+            && !busy
+            && !self.slice_output.trim().is_empty();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can_slice, egui::Button::new("Нарезать (OrcaSlicer)"))
+                .clicked()
+            {
+                action = PanelAction::Slice;
+            }
+            if busy {
+                ui.spinner();
+                ui.weak("нарезаем…");
+            }
+        });
+        if let Some(error) = &self.slice_error {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 110, 100),
+                format!("Ошибка нарезки: {error}"),
+            );
+        }
+        if let Some(result) = &self.slice_result {
+            ui.colored_label(egui::Color32::from_rgb(90, 200, 120), result);
+        }
+        action
+    }
+
+    /// Забирает результат фоновой нарезки из канала, если он уже готов.
+    fn poll_slice(&mut self) {
+        let mut received: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.slice_rx {
+            match rx.try_recv() {
+                Ok(outcome) => received = Some(outcome),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    received = Some(Err(
+                        "фоновый поток нарезки завершился без результата".to_string()
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(outcome) = received {
+            self.slice_rx = None;
+            match outcome {
+                Ok(line) => {
+                    self.slice_error = None;
+                    self.slice_result = Some(line.clone());
+                    self.status = Status::Ok(line);
+                }
+                Err(error) => {
+                    self.slice_result = None;
+                    self.slice_error = Some(error.clone());
+                    self.status = Status::Error(format!("нарезка: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Запускает нарезку в фоновом потоке; результат приходит в канал.
+    fn start_slice(&mut self) {
+        if self.slice_rx.is_some() {
+            return;
+        }
+        let Some(part) = self.part.clone() else {
+            self.slice_error = Some("деталь не загружена".to_string());
+            return;
+        };
+        if self.solid.is_none() {
+            self.slice_error = Some("нет построенного тела для нарезки".to_string());
+            return;
+        }
+        let output_text = self.slice_output.trim().to_string();
+        if output_text.is_empty() {
+            self.slice_error = Some("укажите путь для G-code".to_string());
+            return;
+        }
+        let output = PathBuf::from(&output_text);
+        let opt_path = |raw: &str| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        };
+        let request = slicer::SliceRequest {
+            printer: opt_path(&self.slice_printer),
+            process: opt_path(&self.slice_process),
+            filament: opt_path(&self.slice_filament),
+            ..Default::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.slice_rx = Some(rx);
+        self.slice_result = None;
+        self.slice_error = None;
+        std::thread::spawn(move || {
+            let outcome = slicer::slice_part(&part, &output, &request)
+                .map_err(|err| err.to_string())
+                .map(|result| {
+                    let info = crate::gcode::gcode_info_file(&result.gcode_path).ok();
+                    format_slice_outcome(&result, info.as_ref())
+                });
+            let _ = tx.send(outcome);
+        });
     }
 
     fn viewport_panel(&mut self, ui: &mut egui::Ui) {
@@ -1659,6 +1844,29 @@ impl eframe::App for QcApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
+}
+
+/// Короткая строка итога нарезки для панели «Печать».
+fn format_slice_outcome(
+    result: &slicer::SliceResult,
+    info: Option<&crate::gcode::GcodeInfo>,
+) -> String {
+    let mut text = format!(
+        "Готово: {} — {} строк, {} байт",
+        result.gcode_path.display(),
+        result.lines,
+        result.bytes
+    );
+    if let Some(info) = info {
+        text.push_str(&format!(
+            "; слоёв {}, пластик {:.2} г",
+            info.layers, info.filament_g
+        ));
+    }
+    if let Some(version) = &result.slicer_version {
+        text.push_str(&format!("; OrcaSlicer {version}"));
+    }
+    text
 }
 
 /// Открывает окно Qubite CAD — сокращение для [`QcApp::run`].

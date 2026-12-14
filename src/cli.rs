@@ -7,13 +7,16 @@
 //! - `export` — то же, но формат задаётся явно (`step|stl|3mf`);
 //! - `info` — метаданные детали и, если геометрия строится, габариты и грани;
 //! - `validate` — только разбор JSON и построение тела, без файлов;
-//! - `check-print` — проверка сетки перед печатью (манифолд, габариты, объём).
+//! - `check-print` — проверка сетки перед печатью (манифолд, габариты, объём);
+//! - `slice` — нарезка детали в G-code через OrcaSlicer CLI;
+//! - `gcode-info` — сводка по G-code (слои, время, пластик, цена).
 //!
 //! Без подкоманды выполняется `demo` с параметрами по умолчанию.
 //!
-//! Коды возврата: 0 — успех, 2 — ошибка модели/JSON, 3 — ошибка ядра
-//! (булевы операции, валидация STEP), 4 — ошибка ввода-вывода, 5 — провал
-//! проверки `check-print`, 1 — прочее.
+//! Коды возврата: 0 — успех, 2 — ошибка модели/JSON (включая не заданные
+//! профили нарезки), 3 — ошибка ядра (булевы операции, валидация STEP),
+//! 4 — ошибка ввода-вывода, 5 — провал проверки `check-print`, 6 — ошибка
+//! слайсера (OrcaSlicer не найден, вернул ошибку или таймаут), 1 — прочее.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,12 +30,14 @@ use qubite_cad::Solid;
 use qubite_cad::boolean::difference;
 use qubite_cad::check::{check_mesh, mesh_bounds};
 use qubite_cad::error::CadError;
+use qubite_cad::gcode::{self, GcodeOptions};
 use qubite_cad::history::{self, HistoryCommand, default_kind};
 use qubite_cad::io::{
     TriMesh, export_step, export_stl, export_stl_ascii, export_stl_named, tessellate_mesh,
 };
 use qubite_cad::kernel::{make_box, make_cylinder};
 use qubite_cad::part::{EvalReport, FeatureKind, FeatureStatus, Part};
+use qubite_cad::slicer::{self, SliceRequest, SlicerError};
 use qubite_cad::threemf::export_3mf_parts;
 
 /// Допуск булевой операции демо (валидируется, но OpenCASCADE его не использует).
@@ -49,6 +54,8 @@ const EXIT_KERNEL: u8 = 3;
 const EXIT_IO: u8 = 4;
 /// Проверка перед печатью не пройдена (`qc check-print`, вердикт `fail`).
 const EXIT_PRINT_CHECK: u8 = 5;
+/// Ошибка слайсера: OrcaSlicer не найден, вернул ошибку или таймаут.
+const EXIT_SLICER: u8 = 6;
 /// Прочие ошибки.
 const EXIT_OTHER: u8 = 1;
 
@@ -96,6 +103,10 @@ pub enum Command {
     Rollback(RollbackArgs),
     /// Проверить сетку перед печатью: манифолд, габариты, объём, треугольники.
     CheckPrint(CheckPrintArgs),
+    /// Нарезать деталь в G-code через OrcaSlicer CLI.
+    Slice(SliceArgs),
+    /// Показать сводку по G-code: слои, время, пластик, цена.
+    GcodeInfo(GcodeInfoArgs),
 }
 
 /// Параметры демо.
@@ -247,6 +258,54 @@ pub struct CheckPrintArgs {
     /// Порог числа треугольников (предупреждение при превышении).
     #[arg(long, default_value_t = 2_000_000)]
     pub max_triangles: usize,
+}
+
+/// Параметры `qc slice`.
+#[derive(Debug, Args)]
+pub struct SliceArgs {
+    /// JSON-описание детали, готовый .3mf или .stl.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    /// Куда писать G-code (по умолчанию — <имя>.gcode в текущем каталоге).
+    #[arg(short, long, value_name = "OUT.gcode")]
+    pub out: Option<PathBuf>,
+
+    /// Профиль принтера (machine JSON).
+    #[arg(long, value_name = "P.json")]
+    pub printer: Option<PathBuf>,
+
+    /// Профиль процесса (process JSON).
+    #[arg(long, value_name = "P.json")]
+    pub process: Option<PathBuf>,
+
+    /// Профиль филамента (filament JSON).
+    #[arg(long, value_name = "F.json")]
+    pub filament: Option<PathBuf>,
+
+    /// Путь к OrcaSlicer (приоритет выше env и конфига).
+    #[arg(long, value_name = "PATH")]
+    pub orca: Option<PathBuf>,
+
+    /// Таймаут нарезки, секунды.
+    #[arg(long, default_value_t = 300)]
+    pub timeout: u64,
+}
+
+/// Параметры `qc gcode-info`.
+#[derive(Debug, Args)]
+pub struct GcodeInfoArgs {
+    /// Файл G-code.
+    #[arg(value_name = "FILE.gcode")]
+    pub file: PathBuf,
+
+    /// Плотность пластика, г/см³ (по умолчанию из заголовка или 1.24).
+    #[arg(long, value_name = "G_CM3")]
+    pub density: Option<f64>,
+
+    /// Цена пластика, ₽/кг (по умолчанию из заголовка или 1500).
+    #[arg(long, value_name = "RUB_KG")]
+    pub price: Option<f64>,
 }
 
 /// Выбор фичи по стабильному `id` или по позиции (1-based).
@@ -455,6 +514,8 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Feature(args)) => cmd_feature(cli, args).map(ExitCode::from),
         Some(Command::Rollback(args)) => cmd_rollback(cli, args).map(ExitCode::from),
         Some(Command::CheckPrint(args)) => cmd_check_print(cli, args),
+        Some(Command::Slice(args)) => cmd_slice(cli, args),
+        Some(Command::GcodeInfo(args)) => cmd_gcode_info(cli, args),
         None => {
             cmd_demo(cli, &DemoArgs::default())?;
             Ok(ExitCode::SUCCESS)
@@ -1291,6 +1352,192 @@ fn cmd_check_print(cli: &Cli, args: &CheckPrintArgs) -> Result<ExitCode, CadErro
     } else {
         ExitCode::from(EXIT_PRINT_CHECK)
     })
+}
+
+/// `qc slice`: нарезка детали в G-code через OrcaSlicer CLI.
+///
+/// Ошибки слайсера (OrcaSlicer не найден, ненулевой код, таймаут) дают код
+/// возврата 6; не заданные/не найденные профили — 2; I/O — 4.
+fn cmd_slice(cli: &Cli, args: &SliceArgs) -> Result<ExitCode, CadError> {
+    let started = Instant::now();
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| default_output(&args.part, "gcode"));
+    let request = SliceRequest {
+        printer: args.printer.clone(),
+        process: args.process.clone(),
+        filament: args.filament.clone(),
+        orca: args.orca.clone(),
+        timeout_s: Some(args.timeout),
+        ..Default::default()
+    };
+    let result = match slicer::slice_path(&args.part, &out, &request) {
+        Ok(result) => result,
+        Err(err) => {
+            let code = slicer_exit_code(&err);
+            report_slicer_error(cli, &err, code);
+            return Ok(ExitCode::from(code));
+        }
+    };
+    let info = gcode::gcode_info_file(&result.gcode_path).ok();
+
+    if cli.json {
+        let mut value = json!({
+            "command": "slice",
+            "input": args.part.display().to_string(),
+            "output": result.gcode_path.display().to_string(),
+            "bytes": result.bytes,
+            "lines": result.lines,
+            "slicer": {
+                "path": result.slicer_path.display().to_string(),
+                "version": result.slicer_version,
+            },
+            "duration_ms": result.duration_ms,
+            "stdout_tail": result.stdout_tail,
+            "warnings": [],
+        });
+        if let Some(info) = &info {
+            value["layers"] = json!(info.layers);
+            value["print_time_s"] = json!(info.print_time_s);
+            value["filament_mm"] = json!(info.filament_mm);
+            value["filament_g"] = json!(info.filament_g);
+            value["cost"] = json!(info.cost);
+        }
+        print_json(&value)?;
+    } else if !cli.quiet {
+        let mut slicer_label = result.slicer_path.display().to_string();
+        if let Some(version) = &result.slicer_version {
+            slicer_label.push_str(&format!(" ({version})"));
+        }
+        println!(
+            "Нарезано OrcaSlicer: {} — {} строк, {} байт ({} мс)",
+            result.gcode_path.display(),
+            result.lines,
+            result.bytes,
+            started.elapsed().as_millis()
+        );
+        println!("Слайсер: {slicer_label}");
+        if let Some(info) = &info {
+            println!(
+                "Слои: {}, время: {}, пластик: {:.2} г, цена: {:.2} ₽",
+                info.layers,
+                info.print_time_s
+                    .map(format_seconds)
+                    .unwrap_or_else(|| "—".to_string()),
+                info.filament_g,
+                info.cost
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `qc gcode-info`: сводка по G-code (слои, время, пластик, цена).
+fn cmd_gcode_info(cli: &Cli, args: &GcodeInfoArgs) -> Result<ExitCode, CadError> {
+    let options = GcodeOptions {
+        density_g_cm3: args.density,
+        price_per_kg: args.price,
+        diameter_mm: None,
+    };
+    let info = gcode::gcode_info_file_with(&args.file, options).map_err(|source| CadError::Io {
+        path: args.file.clone(),
+        source,
+    })?;
+
+    if cli.json {
+        print_json(&json!({
+            "command": "gcode-info",
+            "file": args.file.display().to_string(),
+            "layers": info.layers,
+            "layer_height_mm": info.layer_height_mm,
+            "print_time_s": info.print_time_s,
+            "time_source": info.time_source,
+            "filament_mm": info.filament_mm,
+            "filament_cm3": info.filament_cm3,
+            "filament_g": info.filament_g,
+            "cost": info.cost,
+            "density_g_cm3": info.density_g_cm3,
+            "diameter_mm": info.diameter_mm,
+            "price_per_kg": info.price_per_kg,
+            "lines": info.lines,
+            "features": info.features,
+        }))?;
+    } else if !cli.quiet {
+        println!("Файл: {} — {} строк", args.file.display(), info.lines);
+        let height = info
+            .layer_height_mm
+            .map(|value| format!("{value:.2} мм"))
+            .unwrap_or_else(|| "—".to_string());
+        println!("Слои: {}, высота слоя: {height}", info.layers);
+        let time = info
+            .print_time_s
+            .map(|value| {
+                format!(
+                    "{} ({:.0} с, {})",
+                    format_seconds(value),
+                    value,
+                    info.time_source.clone().unwrap_or_else(|| "—".to_string())
+                )
+            })
+            .unwrap_or_else(|| "—".to_string());
+        println!("Время: {time}");
+        println!(
+            "Пластик: {:.1} мм, {:.3} см³, {:.2} г; цена: {:.2} ₽ ({:.0} ₽/кг)",
+            info.filament_mm, info.filament_cm3, info.filament_g, info.cost, info.price_per_kg
+        );
+        if !info.features.is_empty() {
+            let features: Vec<String> = info
+                .features
+                .iter()
+                .map(|(name, mm)| format!("{name}: {mm:.2} мм"))
+                .collect();
+            println!("Фичи: {}", features.join(", "));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Код возврата для ошибки слайсера.
+fn slicer_exit_code(err: &SlicerError) -> u8 {
+    match err {
+        SlicerError::SlicerNotFound(_) | SlicerError::Timeout { .. } | SlicerError::Failed(_) => {
+            EXIT_SLICER
+        }
+        SlicerError::BadInput(_) => EXIT_MODEL,
+        SlicerError::Io { .. } => EXIT_IO,
+    }
+}
+
+/// Печатает ошибку слайсера текстом или JSON при `--json`.
+fn report_slicer_error(cli: &Cli, err: &SlicerError, code: u8) {
+    if cli.json {
+        let value = json!({
+            "error": { "kind": "slicer", "message": err.to_string() },
+            "code": code,
+        });
+        match serde_json::to_string(&value) {
+            Ok(text) => eprintln!("{text}"),
+            Err(_) => eprintln!("qc: {err}"),
+        }
+    } else {
+        eprintln!("qc: {err}");
+    }
+}
+
+/// «1ч 2м 3с» / «2м 5с» / «45с».
+fn format_seconds(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}ч {minutes}м {secs}с")
+    } else if minutes > 0 {
+        format!("{minutes}м {secs}с")
+    } else {
+        format!("{secs}с")
+    }
 }
 
 /// Разбирает размер стола `250x210x210` в миллиметры.

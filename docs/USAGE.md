@@ -47,6 +47,8 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc validate <part.json> [--json] [--strict] [--geometry]` | проверить JSON и (с `--geometry`) геометрию |
 | `qc demo [DIR]` / `qc demo --list` | сгенерировать три встроенных примера / показать их имена |
 | `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
+| `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300]` | нарезать деталь в G-code через установленный OrcaSlicer CLI |
+| `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
 
 Правила, которые чаще всего нужны на практике:
 
@@ -69,10 +71,37 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `3` | сбой ядра: булева операция выродилась | править геометрию (см. §7) |
 | `4` | ошибка CLI: неизвестный флаг, нет `-o` | `qc <команда> --help` |
 | `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка) | смотреть `errors` в выводе, править модель/стол |
+| `6` | `qc slice`: OrcaSlicer не найден, вернул ошибку или сработал таймаут | установить OrcaSlicer / указать `--orca` или `QC_ORCA_SLICER`, проверить профили и лог |
 | `130` | прервано Ctrl+C | — |
 
 `qc validate --json` возвращает объект с `ok`, `verdict` (`ok`/`warning`/`fail`) и списком `problems`
 с кодами (`E00x`/`W00x`) и путём до поля — `jq -e .ok` достаточно для проверки в скрипте.
+
+### 2.2 Нарезка через OrcaSlicer
+
+`qc slice` вызывает установленный OrcaSlicer отдельным процессом (AGPL-3.0 не затрагивает наш MIT-код):
+сначала ищет бинарь в `QC_ORCA_SLICER` → `~/.config/qubite-cad/slicer.json` (`orca_path`) → `PATH`
+(`orca-slicer`, `OrcaSlicer`, `orca-slicer-cli`) → типовых местах установки, проверяя `--help`.
+`part.json` экспортируется во временный 3MF (готовые `.3mf`/`.stl` передаются как есть), затем
+запускается `orca-slicer model.3mf --load-settings "printer;process" --load-filaments filament
+--slice 0 --outputdir <временный каталог>`; по умолчанию таймаут 300 с. Профили можно задать флагами
+`--printer/--process/--filament` или полями `printer_profile`/`process_profile`/`filament_profile`
+в `slicer.json`. Готовый `plate_1.gcode` атомарно копируется в `--out` (по умолчанию `<имя>.gcode`).
+
+```bash
+qc slice examples/parts/cube.json --out out/cube.gcode \
+  --printer ~/.config/OrcaSlicer/system/Prusa/machine.json \
+  --process ~/.config/OrcaSlicer/user/default/process/0.20mm.json \
+  --filament ~/.config/OrcaSlicer/user/default/filament/PLA.json
+qc gcode-info out/cube.gcode
+qc gcode-info out/cube.gcode --json
+```
+
+`qc gcode-info` разбирает G-code потоково: слои по `;Z:`/`;LAYER_CHANGE` (или `G1 Z`), время из
+`;TIME:`/`; estimated printing time` (fallback — оценка по `F`), пластик по `E` или заголовку
+`; filament used [mm]`, массу и цену по плотности/цене из заголовка, флагов `--density/--price`
+или значений по умолчанию (1.24 г/см³, 1500 ₽/кг). Примеры и синтетические тесты работают без
+установленной OrcaSlicer; для реальной проверки на машине с Orca достаточно одной команды выше.
 
 ---
 
