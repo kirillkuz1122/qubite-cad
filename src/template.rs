@@ -848,9 +848,11 @@ pub fn build_part(name: &str, features: Vec<FeatureKind>) -> Part {
         schema_version: SCHEMA_VERSION,
         name: name.to_string(),
         units: UNITS_MM.to_string(),
+        parameters: std::collections::BTreeMap::new(),
         rollback: None,
         next_feature_id: entries.len() as u32 + 1,
         features: entries,
+        expression_sources: std::collections::BTreeMap::new(),
     }
 }
 

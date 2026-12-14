@@ -19,6 +19,7 @@ pub mod atomic;
 pub mod boolean;
 pub mod check;
 pub mod error;
+pub mod expr;
 pub mod fillet;
 pub mod gcode;
 #[cfg(feature = "gui")]

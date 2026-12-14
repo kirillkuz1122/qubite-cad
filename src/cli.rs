@@ -40,6 +40,7 @@ pub use crate::commands::{
     },
     gcode_info::GcodeInfoArgs,
     info::InfoArgs,
+    params::{ParamsArgs, ParamsCommand},
     plate::PlateArgs,
     rollback::RollbackArgs,
     slice::SliceArgs,
@@ -86,6 +87,8 @@ pub enum Command {
     Validate(ValidateArgs),
     /// Показать историю построения (таймлайн) и статусы фич.
     Timeline(TimelineArgs),
+    /// Именованные параметры: список, правка и вычисленные значения.
+    Params(ParamsArgs),
     /// Изменить историю: добавить/править/удалить/переставить фичу.
     Feature(FeatureArgs),
     /// Построить первые N фич или снять маркер конца истории.
@@ -126,6 +129,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Info(args)) => commands::info::run(cli, args),
         Some(Command::Validate(args)) => commands::validate::run(cli, args),
         Some(Command::Timeline(args)) => commands::timeline::run(cli, args),
+        Some(Command::Params(args)) => commands::params::run(cli, args),
         Some(Command::Feature(args)) => commands::feature::run(cli, args),
         Some(Command::Rollback(args)) => commands::rollback::run(cli, args),
         Some(Command::CheckPrint(args)) => commands::check_print::run(cli, args),

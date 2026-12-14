@@ -50,16 +50,22 @@
 //! статус каждой фичи. [`Part::evaluate`] — совместимая обёртка, которая
 //! возвращает `Err`, если тело не построилось.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use serde_json::{Number, Value};
 
 use cadrum::{DVec3, Edge, Solid};
 
 use crate::boolean;
 use crate::error::CadError;
+use crate::expr;
 use crate::fillet;
 use crate::kernel;
 use crate::shell;
 use crate::sketch::{Constraint, Sketch};
+
+pub use crate::expr::ParamValue;
 
 /// Допуск булевых операций при вычислении детали.
 ///
@@ -846,7 +852,7 @@ impl std::ops::Deref for Feature {
 }
 
 /// Параметрическая деталь: метаданные и история построения.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Part {
     /// Версия схемы JSON; всегда записывается [`SCHEMA_VERSION`] (2).
     #[serde(default = "default_schema_version")]
@@ -856,6 +862,9 @@ pub struct Part {
     /// Единицы измерения; поддерживаются только [`UNITS_MM`].
     #[serde(default = "default_units")]
     pub units: String,
+    /// Именованные параметры: число или строка-выражение.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, ParamValue>,
     /// Сколько первых фич строить: `0..=len`; `None` — вся история.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback: Option<usize>,
@@ -864,6 +873,22 @@ pub struct Part {
     pub next_feature_id: u32,
     /// Фичи в порядке построения; не может быть пустым.
     pub features: Vec<Feature>,
+    /// Исходные JSON фич с выражениями (кэш для пересчёта и сохранения);
+    /// в JSON детали не попадает, восстанавливается при загрузке.
+    #[serde(skip)]
+    pub expression_sources: BTreeMap<u32, Value>,
+}
+
+impl PartialEq for Part {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.name == other.name
+            && self.units == other.units
+            && self.parameters == other.parameters
+            && self.rollback == other.rollback
+            && self.next_feature_id == other.next_feature_id
+            && self.features == other.features
+    }
 }
 
 /// Статус одной фичи таймлайна (заполняет [`EvalReport`]).
@@ -900,17 +925,67 @@ pub struct EvalReport {
 }
 
 impl Part {
-    /// Разбирает деталь из JSON, мигрирует v1 → v2 и проверяет метаданные.
+    /// Разбирает деталь из JSON, разрешает выражения параметров и фич,
+    /// мигрирует v1 → v2 и проверяет метаданные.
     ///
     /// # Errors
     /// - [`CadError::Json`] — синтаксическая или структурная ошибка JSON;
     /// - [`CadError::InvalidParameter`] — `schema_version` не 1 и не 2,
     ///   `units != "mm"`, пустой список `features`, повторный/нулевой `id` в
-    ///   v2 или `rollback` больше длины истории.
+    ///   v2, `rollback` больше длины истории или ошибка выражения (`E030`–`E036`).
     pub fn from_json(json: &str) -> Result<Part, CadError> {
-        let mut part: Part = serde_json::from_str(json)?;
+        let mut value: Value = serde_json::from_str(json)?;
+        let parameters: BTreeMap<String, ParamValue> = match value.get("parameters") {
+            Some(raw) => serde_json::from_value(raw.clone())?,
+            None => BTreeMap::new(),
+        };
+        let env = expr::resolve_parameters(&parameters)
+            .map_err(|err| CadError::InvalidParameter(format!("parameters: {err}")))?;
+
+        let mut sources: BTreeMap<u32, Value> = BTreeMap::new();
+        if let Some(features) = value.get_mut("features").and_then(Value::as_array_mut) {
+            for (index, feature) in features.iter_mut().enumerate() {
+                let source = feature.clone();
+                let base = format!("features[{index}]");
+                resolve_feature_value_in_place(feature, &env, &base)?;
+                if source != *feature {
+                    let id = match source.get("id").and_then(Value::as_u64) {
+                        Some(id) if id > 0 && id <= u64::from(u32::MAX) => id as u32,
+                        _ => (index + 1) as u32,
+                    };
+                    if id > 0 {
+                        sources.insert(id, source);
+                    }
+                }
+            }
+        }
+
+        let mut part: Part = serde_json::from_value(value)?;
+        part.expression_sources = sources;
         part.validate_and_migrate()?;
         Ok(part)
+    }
+
+    /// Сериализует деталь в JSON-значение, сохраняя строки-выражения в
+    /// `parameters` и в числовых полях фич (по кэшу исходных выражений).
+    ///
+    /// # Errors
+    /// [`CadError::Json`], если значения не сериализуются (например, `NaN`
+    /// в координатах).
+    pub fn to_value(&self) -> Result<Value, CadError> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(features) = value.get_mut("features").and_then(Value::as_array_mut) {
+            for feature in features {
+                let id = feature
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| u32::try_from(id).ok());
+                if let Some(source) = id.and_then(|id| self.expression_sources.get(&id)) {
+                    overlay_expressions(feature, source);
+                }
+            }
+        }
+        Ok(value)
     }
 
     /// Сериализует деталь в компактный JSON (`schema_version: 2`).
@@ -919,7 +994,93 @@ impl Part {
     /// [`CadError::Json`], если значения не сериализуются (например, `NaN`
     /// в координатах).
     pub fn to_json(&self) -> Result<String, CadError> {
-        Ok(serde_json::to_string(self)?)
+        Ok(serde_json::to_string(&self.to_value()?)?)
+    }
+
+    /// Разрешает таблицу параметров детали в числовые значения.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`] с кодом `E03x` при неизвестном
+    /// параметре, цикле, ошибке арифметики или недопустимом имени.
+    pub fn resolved_parameters(&self) -> Result<BTreeMap<String, f64>, CadError> {
+        expr::resolve_parameters(&self.parameters)
+            .map_err(|err| CadError::InvalidParameter(format!("parameters: {err}")))
+    }
+
+    /// Пересчитывает выражения в полях фич по текущим `parameters`.
+    /// При ошибке деталь не меняется.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`] с кодом `E03x` или ошибкой параметров
+    /// фичи.
+    pub fn resolve_expressions(&mut self) -> Result<(), CadError> {
+        let env = self.resolved_parameters()?;
+        if self.expression_sources.is_empty() {
+            return Ok(());
+        }
+        let mut updates: Vec<(usize, FeatureKind)> = Vec::new();
+        let mut stale: Vec<u32> = Vec::new();
+        for (id, source) in &self.expression_sources {
+            let Some(position) = self.features.iter().position(|feature| feature.id == *id) else {
+                stale.push(*id);
+                continue;
+            };
+            let base = format!("features[{position}]");
+            let mut resolved = source.clone();
+            resolve_feature_value_in_place(&mut resolved, &env, &base)?;
+            let feature: Feature = serde_json::from_value(resolved)
+                .map_err(|err| CadError::InvalidParameter(format!("{base}: {err}")))?;
+            validate_kind(&feature.kind)
+                .map_err(|err| CadError::InvalidParameter(format!("{base}: {err}")))?;
+            updates.push((position, feature.kind));
+        }
+        for id in stale {
+            self.expression_sources.remove(&id);
+        }
+        for (position, kind) in updates {
+            self.features[position].kind = kind;
+        }
+        Ok(())
+    }
+
+    /// Заменяет таблицу параметров и пересчитывает выражения фич.
+    /// При ошибке деталь не меняется.
+    ///
+    /// # Errors
+    /// Как у [`Part::resolve_expressions`].
+    pub fn set_parameters(
+        &mut self,
+        parameters: BTreeMap<String, ParamValue>,
+    ) -> Result<(), CadError> {
+        let mut candidate = self.clone();
+        candidate.parameters = parameters;
+        candidate.resolve_expressions()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    /// Исходный JSON фичи с выражениями, если он сохранён.
+    pub fn feature_expression_source(&self, id: u32) -> Option<&Value> {
+        self.expression_sources.get(&id)
+    }
+
+    /// Запоминает исходный JSON фичи (для пересчёта и сохранения выражений).
+    pub fn set_feature_expression_source(&mut self, id: u32, source: Value) {
+        self.expression_sources.insert(id, source);
+    }
+
+    /// Забывает исходные выражения фичи (после правки её числовых полей).
+    pub fn clear_feature_expression_source(&mut self, id: u32) {
+        self.expression_sources.remove(&id);
+    }
+
+    /// JSON фичи с подставленными обратно строками-выражениями.
+    pub fn feature_value_preserving_expressions(&self, feature: &Feature) -> Value {
+        let mut value = serde_json::to_value(feature).unwrap_or(Value::Null);
+        if let Some(source) = self.expression_sources.get(&feature.id) {
+            overlay_expressions(&mut value, source);
+        }
+        value
     }
 
     /// Число фич, которые реально строятся: `rollback.unwrap_or(len)`.
@@ -1148,6 +1309,219 @@ impl Part {
         // Файл всегда читаем как актуальную схему.
         self.schema_version = SCHEMA_VERSION;
         Ok(())
+    }
+}
+
+/// Разрешает строки-выражения в JSON-описании фичи по таблице параметров.
+///
+/// Возвращает копию с подставленными числами; поля-строки, не являющиеся
+/// числовыми (тип, режим, имя, плоскость), не трогаются.
+///
+/// # Errors
+/// [`CadError::InvalidParameter`] с кодом `E03x` и путём до поля.
+pub fn resolve_feature_value(
+    value: &Value,
+    parameters: &BTreeMap<String, ParamValue>,
+    base_path: &str,
+) -> Result<Value, CadError> {
+    let env = expr::resolve_parameters(parameters)
+        .map_err(|err| CadError::InvalidParameter(format!("parameters: {err}")))?;
+    let mut resolved = value.clone();
+    resolve_feature_value_in_place(&mut resolved, &env, base_path)?;
+    Ok(resolved)
+}
+
+/// Рекурсивно подставляет числа вместо строк-выражений в известных числовых
+/// полях фичи (`size`, `at`, `radius`, `height`, `distance`, `thickness`,
+/// `angle_deg`, `dx/dy/dz`, `offset`, `depth`, профилях, скетче и селекторе
+/// рёбер).
+fn resolve_feature_value_in_place(
+    feature: &mut Value,
+    env: &BTreeMap<String, f64>,
+    base: &str,
+) -> Result<(), CadError> {
+    let Some(obj) = feature.as_object_mut() else {
+        return Ok(());
+    };
+    for key in ["size", "at"] {
+        if let Some(value) = obj.get_mut(key) {
+            resolve_numeric_array(value, env, &format!("{base}.{key}"))?;
+        }
+    }
+    for key in [
+        "radius",
+        "height",
+        "distance",
+        "thickness",
+        "angle_deg",
+        "dx",
+        "dy",
+        "dz",
+        "offset",
+        "depth",
+    ] {
+        if let Some(value) = obj.get_mut(key)
+            && !value.is_null()
+        {
+            resolve_scalar_expr(value, env, &format!("{base}.{key}"))?;
+        }
+    }
+    if let Some(profile) = obj.get_mut("profile") {
+        resolve_profile_in_place(profile, env, &format!("{base}.profile"))?;
+    }
+    if let Some(sketch) = obj.get_mut("sketch") {
+        resolve_sketch_in_place(sketch, env, &format!("{base}.sketch"))?;
+    }
+    if let Some(edges) = obj.get_mut("edges") {
+        resolve_edges_selector_in_place(edges, env, &format!("{base}.edges"))?;
+    }
+    Ok(())
+}
+
+fn resolve_scalar_expr(
+    value: &mut Value,
+    env: &BTreeMap<String, f64>,
+    path: &str,
+) -> Result<(), CadError> {
+    if let Value::String(text) = value {
+        let number = expr::evaluate(text, env)
+            .map_err(|err| CadError::InvalidParameter(format!("{path}: {err}")))?;
+        let json_number = Number::from_f64(number).ok_or_else(|| {
+            CadError::InvalidParameter(format!(
+                "{path}: значение выражения «{text}» не является конечным числом"
+            ))
+        })?;
+        *value = Value::Number(json_number);
+    }
+    Ok(())
+}
+
+fn resolve_numeric_array(
+    value: &mut Value,
+    env: &BTreeMap<String, f64>,
+    path: &str,
+) -> Result<(), CadError> {
+    if let Some(items) = value.as_array_mut() {
+        for (index, item) in items.iter_mut().enumerate() {
+            resolve_scalar_expr(item, env, &format!("{path}[{index}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_points_in_place(
+    value: &mut Value,
+    env: &BTreeMap<String, f64>,
+    path: &str,
+) -> Result<(), CadError> {
+    if let Some(points) = value.as_array_mut() {
+        for (index, point) in points.iter_mut().enumerate() {
+            if let Some(coords) = point.as_array_mut() {
+                for (axis, coord) in coords.iter_mut().enumerate() {
+                    resolve_scalar_expr(coord, env, &format!("{path}[{index}][{axis}]"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_profile_in_place(
+    profile: &mut Value,
+    env: &BTreeMap<String, f64>,
+    base: &str,
+) -> Result<(), CadError> {
+    let Some(obj) = profile.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(radius) = obj.get_mut("radius") {
+        resolve_scalar_expr(radius, env, &format!("{base}.radius"))?;
+    }
+    for key in ["points", "outer"] {
+        if let Some(points) = obj.get_mut(key) {
+            resolve_points_in_place(points, env, &format!("{base}.{key}"))?;
+        }
+    }
+    if let Some(holes) = obj.get_mut("holes").and_then(Value::as_array_mut) {
+        for (index, hole) in holes.iter_mut().enumerate() {
+            let Some(hole_obj) = hole.as_object_mut() else {
+                continue;
+            };
+            if let Some(radius) = hole_obj.get_mut("radius") {
+                resolve_scalar_expr(radius, env, &format!("{base}.holes[{index}].radius"))?;
+            }
+            if let Some(center) = hole_obj.get_mut("center") {
+                resolve_numeric_array(center, env, &format!("{base}.holes[{index}].center"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_sketch_in_place(
+    sketch: &mut Value,
+    env: &BTreeMap<String, f64>,
+    base: &str,
+) -> Result<(), CadError> {
+    let Some(obj) = sketch.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(points) = obj.get_mut("points") {
+        resolve_points_in_place(points, env, &format!("{base}.points"))?;
+    }
+    if let Some(constraints) = obj.get_mut("constraints").and_then(Value::as_array_mut) {
+        for (index, constraint) in constraints.iter_mut().enumerate() {
+            if let Some(constraint_obj) = constraint.as_object_mut()
+                && let Some(distance) = constraint_obj.get_mut("d")
+            {
+                resolve_scalar_expr(distance, env, &format!("{base}.constraints[{index}].d"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_edges_selector_in_place(
+    selector: &mut Value,
+    env: &BTreeMap<String, f64>,
+    base: &str,
+) -> Result<(), CadError> {
+    let Some(obj) = selector.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(at) = obj.get_mut("at") {
+        resolve_numeric_array(at, env, &format!("{base}.at"))?;
+    }
+    if let Some(tol) = obj.get_mut("tol") {
+        resolve_scalar_expr(tol, env, &format!("{base}.tol"))?;
+    }
+    if let Some(dir) = obj.get_mut("dir") {
+        resolve_numeric_array(dir, env, &format!("{base}.dir"))?;
+    }
+    Ok(())
+}
+
+/// Переносит строки-выражения из исходного JSON фичи в сериализованную фичу
+/// (поверх разрешённых чисел).
+fn overlay_expressions(target: &mut Value, source: &Value) {
+    if matches!((&*target, source), (Value::Number(_), Value::String(_))) {
+        *target = source.clone();
+        return;
+    }
+    match (target, source) {
+        (Value::Array(target_items), Value::Array(source_items)) => {
+            for (target_item, source_item) in target_items.iter_mut().zip(source_items) {
+                overlay_expressions(target_item, source_item);
+            }
+        }
+        (Value::Object(target_map), Value::Object(source_map)) => {
+            for (key, source_value) in source_map {
+                if let Some(target_value) = target_map.get_mut(key) {
+                    overlay_expressions(target_value, source_value);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

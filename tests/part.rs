@@ -503,9 +503,11 @@ fn evaluate_manual_part_without_features() {
         schema_version: 2,
         name: "ручная".to_string(),
         units: "mm".to_string(),
+        parameters: std::collections::BTreeMap::new(),
         rollback: None,
         next_feature_id: 1,
         features: Vec::new(),
+        expression_sources: std::collections::BTreeMap::new(),
     };
     assert!(matches!(
         part.evaluate().expect_err("empty part must fail"),

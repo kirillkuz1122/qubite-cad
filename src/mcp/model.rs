@@ -140,6 +140,12 @@ pub fn cad_error_tool(err: &CadError) -> ToolError {
                 }
             } else if message.starts_with("features:") {
                 tool = tool.with_path("/features");
+            } else if message.starts_with("parameters:") {
+                tool = tool.with_path("/parameters");
+            } else if let Some((path, _)) = message.split_once(':')
+                && path.starts_with('/')
+            {
+                tool = tool.with_path(path.to_string());
             } else if let Some(path) = parameter_path(message) {
                 tool = tool.with_path(path);
             }
@@ -1040,7 +1046,7 @@ pub fn feature_value(feature: &Feature) -> Value {
 /// Полный `part.json` документа: `Part` целиком (rollback, next_feature_id,
 /// имена/статусы фич) плюс необязательный `material`.
 pub fn part_value(doc: &PartDoc) -> Value {
-    let mut value = serde_json::to_value(&doc.part).unwrap_or(Value::Null);
+    let mut value = doc.part.to_value().unwrap_or(Value::Null);
     if let (Some(map), Some(material)) = (value.as_object_mut(), &doc.material) {
         map.insert("material".to_string(), material.clone());
     }
@@ -1119,9 +1125,11 @@ impl PartDoc {
             schema_version: self.part.schema_version,
             name: self.part.name.clone(),
             units: self.part.units.clone(),
+            parameters: self.part.parameters.clone(),
             rollback: None,
             next_feature_id: self.part.next_feature_id,
             features: self.part.features.iter().take(count).cloned().collect(),
+            expression_sources: self.part.expression_sources.clone(),
         }
     }
 

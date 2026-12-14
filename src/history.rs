@@ -221,7 +221,9 @@ fn execute(part: &mut Part, command: HistoryCommand) -> Result<Option<u32>, CadE
             }
             validate_kind(&kind)?;
             feature.kind = kind;
-            Ok(Some(feature.id))
+            let id = feature.id;
+            part.clear_feature_expression_source(id);
+            Ok(Some(id))
         }
         HistoryCommand::Delete { position } => {
             let len = part.features.len();
@@ -236,7 +238,8 @@ fn execute(part: &mut Part, command: HistoryCommand) -> Result<Option<u32>, CadE
                     "delete: позиция {position} вне диапазона 0..{len}"
                 )));
             }
-            part.features.remove(position);
+            let removed = part.features.remove(position);
+            part.clear_feature_expression_source(removed.id);
             if let Some(rollback) = part.rollback
                 && position < rollback
             {
@@ -301,11 +304,15 @@ fn execute(part: &mut Part, command: HistoryCommand) -> Result<Option<u32>, CadE
                 .cloned()
                 .ok_or_else(|| out_of_range(position, part.features.len()))?;
             let id = next_id(part);
+            let source = part.feature_expression_source(original.id).cloned();
             let mut copy = original;
             copy.id = id;
             copy.name = copy.name.map(|name| format!("{name} (копия)"));
             let at = position + 1;
             part.features.insert(at, copy);
+            if let Some(source) = source {
+                part.set_feature_expression_source(id, source);
+            }
             if let Some(rollback) = part.rollback
                 && at <= rollback
             {

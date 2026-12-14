@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use qubite_cad::Solid;
 use qubite_cad::error::CadError;
 use qubite_cad::io;
-use qubite_cad::part::{Feature, Mode, Part, SCHEMA_VERSION, UNITS_MM};
+use qubite_cad::part::{
+    Feature, Mode, ParamValue, Part, SCHEMA_VERSION, UNITS_MM, resolve_feature_value,
+};
 use qubite_cad::threemf;
 use serde_json::{Map, Value, json};
 
@@ -21,7 +23,7 @@ use super::sandbox::MAX_MODEL_BYTES;
 use super::server::Server;
 
 /// Имена всех инструментов MCP-сервера.
-pub const TOOL_NAMES: [&str; 20] = [
+pub const TOOL_NAMES: [&str; 21] = [
     "new_part",
     "open_part",
     "save_part",
@@ -30,6 +32,7 @@ pub const TOOL_NAMES: [&str; 20] = [
     "delete_feature",
     "reorder_feature",
     "freeze_feature",
+    "set_parameters",
     "list_features",
     "get_feature",
     "evaluate",
@@ -277,6 +280,25 @@ pub fn list_tools() -> Vec<Value> {
             ),
             false,
             false,
+        ),
+        tool_entry(
+            "set_parameters",
+            "Задать параметры",
+            "Задать/обновить именованные параметры детали (число или строка-выражение; остальные параметры сохраняются), пересчитать выражения в фичах и проверить построение тела.",
+            schema_object(
+                json!({
+                    "part_id": part_id_prop(),
+                    "parameters": {
+                        "type": "object",
+                        "description": "Имя параметра → число или строка-выражение, например {\"width\": 120, \"hole\": \"width/4\"}",
+                        "additionalProperties": { "type": ["number", "string"] },
+                    },
+                    "evaluate": bool_prop("Проверить построение тела после изменения (по умолчанию true)"),
+                }),
+                &["part_id", "parameters"],
+            ),
+            false,
+            true,
         ),
         tool_entry(
             "list_features",
@@ -670,9 +692,11 @@ fn make_part(base: &Part, features: Vec<Feature>, rollback: Option<usize>) -> Pa
         schema_version: base.schema_version,
         name: base.name.clone(),
         units: base.units.clone(),
+        parameters: base.parameters.clone(),
         rollback,
         next_feature_id: base.next_feature_id,
         features,
+        expression_sources: base.expression_sources.clone(),
     }
 }
 
@@ -800,9 +824,11 @@ fn tool_new_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
         schema_version: SCHEMA_VERSION,
         name: name.to_string(),
         units: UNITS_MM.to_string(),
+        parameters: std::collections::BTreeMap::new(),
         rollback: None,
         next_feature_id: 0,
         features: Vec::new(),
+        expression_sources: std::collections::BTreeMap::new(),
     };
     let part_id = server.store.insert(part, path, rel.clone(), None)?;
     Ok(json!({
@@ -925,11 +951,14 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let index_arg = opt_usize(obj, "index")?;
     let check = opt_bool(obj, "check", true)?;
 
-    let mut feature = parse_feature(feature_json)?;
     let (base_part, len, rollback) = {
         let doc = server.store.get(&part_id)?;
         (doc.part.clone(), doc.part.features.len(), doc.part.rollback)
     };
+    let resolved_value = resolve_feature_value(feature_json, &base_part.parameters, "/feature")
+        .map_err(|err| cad_error_tool(&err))?;
+    let uses_expressions = resolved_value != *feature_json;
+    let mut feature = parse_feature(&resolved_value)?;
     // Новый id по тем же правилам, что в history::apply (монотонно, >= 1).
     let new_id = {
         let max_id = base_part.features.iter().map(|f| f.id).max().unwrap_or(0);
@@ -954,13 +983,19 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
 
     let mut candidate_features = base_part.features.clone();
     candidate_features.insert(index, feature.clone());
+    let mut expression_sources = base_part.expression_sources.clone();
+    if uses_expressions {
+        expression_sources.insert(new_id, feature_json.clone());
+    }
     let candidate = Part {
         schema_version: base_part.schema_version,
         name: base_part.name.clone(),
         units: base_part.units.clone(),
+        parameters: base_part.parameters.clone(),
         rollback: None,
         next_feature_id: new_id + 1,
         features: candidate_features,
+        expression_sources,
     };
 
     let check_count = match rollback {
@@ -975,9 +1010,11 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
             schema_version: candidate.schema_version,
             name: candidate.name.clone(),
             units: candidate.units.clone(),
+            parameters: candidate.parameters.clone(),
             rollback: None,
             next_feature_id: candidate.next_feature_id,
             features: candidate.features[..check_count].to_vec(),
+            expression_sources: candidate.expression_sources.clone(),
         };
         match build_solid(&check_part) {
             Ok(solid) => Some(solid),
@@ -996,6 +1033,10 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
 
     let doc = server.store.get_mut(&part_id)?;
     doc.part.features.insert(index, feature);
+    if uses_expressions {
+        doc.part
+            .set_feature_expression_source(new_id, feature_json.clone());
+    }
     doc.part.next_feature_id = doc.part.next_feature_id.max(new_id + 1);
     if let Some(active) = doc.part.rollback
         && index <= active
@@ -1095,13 +1136,16 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         .with_retryable(false));
     }
 
-    let mut merged = feature_value(&old_feature);
+    let mut merged = base_part.feature_value_preserving_expressions(&old_feature);
     merge_json(&mut merged, patch_raw);
     if let Some(map) = merged.as_object_mut() {
         map.insert("id".to_string(), json!(old_feature.id));
     }
-    validate_feature_value(&merged).map_err(remap_patch_error)?;
-    let new_feature: Feature = serde_json::from_value(merged).map_err(|err| {
+    let resolved_value = resolve_feature_value(&merged, &base_part.parameters, "/patch")
+        .map_err(|err| remap_patch_error(cad_error_tool(&err)))?;
+    let uses_expressions = resolved_value != merged;
+    validate_feature_value(&resolved_value).map_err(remap_patch_error)?;
+    let new_feature: Feature = serde_json::from_value(resolved_value).map_err(|err| {
         ToolError::arg(format!("patch: не удалось собрать фичу: {err}"))
             .with_path("/patch")
             .with_retryable(false)
@@ -1135,6 +1179,12 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
 
     let doc = server.store.get_mut(&part_id)?;
     doc.part = candidate;
+    if uses_expressions {
+        doc.part
+            .set_feature_expression_source(new_feature.id, merged.clone());
+    } else {
+        doc.part.clear_feature_expression_source(new_feature.id);
+    }
     doc.mark_dirty();
     let revision = doc.revision;
     if let Some(solid) = solid
@@ -1143,7 +1193,11 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         doc.cached = Some(solid);
         doc.cached_key = Some((revision, check_count));
     }
-    let feature_json = feature_value(&new_feature);
+    let feature_json = if uses_expressions {
+        merged
+    } else {
+        feature_value(&new_feature)
+    };
     Ok(json!({
         "index": index,
         "feature": feature_json,
@@ -1393,6 +1447,81 @@ fn tool_freeze_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         result.insert("evaluation".to_string(), evaluation);
     }
     Ok(Value::Object(result))
+}
+
+fn tool_set_parameters(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let part_id = need_str(obj, "part_id")?.to_string();
+    let evaluate = opt_bool(obj, "evaluate", true)?;
+    let raw = obj
+        .get("parameters")
+        .ok_or_else(|| ToolError::arg("parameters: обязательное поле").with_path("/parameters"))?;
+    let Some(raw_obj) = raw.as_object() else {
+        return Err(ToolError::arg(
+            "parameters: ожидается JSON-объект (имя → число или выражение)",
+        )
+        .with_path("/parameters")
+        .with_retryable(false));
+    };
+    let mut updates: Vec<(String, ParamValue)> = Vec::with_capacity(raw_obj.len());
+    for (name, value) in raw_obj {
+        let path = format!("/parameters/{name}");
+        if let Some(number) = value.as_f64() {
+            if !number.is_finite() {
+                return Err(ToolError::arg(format!(
+                    "parameters.{name}: значение не является конечным числом"
+                ))
+                .with_path(path)
+                .with_retryable(false));
+            }
+            updates.push((name.clone(), ParamValue::Number(number)));
+        } else if let Some(text) = value.as_str() {
+            updates.push((name.clone(), ParamValue::Text(text.to_string())));
+        } else {
+            return Err(ToolError::arg(format!(
+                "parameters.{name}: ожидается число или строка-выражение"
+            ))
+            .with_path(path)
+            .with_retryable(false));
+        }
+    }
+
+    let base_part = server.store.get(&part_id)?.part.clone();
+    let mut parameters = base_part.parameters.clone();
+    for (name, value) in updates {
+        parameters.insert(name, value);
+    }
+    let mut candidate = base_part;
+    candidate
+        .set_parameters(parameters)
+        .map_err(|err| cad_error_tool(&err))?;
+    let resolved = candidate
+        .resolved_parameters()
+        .map_err(|err| cad_error_tool(&err))?;
+    let definitions = serde_json::to_value(&candidate.parameters).unwrap_or_else(|_| json!({}));
+    let checked = evaluate && !candidate.features.is_empty();
+    let solid = if checked {
+        Some(build_solid(&candidate)?)
+    } else {
+        None
+    };
+    let evaluation = evaluation_value(solid.as_ref(), checked);
+
+    let doc = server.store.get_mut(&part_id)?;
+    doc.part = candidate;
+    doc.mark_dirty();
+    let revision = doc.revision;
+    let feature_count = doc.part.features.len();
+    if let Some(solid) = solid {
+        doc.cached = Some(solid);
+        doc.cached_key = Some((revision, doc.active_count()));
+    }
+    Ok(json!({
+        "parameters": resolved,
+        "definitions": definitions,
+        "evaluation": evaluation,
+        "revision": revision,
+        "feature_count": feature_count,
+    }))
 }
 
 fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
@@ -2038,6 +2167,7 @@ pub fn call_tool(
         "delete_feature" => Ok(ToolOutput::ok(tool_delete_feature(server, obj)?)),
         "reorder_feature" => Ok(ToolOutput::ok(tool_reorder_feature(server, obj)?)),
         "freeze_feature" => Ok(ToolOutput::ok(tool_freeze_feature(server, obj)?)),
+        "set_parameters" => Ok(ToolOutput::ok(tool_set_parameters(server, obj)?)),
         "list_features" => Ok(ToolOutput::ok(tool_list_features(server, obj)?)),
         "get_feature" => Ok(ToolOutput::ok(tool_get_feature(server, obj)?)),
         "evaluate" => Ok(ToolOutput::ok(tool_evaluate(server, obj)?)),

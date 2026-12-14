@@ -24,6 +24,7 @@ pub mod export;
 pub mod feature;
 pub mod gcode_info;
 pub mod info;
+pub mod params;
 pub mod plate;
 pub mod rollback;
 pub mod slice;

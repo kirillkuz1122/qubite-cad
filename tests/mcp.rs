@@ -529,13 +529,13 @@ fn mcp_edit_freeze_export_3mf_scenario() {
     let root = scratch_dir("edit");
     let mut client = Client::spawn(&root);
 
-    // tools/list: ровно 20 инструментов, включая пять новых.
+    // tools/list: ровно 21 инструмент, включая пять новых и set_parameters.
     let list = client.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools — массив");
     assert_eq!(
         tools.len(),
-        20,
-        "ожидалось 20 tools, получено {}",
+        21,
+        "ожидалось 21 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools
@@ -548,6 +548,7 @@ fn mcp_edit_freeze_export_3mf_scenario() {
         "reorder_feature",
         "freeze_feature",
         "export_3mf",
+        "set_parameters",
     ] {
         assert!(names.contains(&required), "нет инструмента {required}");
     }
