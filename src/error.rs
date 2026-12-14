@@ -31,6 +31,10 @@ pub enum CadError {
     #[error("STEP validation failed: {0}")]
     StepValidation(String),
 
+    /// Ошибка импорта STEP: файл не найден, не читается или не разобран.
+    #[error("STEP import failed: {0}")]
+    StepImport(String),
+
     /// Система ограничений эскиза несовместна: решатель не смог обнулить
     /// остатки за отведённые итерации.
     #[error("sketch constraints cannot be satisfied: {0}")]

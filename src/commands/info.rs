@@ -7,6 +7,7 @@ use clap::Args;
 use serde_json::json;
 
 use qubite_cad::error::CadError;
+use qubite_cad::part::FeatureKind;
 
 use super::{bbox_line, merge_geometry, print_json, read_part};
 use crate::cli::Cli;
@@ -26,6 +27,10 @@ pub struct InfoArgs {
 pub fn run(cli: &Cli, args: &InfoArgs) -> Result<ExitCode, CadError> {
     let part = read_part(&args.part)?;
     let features = part.features.len();
+    let has_step = part
+        .features
+        .iter()
+        .any(|feature| matches!(feature.kind, FeatureKind::Step { .. }));
     let evaluation = part.evaluate();
 
     if cli.json {
@@ -37,6 +42,9 @@ pub fn run(cli: &Cli, args: &InfoArgs) -> Result<ExitCode, CadError> {
             "features": features,
             "evaluated": evaluation.is_ok(),
         });
+        if has_step {
+            value["step_import"] = json!(true);
+        }
         match &evaluation {
             Ok(solid) => merge_geometry(&mut value, solid),
             Err(err) => value["error"] = json!(err.to_string()),
@@ -46,6 +54,9 @@ pub fn run(cli: &Cli, args: &InfoArgs) -> Result<ExitCode, CadError> {
         println!("Имя: {}", part.name);
         println!("Единицы: {}", part.units);
         println!("Фич: {features}");
+        if has_step {
+            println!("Тип: импорт STEP, без истории");
+        }
         match &evaluation {
             Ok(solid) => {
                 println!("{}", bbox_line(solid));

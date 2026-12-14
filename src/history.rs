@@ -467,10 +467,15 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
                 "sketch_extrude: задайте фичу через --feature-json".to_string(),
             ));
         }
+        "step" => {
+            return Err(CadError::InvalidParameter(
+                "step: задайте фичу через --feature-json с path к STEP-файлу".to_string(),
+            ));
+        }
         other => {
             return Err(CadError::InvalidParameter(format!(
                 "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, \
-                 fillet_all, chamfer_all, hole, shell, fillet_edges, chamfer_edges, \
+                 step, fillet_all, chamfer_all, hole, shell, fillet_edges, chamfer_edges, \
                  linear_pattern, mirror)"
             )));
         }

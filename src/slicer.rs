@@ -373,11 +373,7 @@ pub fn slice_path(
         .to_ascii_lowercase();
     let model_path = match extension.as_str() {
         "json" => {
-            let text = fs::read_to_string(input).map_err(|source| SlicerError::Io {
-                path: input.to_path_buf(),
-                source,
-            })?;
-            let part = Part::from_json(&text)
+            let part = Part::from_file(input)
                 .map_err(|err| SlicerError::BadInput(format!("{}: {err}", input.display())))?;
             let solid = part
                 .evaluate()

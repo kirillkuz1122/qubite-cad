@@ -23,6 +23,7 @@ pub mod demo;
 pub mod export;
 pub mod feature;
 pub mod gcode_info;
+pub mod import;
 pub mod info;
 pub mod params;
 pub mod plate;
@@ -50,11 +51,7 @@ const EXIT_OTHER: u8 = 1;
 
 /// Читает и разбирает JSON-описание детали.
 fn read_part(path: &Path) -> Result<Part, CadError> {
-    let text = fs::read_to_string(path).map_err(|source| CadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Part::from_json(&text)
+    Part::from_file(path)
 }
 
 /// Путь вывода по умолчанию: имя входного файла с расширением формата.
@@ -127,7 +124,9 @@ fn print_json(value: &Value) -> Result<(), CadError> {
 pub(crate) fn exit_code(err: &CadError) -> u8 {
     match err {
         CadError::Json(_) | CadError::InvalidParameter(_) => EXIT_MODEL,
-        CadError::BooleanFailed | CadError::StepValidation(_) => EXIT_KERNEL,
+        CadError::BooleanFailed | CadError::StepValidation(_) | CadError::StepImport(_) => {
+            EXIT_KERNEL
+        }
         CadError::Io { .. } => EXIT_IO,
         CadError::SketchUnsatisfied(_) | CadError::Viewport(_) => EXIT_OTHER,
     }
@@ -137,7 +136,7 @@ pub(crate) fn exit_code(err: &CadError) -> u8 {
 fn error_kind(err: &CadError) -> &'static str {
     match err {
         CadError::Json(_) | CadError::InvalidParameter(_) => "model",
-        CadError::BooleanFailed | CadError::StepValidation(_) => "kernel",
+        CadError::BooleanFailed | CadError::StepValidation(_) | CadError::StepImport(_) => "kernel",
         CadError::Io { .. } => "io",
         CadError::SketchUnsatisfied(_) | CadError::Viewport(_) => "other",
     }

@@ -40,13 +40,14 @@ mcp_servers:
 
 Для других MCP-клиентов (Claude Desktop и т.п.) — тот же блок `command` + `args`.
 
-## Инструменты (20)
+## Инструменты (22)
 
 | Инструмент | Что делает |
 |---|---|
 | `new_part` | новая деталь в памяти (`name`, `path`) |
 | `open_part` | открыть `part.json` из песочницы |
 | `save_part` | атомарно сохранить (v2, с `id`/`name`) |
+| `import_step` | импортировать STEP из sandbox как готовое тело без истории (`path`, `name?`) |
 | `add_feature` | добавить фичу + сразу проверить, что тело строится (откат при ошибке) |
 | `update_feature` | изменить параметры фичи (merge patch, `type` менять нельзя), с проверкой и откатом |
 | `delete_feature` | удалить фичу (нельзя последнюю) |
@@ -66,8 +67,8 @@ mcp_servers:
 | `get_example` | JSON примера (опционально сразу открыть) |
 
 Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`,
-`revolve`, `hole`, `shell`, `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`,
-`linear_pattern`, `mirror` (15 типов).
+`revolve`, `step`, `hole`, `shell`, `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`,
+`linear_pattern`, `mirror` (16 типов).
 
 ## Пример сессии
 
