@@ -15,6 +15,7 @@
 //! - [`error`] — единый тип ошибок;
 //! - [`viewport`] — offscreen-рендер (feature `viewport`, wgpu/glam/PNG).
 
+pub mod atomic;
 pub mod boolean;
 pub mod check;
 pub mod error;

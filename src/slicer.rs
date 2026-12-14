@@ -270,17 +270,9 @@ pub fn save_config(config: &SlicerConfig) -> Result<(), SlicerError> {
     }
     let text = serde_json::to_string_pretty(config)
         .map_err(|err| SlicerError::BadInput(format!("slicer.json: {err}")))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|source| SlicerError::Io {
-        path: tmp.clone(),
+    crate::atomic::write_bytes(&path, text.as_bytes()).map_err(|source| SlicerError::Io {
+        path: path.clone(),
         source,
-    })?;
-    fs::rename(&tmp, &path).map_err(|source| {
-        let _ = fs::remove_file(&tmp);
-        SlicerError::Io {
-            path: path.clone(),
-            source,
-        }
     })
 }
 
@@ -667,12 +659,12 @@ fn read_orca_result_error(outdir: &Path) -> Option<String> {
 }
 
 fn copy_to_output(source: &Path, output: &Path) -> Result<(), SlicerError> {
-    let Some(file_name) = output.file_name() else {
+    if output.file_name().is_none() {
         return Err(SlicerError::BadInput(format!(
             "некорректный путь вывода: {}",
             output.display()
         )));
-    };
+    }
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -681,23 +673,18 @@ fn copy_to_output(source: &Path, output: &Path) -> Result<(), SlicerError> {
         path: parent.to_path_buf(),
         source: source_err,
     })?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
-    fs::copy(source, &tmp).map_err(|source_err| SlicerError::Io {
-        path: tmp.clone(),
+    let temp = crate::atomic::TempFile::create(output).map_err(|source_err| SlicerError::Io {
+        path: output.to_path_buf(),
         source: source_err,
     })?;
-    if let Err(source_err) = fs::rename(&tmp, output) {
-        let _ = fs::remove_file(&tmp);
-        return Err(SlicerError::Io {
-            path: output.to_path_buf(),
-            source: source_err,
-        });
-    }
-    Ok(())
+    fs::copy(source, temp.path()).map_err(|source_err| SlicerError::Io {
+        path: temp.path().to_path_buf(),
+        source: source_err,
+    })?;
+    temp.commit(output).map_err(|source_err| SlicerError::Io {
+        path: output.to_path_buf(),
+        source: source_err,
+    })
 }
 
 fn count_lines(path: &Path) -> Result<usize, SlicerError> {

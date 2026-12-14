@@ -118,3 +118,101 @@ fn export_creates_missing_parent_directories() {
     assert!(nested.join("cube.step").is_file());
     assert!(nested.join("cube.stl").is_file());
 }
+
+/// Имена временных файлов (`*.tmp-*`), оставшиеся в каталоге.
+fn temp_entries(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect()
+}
+
+#[test]
+fn export_step_failure_leaves_no_partial_or_temp() {
+    let dir = scratch_dir("step-fail");
+    let target = dir.join("blocked.step");
+    std::fs::create_dir(&target).expect("каталог-цель");
+
+    let err = export_step(&unit_cube(), &target)
+        .expect_err("rename поверх каталога должен вернуть ошибку");
+    assert!(
+        matches!(err, CadError::Io { .. }),
+        "неожиданная ошибка: {err:?}"
+    );
+    assert!(target.is_dir(), "цель не должна подменяться файлом");
+    assert!(
+        temp_entries(&dir).is_empty(),
+        "после ошибки остались temp: {:?}",
+        temp_entries(&dir)
+    );
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["blocked.step".to_string()]);
+}
+
+#[test]
+fn export_stl_failure_leaves_no_partial_or_temp() {
+    let dir = scratch_dir("stl-fail");
+    let target = dir.join("blocked.stl");
+    std::fs::create_dir(&target).expect("каталог-цель");
+
+    let err = export_stl(&unit_cube(), &target, 0.05)
+        .expect_err("rename поверх каталога должен вернуть ошибку");
+    assert!(
+        matches!(err, CadError::Io { .. }),
+        "неожиданная ошибка: {err:?}"
+    );
+    assert!(target.is_dir(), "цель не должна подменяться файлом");
+    assert!(
+        temp_entries(&dir).is_empty(),
+        "после ошибки остались temp: {:?}",
+        temp_entries(&dir)
+    );
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["blocked.stl".to_string()]);
+}
+
+#[test]
+fn export_stl_ascii_failure_leaves_no_partial_or_temp() {
+    let dir = scratch_dir("stl-ascii-fail");
+    let target = dir.join("blocked.stl");
+    std::fs::create_dir(&target).expect("каталог-цель");
+
+    let err = qubite_cad::io::export_stl_ascii(&unit_cube(), "cube", &target, 0.05)
+        .expect_err("rename поверх каталога должен вернуть ошибку");
+    assert!(
+        matches!(err, CadError::Io { .. }),
+        "неожиданная ошибка: {err:?}"
+    );
+    assert!(target.is_dir());
+    assert!(
+        temp_entries(&dir).is_empty(),
+        "после ошибки остались temp: {:?}",
+        temp_entries(&dir)
+    );
+}
+
+#[test]
+fn export_stl_error_keeps_existing_target_intact() {
+    let dir = scratch_dir("stl-keep");
+    let path = dir.join("cube.stl");
+    std::fs::write(&path, b"old").expect("записать старый файл");
+
+    let err = export_stl(&unit_cube(), &path, 0.0).expect_err("tolerance=0 должен отвергаться");
+    assert!(
+        matches!(err, CadError::InvalidParameter(_)),
+        "неожиданная ошибка: {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("прочитать цель"),
+        b"old",
+        "существующий файл не должен меняться при ошибке"
+    );
+    assert!(temp_entries(&dir).is_empty());
+}

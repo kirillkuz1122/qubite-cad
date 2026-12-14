@@ -1644,11 +1644,15 @@ fn tool_export_step(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let doc = server.store.get_mut(&part_id)?;
     let count = active_or_through(doc, through)?;
     ensure_evaluated(doc, count)?;
-    let doc = server.store.get_mut(&part_id)?;
+    let doc = server.store.get(&part_id)?;
     let solid = doc
         .solid()
         .ok_or_else(|| internal_error("тело не построено перед export_step"))?;
-    io::export_step(solid, &abs).map_err(|err| cad_error_tool(&err))?;
+    server
+        .sandbox
+        .write_with(&abs, &rel, overwrite, None, |tmp| {
+            io::export_step(solid, tmp).map_err(|err| cad_error_tool(&err))
+        })?;
     let bytes = file_size(&abs, &rel)?;
     let geometry = geometry_value(solid);
     Ok(json!({
@@ -1686,11 +1690,15 @@ fn tool_export_stl(server: &mut Server, obj: &Map<String, Value>) -> Result<Valu
     let doc = server.store.get_mut(&part_id)?;
     let count = active_or_through(doc, through)?;
     ensure_evaluated(doc, count)?;
-    let doc = server.store.get_mut(&part_id)?;
+    let doc = server.store.get(&part_id)?;
     let solid = doc
         .solid()
         .ok_or_else(|| internal_error("тело не построено перед export_stl"))?;
-    io::export_stl(solid, &abs, tolerance).map_err(|err| cad_error_tool(&err))?;
+    server
+        .sandbox
+        .write_with(&abs, &rel, overwrite, None, |tmp| {
+            io::export_stl(solid, tmp, tolerance).map_err(|err| cad_error_tool(&err))
+        })?;
     let bytes = file_size(&abs, &rel)?;
     let triangles = if bytes >= 84 { (bytes - 84) / 50 } else { 0 };
     let geometry = geometry_value(solid);
@@ -1746,9 +1754,12 @@ fn tool_export_3mf(server: &mut Server, obj: &Map<String, Value>) -> Result<Valu
         .solid()
         .ok_or_else(|| internal_error("тело не построено перед export_3mf"))?;
     let name = doc.part.name.clone();
-    let stats =
-        threemf::export_3mf_parts(solid, &name, &abs, tolerance, parts, spacing, place_on_bed)
-            .map_err(|err| cad_error_tool(&err))?;
+    let stats = server
+        .sandbox
+        .write_with(&abs, &rel, overwrite, None, |tmp| {
+            threemf::export_3mf_parts(solid, &name, tmp, tolerance, parts, spacing, place_on_bed)
+                .map_err(|err| cad_error_tool(&err))
+        })?;
     let geometry = geometry_value(solid);
     Ok(json!({
         "format": "3mf",

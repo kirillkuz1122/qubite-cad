@@ -143,3 +143,103 @@ fn export_stl_with_explicit_format() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parallel_feature_add_keeps_both_features() {
+    let dir = temp_dir("parallel");
+    let src = project_path("examples/parts/cube.json");
+    let path = dir.join("cube.json");
+    fs::copy(&src, &path).expect("скопировать cube.json");
+    let p = as_arg(&path);
+
+    // Два процесса одновременно читают и мутируют один part.json. Lock-файл
+    // сериализует read-modify-write, поэтому обе фичи должны сохраниться.
+    let first = Command::new(BIN)
+        .args([
+            "feature",
+            "add",
+            p,
+            "--type",
+            "box",
+            "--mode",
+            "cut",
+            "--name",
+            "extra-one",
+            "--param",
+            "size_x=4",
+            "--param",
+            "size_y=4",
+            "--param",
+            "size_z=4",
+            "--param",
+            "at_x=5",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("запустить первый qc feature add");
+    let second = Command::new(BIN)
+        .args([
+            "feature",
+            "add",
+            p,
+            "--type",
+            "cylinder",
+            "--mode",
+            "cut",
+            "--name",
+            "extra-two",
+            "--param",
+            "radius=2",
+            "--param",
+            "height=30",
+            "--param",
+            "at_x=-5",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("запустить второй qc feature add");
+
+    let out1 = first.wait_with_output().expect("дождаться первого");
+    let out2 = second.wait_with_output().expect("дождаться второго");
+    assert_exit(&out1, 0);
+    assert_exit(&out2, 0);
+
+    let text = fs::read_to_string(&path).expect("прочитать part.json");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("part.json — валидный JSON");
+    let features = value["features"].as_array().expect("features — массив");
+    assert_eq!(
+        features.len(),
+        3,
+        "обе параллельные фичи должны сохраниться: {text}"
+    );
+    let names: Vec<&str> = features
+        .iter()
+        .filter_map(|feature| feature["name"].as_str())
+        .collect();
+    assert!(names.contains(&"body"), "исходная фича потеряна: {names:?}");
+    assert!(
+        names.contains(&"extra-one"),
+        "потеряна extra-one: {names:?}"
+    );
+    assert!(
+        names.contains(&"extra-two"),
+        "потеряна extra-two: {names:?}"
+    );
+
+    // После мутаций не должно оставаться lock/temp файлов.
+    let mut entries: Vec<String> = fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["cube.json".to_string()],
+        "остались служебные файлы: {entries:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

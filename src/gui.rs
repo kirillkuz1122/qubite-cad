@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use cadrum::Solid;
 use eframe::egui;
 
+use crate::atomic;
 use crate::error::CadError;
 use crate::history::{self, HistoryCommand};
 use crate::io;
@@ -965,7 +966,8 @@ impl QcApp {
     }
 
     /// Сохраняет текущую деталь в JSON (через [`Part::to_json`]).
-    /// Родительские директории создаются автоматически.
+    /// Родительские директории создаются автоматически. Запись атомарная:
+    /// уникальный temp рядом с целью, `fsync` и `rename`.
     ///
     /// # Errors
     /// [`CadError::InvalidParameter`], если деталь не загружена;
@@ -985,7 +987,7 @@ impl QcApp {
                 source,
             })?;
         }
-        std::fs::write(path, json).map_err(|source| CadError::Io {
+        atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
         })

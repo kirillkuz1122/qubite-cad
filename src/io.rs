@@ -11,6 +11,7 @@ use std::path::Path;
 
 use cadrum::{Solid, Step, Tessellation};
 
+use crate::atomic;
 use crate::error::CadError;
 
 /// Треугольная сетка в мм: позиции вершин и индексы (по три на треугольник).
@@ -43,26 +44,28 @@ impl TriMesh {
 /// Файл пишется через `Solid::write_step`, после чего **читается обратно**
 /// (`Solid::read_step`): если разбор не удался или не дал ни одного тела,
 /// возвращается [`CadError::StepValidation`]. Родительские директории
-/// создаются автоматически.
+/// создаются автоматически. Запись атомарная: всё пишется во временный
+/// файл рядом с целью и публикуется `rename` — при ошибке целевой файл не
+/// остаётся частичным, temp удаляется.
 ///
 /// # Errors
 /// - [`CadError::Io`] — ошибка файловой системы;
 /// - [`CadError::StepValidation`] — записанный STEP не прошёл обратный разбор.
 pub fn export_step(solid: &Solid, path: &Path) -> Result<(), CadError> {
     ensure_parent_dir(path)?;
+    let mut temp = atomic::TempFile::create(path).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Solid::write_step(std::slice::from_ref(solid), &mut temp, Step::default())
+        .map_err(|err| map_write_error(err, path))?;
+    temp.flush().map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
-    {
-        let mut file = create_file(path)?;
-        Solid::write_step(std::slice::from_ref(solid), &mut file, Step::default())
-            .map_err(|err| map_write_error(err, path))?;
-        file.flush().map_err(|source| CadError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    }
-
-    // Валидация: файл должен читаться обратно как STEP и содержать тело.
-    let mut reader = fs::File::open(path).map_err(|source| CadError::Io {
+    // Валидация: temp должен читаться обратно как STEP и содержать тело.
+    let mut reader = fs::File::open(temp.path()).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -74,7 +77,10 @@ pub fn export_step(solid: &Solid, path: &Path) -> Result<(), CadError> {
         ));
     }
 
-    Ok(())
+    temp.commit(path).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Экспортирует тело в бинарный STL, триангулируя его с допуском `tolerance`.
@@ -141,12 +147,7 @@ pub fn export_stl_named(
     }
 
     ensure_parent_dir(path)?;
-    let mut file = create_file(path)?;
-    file.write_all(&buffer).map_err(|source| CadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    file.flush().map_err(|source| CadError::Io {
+    atomic::write_bytes(path, &buffer).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })
@@ -168,8 +169,11 @@ pub fn export_stl_ascii(
     let mesh = tessellate_mesh(solid, tolerance)?;
 
     ensure_parent_dir(path)?;
-    let mut file = create_file(path)?;
-    writeln!(file, "solid {}", sanitize_solid_name(name)).map_err(|source| CadError::Io {
+    let mut temp = atomic::TempFile::create(path).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    writeln!(temp, "solid {}", sanitize_solid_name(name)).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -179,7 +183,7 @@ pub fn export_stl_ascii(
         let v2 = mesh.positions[triangle[2] as usize];
         let normal = triangle_normal(v0, v1, v2);
         writeln!(
-            file,
+            temp,
             "  facet normal {:.6} {:.6} {:.6}",
             normal[0], normal[1], normal[2]
         )
@@ -187,32 +191,32 @@ pub fn export_stl_ascii(
             path: path.to_path_buf(),
             source,
         })?;
-        writeln!(file, "    outer loop").map_err(|source| CadError::Io {
+        writeln!(temp, "    outer loop").map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
         })?;
         for v in [v0, v1, v2] {
-            writeln!(file, "      vertex {:.6} {:.6} {:.6}", v[0], v[1], v[2]).map_err(
+            writeln!(temp, "      vertex {:.6} {:.6} {:.6}", v[0], v[1], v[2]).map_err(
                 |source| CadError::Io {
                     path: path.to_path_buf(),
                     source,
                 },
             )?;
         }
-        writeln!(file, "    endloop").map_err(|source| CadError::Io {
+        writeln!(temp, "    endloop").map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        writeln!(file, "  endfacet").map_err(|source| CadError::Io {
+        writeln!(temp, "  endfacet").map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
         })?;
     }
-    writeln!(file, "endsolid {}", sanitize_solid_name(name)).map_err(|source| CadError::Io {
+    writeln!(temp, "endsolid {}", sanitize_solid_name(name)).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    file.flush().map_err(|source| CadError::Io {
+    temp.commit(path).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })
@@ -302,12 +306,4 @@ fn ensure_parent_dir(path: &Path) -> Result<(), CadError> {
         })?;
     }
     Ok(())
-}
-
-/// Создаёт (перезаписывает) файл, маппя ошибки в [`CadError::Io`].
-fn create_file(path: &Path) -> Result<fs::File, CadError> {
-    fs::File::create(path).map_err(|source| CadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
 }

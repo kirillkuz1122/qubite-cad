@@ -30,6 +30,7 @@ use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+use crate::atomic;
 use crate::error::CadError;
 
 /// Формат цветового таргета: 8 бит на канал, sRGB (байты в буфере — уже
@@ -884,24 +885,28 @@ impl OffscreenRenderer {
                 source,
             })?;
         }
-        let file = fs::File::create(path).map_err(|source| CadError::Io {
+        let mut temp = atomic::TempFile::create(path).map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-
-        let mut encoder = png::Encoder::new(BufWriter::new(file), self.width, self.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|err| CadError::Viewport(format!("png header: {err}")))?;
-        writer
-            .write_image_data(&pixels)
-            .map_err(|err| CadError::Viewport(format!("png data: {err}")))?;
-        writer
-            .finish()
-            .map_err(|err| CadError::Viewport(format!("png finish: {err}")))?;
-        Ok(())
+        {
+            let mut encoder = png::Encoder::new(BufWriter::new(&mut temp), self.width, self.height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|err| CadError::Viewport(format!("png header: {err}")))?;
+            writer
+                .write_image_data(&pixels)
+                .map_err(|err| CadError::Viewport(format!("png data: {err}")))?;
+            writer
+                .finish()
+                .map_err(|err| CadError::Viewport(format!("png finish: {err}")))?;
+        }
+        temp.commit(path).map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     /// Размер кадра в пикселях.

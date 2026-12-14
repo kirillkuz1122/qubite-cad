@@ -1121,3 +1121,113 @@ fn mcp_rejects_oversized_stdin_line_without_oom() {
     client.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mcp_save_and_export_atomic_without_temp_leftovers() {
+    let root = scratch_dir("atomic-files");
+    let mut client = Client::spawn(&root);
+    let init = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "qc-mcp-test", "version": "0.1" },
+        }),
+    );
+    assert!(init["result"].is_object(), "initialize: {init}");
+    client.notify("notifications/initialized", json!({}));
+
+    let opened = client.call("get_example", json!({ "name": "cube", "open": true }));
+    assert_eq!(opened["isError"], false, "get_example: {opened}");
+    let part_id = structured(&opened)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    // save_part создаёт валидный part.json внутри sandbox.
+    let saved = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "path": "out/part.json" }),
+    );
+    assert_eq!(saved["isError"], false, "save_part: {saved}");
+    let part_path = root.join("out").join("part.json");
+    let part_text = std::fs::read_to_string(&part_path).expect("part.json создан");
+    let parsed: Value = serde_json::from_str(&part_text).expect("part.json — валидный JSON");
+    assert_eq!(
+        parsed["features"].as_array().map(|features| features.len()),
+        Some(1)
+    );
+
+    // export_step: первый вызов пишет атомарно, повторный с overwrite:false
+    // отклоняется и не трогает существующий файл.
+    let step = client.call(
+        "export_step",
+        json!({ "part_id": part_id, "path": "out/cube.step" }),
+    );
+    assert_eq!(step["isError"], false, "export_step: {step}");
+    let step_path = root.join("out").join("cube.step");
+    let step_before = std::fs::read(&step_path).expect("step создан");
+    assert!(step_before.starts_with(b"ISO-10303-21;"));
+
+    let step_again = client.call(
+        "export_step",
+        json!({ "part_id": part_id, "path": "out/cube.step" }),
+    );
+    assert_eq!(
+        step_again["isError"], true,
+        "повторный экспорт без overwrite: {step_again}"
+    );
+    assert_eq!(structured(&step_again)["error"]["code"], "E_STATE");
+    assert_eq!(
+        std::fs::read(&step_path).expect("прочитать step"),
+        step_before,
+        "существующий STEP не должен меняться"
+    );
+
+    let stl = client.call(
+        "export_stl",
+        json!({ "part_id": part_id, "path": "out/cube.stl", "tolerance_mm": 0.1 }),
+    );
+    assert_eq!(stl["isError"], false, "export_stl: {stl}");
+    let stl_path = root.join("out").join("cube.stl");
+    let stl_before = std::fs::read(&stl_path).expect("stl создан");
+    assert!(stl_before.len() > 84);
+
+    let stl_again = client.call(
+        "export_stl",
+        json!({ "part_id": part_id, "path": "out/cube.stl", "tolerance_mm": 0.1 }),
+    );
+    assert_eq!(
+        stl_again["isError"], true,
+        "повторный экспорт без overwrite: {stl_again}"
+    );
+    assert_eq!(structured(&stl_again)["error"]["code"], "E_STATE");
+    assert_eq!(
+        std::fs::read(&stl_path).expect("прочитать stl"),
+        stl_before,
+        "существующий STL не должен меняться"
+    );
+
+    // Ни в одном каталоге sandbox не осталось temp-файлов.
+    fn collect_temp(dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let entry = entry.expect("entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if path.is_dir() {
+                collect_temp(&path, out);
+            } else if name.contains(".tmp") {
+                out.push(path.display().to_string());
+            }
+        }
+    }
+    let mut leftovers = Vec::new();
+    collect_temp(&root, &mut leftovers);
+    assert!(leftovers.is_empty(), "остались temp-файлы: {leftovers:?}");
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

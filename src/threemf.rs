@@ -16,11 +16,11 @@
 //! каждого треугольника разворачивается, чтобы нормаль смотрела наружу.
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use cadrum::Solid;
 
+use crate::atomic;
 use crate::error::CadError;
 use crate::io::tessellate_mesh;
 
@@ -114,22 +114,7 @@ pub fn export_3mf_parts(
     let archive = build_zip(&entries);
 
     ensure_parent_dir(path)?;
-    let tmp = tmp_path(path)?;
-    {
-        let mut file = fs::File::create(&tmp).map_err(|source| CadError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        file.write_all(&archive).map_err(|source| CadError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        file.flush().map_err(|source| CadError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-    }
-    fs::rename(&tmp, path).map_err(|source| CadError::Io {
+    atomic::write_bytes(path, &archive).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -460,22 +445,7 @@ pub fn export_3mf_meshes(
     let archive = build_zip(&entries);
 
     ensure_parent_dir(path)?;
-    let tmp = tmp_path(path)?;
-    {
-        let mut file = fs::File::create(&tmp).map_err(|source| CadError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        file.write_all(&archive).map_err(|source| CadError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        file.flush().map_err(|source| CadError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-    }
-    fs::rename(&tmp, path).map_err(|source| CadError::Io {
+    atomic::write_bytes(path, &archive).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -766,19 +736,6 @@ fn ensure_parent_dir(path: &Path) -> Result<(), CadError> {
         })?;
     }
     Ok(())
-}
-
-/// Путь временного файла `<filename>.tmp` рядом с `path` для атомарной записи.
-fn tmp_path(path: &Path) -> Result<std::path::PathBuf, CadError> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| CadError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"),
-        })?
-        .to_string_lossy()
-        .into_owned();
-    Ok(path.with_file_name(format!("{file_name}.tmp")))
 }
 
 #[cfg(test)]
