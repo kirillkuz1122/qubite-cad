@@ -58,9 +58,9 @@ pub struct FeatureAddArgs {
     #[arg(value_name = "PART.json")]
     pub part: PathBuf,
 
-    /// Тип фичи: box, cylinder, sphere, cone, extrude, revolve, fillet_all,
-    /// chamfer_all, hole, shell, fillet_edges, chamfer_edges, linear_pattern,
-    /// mirror; для step/sketch_extrude используйте --feature-json.
+    /// Тип фичи: box, cylinder, sphere, cone, extrude, revolve, loft, sweep,
+    /// coil, fillet_all, chamfer_all, hole, shell, fillet_edges, chamfer_edges,
+    /// linear_pattern, mirror; для step/sketch_extrude используйте --feature-json.
     #[arg(long = "type", value_name = "TYPE")]
     pub kind_type: Option<String>,
 

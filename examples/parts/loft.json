@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "loft",
+  "units": "mm",
+  "features": [
+    {
+      "type": "loft",
+      "mode": "add",
+      "name": "body",
+      "ruled": false,
+      "sections": [
+        { "profile": { "type": "circle", "radius": 20 }, "at": [0, 0, 0] },
+        { "profile": { "type": "circle", "radius": 20 }, "at": [0, 0, 30] }
+      ]
+    }
+  ]
+}

@@ -3,6 +3,12 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Продвинутая геометрия (волна 5):** фичи `loft` (тело по сечениям, `ruled`, анти-twist для polygon-секций), `sweep` (профиль по траектории `polyline`/`helix`/`spline`, скругление углов `corner_radius`, ориентация `frame`: `auto`/`fixed`/`torsion`/`up`) и `coil` (пружина: `radius`, `wire_radius`, `pitch`, `turns`, `at`, `axis`, `handedness`). Валидация параметров (`InvalidParameter`), объёмы совпадают с аналитикой; `loft`/`sweep`/`coil` доступны в CLI и MCP. Резкие изломы polyline без `corner_radius` отклоняются (OCCT строит их с самопересечением).
+- Примеры `examples/parts/{loft,sweep_u,coil}.json`; тесты `tests/advanced.rs` (объёмы, ошибки, анти-twist, STEP round-trip, JSON round-trip) и MCP-сценарий.
+
 ## [0.5.0] — 2026-12-14
 
 ### Added

@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
-use cadrum::{DVec3, Edge, Solid};
+use cadrum::{Boundary, DVec3, Edge, Frame, Solid};
 
 use crate::boolean;
 use crate::error::CadError;
@@ -134,6 +134,127 @@ fn default_pattern_count() -> u32 {
 
 fn default_mirror_plane() -> String {
     "yz".to_string()
+}
+
+fn default_up_axis() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+/// Ось мировой системы координат для спирали [`FeatureKind::Coil`] и
+/// helix-траектории [`PathSpec::Helix`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Axis {
+    /// Ось X.
+    X,
+    /// Ось Y.
+    Y,
+    /// Ось Z (по умолчанию).
+    #[default]
+    Z,
+}
+
+impl Axis {
+    /// Единичный вектор оси.
+    pub fn vector(self) -> DVec3 {
+        match self {
+            Axis::X => DVec3::X,
+            Axis::Y => DVec3::Y,
+            Axis::Z => DVec3::Z,
+        }
+    }
+
+    /// Единичный вектор, перпендикулярный оси (начальное направление
+    /// спирали `x_ref`).
+    fn x_ref(self) -> DVec3 {
+        match self {
+            Axis::X => DVec3::Y,
+            Axis::Y => DVec3::Z,
+            Axis::Z => DVec3::X,
+        }
+    }
+}
+
+/// Направление навивки спирали или helix-траектории.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Handedness {
+    /// Правая спираль (по умолчанию).
+    #[default]
+    Right,
+    /// Левая спираль.
+    Left,
+}
+
+/// Секция [`FeatureKind::Loft`]: 2D-профиль в плоскости `z = at[2]` с
+/// центром в `(at[0], at[1])`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoftSection {
+    /// Контур сечения (`circle` или `polygon`).
+    pub profile: Profile,
+    /// Положение плоскости сечения; используется только `at[2]` (плоскость
+    /// `z = at[2]`, профиль центрирован в начале координат).
+    #[serde(default)]
+    pub at: [f64; 3],
+}
+
+/// Траектория для [`FeatureKind::Sweep`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PathSpec {
+    /// Ломаная в 3D; углы при `corner_radius > 0` скругляются дугами.
+    Polyline {
+        /// Точки траектории в мировых координатах, мм (≥ 2).
+        points: Vec<[f64; 3]>,
+        /// Радиус скругления внутренних углов, мм; `None` или `0` — резкие углы.
+        #[serde(default)]
+        corner_radius: Option<f64>,
+    },
+    /// Винтовая линия вокруг оси `axis` с началом в `at`.
+    Helix {
+        /// Радиус спирали, мм (> 0).
+        radius: f64,
+        /// Шаг спирали, мм (> 0).
+        pitch: f64,
+        /// Высота спирали, мм (> 0).
+        height: f64,
+        /// Начало спирали.
+        #[serde(default)]
+        at: [f64; 3],
+        /// Ось спирали (по умолчанию Z).
+        #[serde(default)]
+        axis: Axis,
+        /// Направление навивки.
+        #[serde(default)]
+        handedness: Handedness,
+    },
+    /// Гладкая B-spline через точки.
+    Spline {
+        /// Точки интерполяции, мм (≥ 2; для `closed` — ≥ 3).
+        points: Vec<[f64; 3]>,
+        /// Замкнутая периодическая кривая.
+        #[serde(default)]
+        closed: bool,
+    },
+}
+
+/// Ориентация профиля вдоль траектории [`FeatureKind::Sweep`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FrameSpec {
+    /// Авто: `up` по нормали плоскости для плоской траектории, иначе
+    /// `torsion` (для спирали — `up` по оси).
+    Auto,
+    /// Профиль переносится без поворота (прямые траектории).
+    Fixed,
+    /// Профиль следует главной нормали кривой (винтовые, пространственные).
+    Torsion,
+    /// Профиль сохраняет заданное направление как бинормаль.
+    Up {
+        /// Направление «вверх» (ненулевой вектор).
+        #[serde(default = "default_up_axis")]
+        axis: [f64; 3],
+    },
 }
 
 /// Селектор рёбер тела для фич [`FeatureKind::FilletEdges`] и
@@ -402,6 +523,70 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: Mode,
     },
+    /// Тело по сечениям (loft): гладкая или линейчатая поверхность через
+    /// последовательность замкнутых контуров в плоскостях `z = at[2]`.
+    ///
+    /// Нужно не меньше двух секций. Для полигональных секций число точек
+    /// должно совпадать; стартовая вершина циклически сдвигается для
+    /// минимальной суммы квадратов расстояний (анти-twist). `ruled = false` —
+    /// гладкая C² B-spline через все секции, `ruled = true` — линейчатые панели
+    /// между соседними секциями. `Profile::Plate` не поддержан (нужен один
+    /// замкнутый контур).
+    Loft {
+        /// Сечения в порядке обхода.
+        sections: Vec<LoftSection>,
+        /// Линейчатая поверхность (`true`) или гладкая интерполяция (`false`).
+        #[serde(default)]
+        ruled: bool,
+        /// Режим применения.
+        #[serde(default)]
+        mode: Mode,
+    },
+    /// Профиль, протянутый вдоль траектории (sweep).
+    ///
+    /// Профиль строится в локальной плоскости `XY` (`+Z` — касательная на
+    /// старте) и переносится в начало траектории. `plate` не поддержан (нужен
+    /// один замкнутый контур).
+    Sweep {
+        /// Контур профиля (`circle` или `polygon`).
+        profile: Profile,
+        /// Траектория (`polyline`, `helix`, `spline`).
+        path: PathSpec,
+        /// Ориентация профиля вдоль пути; `None` — авто.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<FrameSpec>,
+        /// Режим применения.
+        #[serde(default)]
+        mode: Mode,
+    },
+    /// Пружина (coil): круглый профиль `wire_radius` по винтовой линии
+    /// радиуса `radius` с шагом `pitch` на `turns` витков.
+    ///
+    /// `height = pitch * turns`; ось `axis`, навивка `handedness`, начало
+    /// спирали в `at`. `pitch < 2 * wire_radius` отвергается: витки
+    /// самопересекаются.
+    Coil {
+        /// Радиус спирали по оси провода, мм (> 0).
+        radius: f64,
+        /// Радиус провода (профиля), мм (> 0).
+        wire_radius: f64,
+        /// Шаг витка, мм (> 0, не меньше `2 * wire_radius`).
+        pitch: f64,
+        /// Число витков (> 0).
+        turns: f64,
+        /// Начало спирали.
+        #[serde(default)]
+        at: [f64; 3],
+        /// Ось спирали (по умолчанию Z).
+        #[serde(default)]
+        axis: Axis,
+        /// Направление навивки.
+        #[serde(default)]
+        handedness: Handedness,
+        /// Режим применения.
+        #[serde(default)]
+        mode: Mode,
+    },
     /// Импортированное STEP-тело (без истории).
     ///
     /// `path` — путь к STEP-файлу относительно каталога `part.json` (для
@@ -536,6 +721,9 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } => "extrude",
             FeatureKind::SketchExtrude { .. } => "sketch_extrude",
             FeatureKind::Revolve { .. } => "revolve",
+            FeatureKind::Loft { .. } => "loft",
+            FeatureKind::Sweep { .. } => "sweep",
+            FeatureKind::Coil { .. } => "coil",
             FeatureKind::Step { .. } => "step",
             FeatureKind::FilletAll { .. } => "fillet_all",
             FeatureKind::ChamferAll { .. } => "chamfer_all",
@@ -558,6 +746,9 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } => "Extrude",
             FeatureKind::SketchExtrude { .. } => "SketchExtrude",
             FeatureKind::Revolve { .. } => "Revolve",
+            FeatureKind::Loft { .. } => "Loft",
+            FeatureKind::Sweep { .. } => "Sweep",
+            FeatureKind::Coil { .. } => "Coil",
             FeatureKind::Step { .. } => "Step",
             FeatureKind::FilletAll { .. } => "Fillet",
             FeatureKind::ChamferAll { .. } => "Chamfer",
@@ -593,6 +784,9 @@ impl FeatureKind {
             | FeatureKind::Extrude { mode, .. }
             | FeatureKind::SketchExtrude { mode, .. }
             | FeatureKind::Revolve { mode, .. }
+            | FeatureKind::Loft { mode, .. }
+            | FeatureKind::Sweep { mode, .. }
+            | FeatureKind::Coil { mode, .. }
             | FeatureKind::Step { mode, .. }
             | FeatureKind::Hole { mode, .. } => *mode,
             _ => return None,
@@ -727,6 +921,33 @@ impl Feature {
                     set_at(at, &key, value)
                 }
             }
+            FeatureKind::Loft { .. } | FeatureKind::Sweep { .. } => false,
+            FeatureKind::Coil {
+                radius,
+                wire_radius,
+                pitch,
+                turns,
+                at,
+                ..
+            } => match key.as_str() {
+                "radius" | "r" => {
+                    *radius = value;
+                    true
+                }
+                "wire_radius" | "wire" | "wr" => {
+                    *wire_radius = value;
+                    true
+                }
+                "pitch" | "p" => {
+                    *pitch = value;
+                    true
+                }
+                "turns" | "t" => {
+                    *turns = value;
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
             FeatureKind::Step { at, scale, .. } => match key.as_str() {
                 "scale" => {
                     *scale = Some(value);
@@ -848,6 +1069,9 @@ impl Feature {
             | FeatureKind::Extrude { mode: current, .. }
             | FeatureKind::SketchExtrude { mode: current, .. }
             | FeatureKind::Revolve { mode: current, .. }
+            | FeatureKind::Loft { mode: current, .. }
+            | FeatureKind::Sweep { mode: current, .. }
+            | FeatureKind::Coil { mode: current, .. }
             | FeatureKind::Step { mode: current, .. }
             | FeatureKind::Hole { mode: current, .. } => *current = mode,
             FeatureKind::FilletAll { .. }
@@ -1454,6 +1678,10 @@ fn resolve_feature_value_in_place(
         "offset",
         "depth",
         "scale",
+        "wire_radius",
+        "pitch",
+        "turns",
+        "corner_radius",
     ] {
         if let Some(value) = obj.get_mut(key)
             && !value.is_null()
@@ -1464,11 +1692,52 @@ fn resolve_feature_value_in_place(
     if let Some(profile) = obj.get_mut("profile") {
         resolve_profile_in_place(profile, env, &format!("{base}.profile"))?;
     }
+    if let Some(sections) = obj.get_mut("sections").and_then(Value::as_array_mut) {
+        for (index, section) in sections.iter_mut().enumerate() {
+            let Some(section_obj) = section.as_object_mut() else {
+                continue;
+            };
+            let section_base = format!("{base}.sections[{index}]");
+            if let Some(at) = section_obj.get_mut("at") {
+                resolve_numeric_array(at, env, &format!("{section_base}.at"))?;
+            }
+            if let Some(profile) = section_obj.get_mut("profile") {
+                resolve_profile_in_place(profile, env, &format!("{section_base}.profile"))?;
+            }
+        }
+    }
+    if let Some(path) = obj.get_mut("path") {
+        resolve_path_in_place(path, env, &format!("{base}.path"))?;
+    }
     if let Some(sketch) = obj.get_mut("sketch") {
         resolve_sketch_in_place(sketch, env, &format!("{base}.sketch"))?;
     }
     if let Some(edges) = obj.get_mut("edges") {
         resolve_edges_selector_in_place(edges, env, &format!("{base}.edges"))?;
+    }
+    Ok(())
+}
+
+fn resolve_path_in_place(
+    path: &mut Value,
+    env: &BTreeMap<String, f64>,
+    base: &str,
+) -> Result<(), CadError> {
+    let Some(obj) = path.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(points) = obj.get_mut("points") {
+        resolve_points_in_place(points, env, &format!("{base}.points"))?;
+    }
+    if let Some(at) = obj.get_mut("at") {
+        resolve_numeric_array(at, env, &format!("{base}.at"))?;
+    }
+    for key in ["radius", "pitch", "height", "corner_radius"] {
+        if let Some(value) = obj.get_mut(key)
+            && !value.is_null()
+        {
+            resolve_scalar_expr(value, env, &format!("{base}.{key}"))?;
+        }
     }
     Ok(())
 }
@@ -1952,6 +2221,25 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
             }
             Ok(())
         }
+        FeatureKind::Revolve { .. } => {
+            let _ = build_feature(kind, None)?;
+            Ok(())
+        }
+        FeatureKind::Loft { sections, .. } => validate_loft(sections),
+        FeatureKind::Sweep {
+            profile,
+            path,
+            frame,
+            ..
+        } => validate_sweep(profile, path, frame.as_ref()),
+        FeatureKind::Coil {
+            radius,
+            wire_radius,
+            pitch,
+            turns,
+            at,
+            ..
+        } => validate_coil(*radius, *wire_radius, *pitch, *turns, *at),
         FeatureKind::Step {
             path, at, scale, ..
         } => {
@@ -2022,6 +2310,650 @@ fn positive(name: &str, value: f64) -> Result<f64, CadError> {
     Ok(value)
 }
 
+/// Проверяет, что профиль — один замкнутый контур (`circle`/`polygon`),
+/// пригодный для loft/sweep.
+fn validate_single_contour_profile(
+    profile: &Profile,
+    name: &str,
+    feature: &str,
+) -> Result<(), CadError> {
+    match profile {
+        Profile::Circle { radius } => {
+            positive(&format!("{name}.radius"), *radius)?;
+            Ok(())
+        }
+        Profile::Polygon { points } => validate_polygon(&format!("{name}.points"), points),
+        Profile::Plate { .. } => Err(CadError::InvalidParameter(format!(
+            "{feature}: profile plate (внешний контур с отверстиями) не поддержан — нужен \
+             один замкнутый контур (circle или polygon)"
+        ))),
+    }
+}
+
+/// Проверяет координаты точки на конечность.
+fn finite_point(name: &str, point: [f64; 3]) -> Result<(), CadError> {
+    for (axis, value) in ["x", "y", "z"].iter().zip(point.iter()) {
+        if !value.is_finite() {
+            return Err(CadError::InvalidParameter(format!(
+                "{name}.{axis}: координата должна быть конечным числом, получено {value}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ==================== Loft ====================
+
+/// Структурная валидация [`FeatureKind::Loft`].
+fn validate_loft(sections: &[LoftSection]) -> Result<(), CadError> {
+    if sections.len() < 2 {
+        return Err(CadError::InvalidParameter(format!(
+            "sections: для loft нужно не меньше 2 сечений, получено {}",
+            sections.len()
+        )));
+    }
+    let mut polygon_count: Option<(usize, usize)> = None;
+    for (index, section) in sections.iter().enumerate() {
+        finite_point(&format!("sections[{index}].at"), section.at)?;
+        validate_single_contour_profile(
+            &section.profile,
+            &format!("sections[{index}].profile"),
+            "loft",
+        )?;
+        if let Profile::Polygon { points } = &section.profile {
+            match polygon_count {
+                Some((first, count)) if count != points.len() => {
+                    return Err(CadError::InvalidParameter(format!(
+                        "sections[{index}].profile.points: у polygon-секций должно быть \
+                         одинаковое число точек (в sections[{first}] их {count}, здесь {})",
+                        points.len()
+                    )));
+                }
+                None => polygon_count = Some((index, points.len())),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Циклический сдвиг вершин `current`, минимизирующий сумму квадратов
+/// расстояний до `prev` (анти-twist loft по полигональным секциям).
+fn best_cyclic_shift(prev: &[[f64; 2]], current: &[[f64; 2]]) -> usize {
+    let n = prev.len();
+    if n == 0 || n != current.len() {
+        return 0;
+    }
+    let mut best_shift = 0;
+    let mut best_cost = f64::INFINITY;
+    for shift in 0..n {
+        let mut cost = 0.0;
+        for i in 0..n {
+            let a = prev[i];
+            let b = current[(i + shift) % n];
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            cost += dx * dx + dy * dy;
+        }
+        if cost < best_cost - 1e-12 {
+            best_cost = cost;
+            best_shift = shift;
+        }
+    }
+    best_shift
+}
+
+/// Строит тело по сечениям [`FeatureKind::Loft`].
+fn build_loft(sections: &[LoftSection], ruled: bool) -> Result<Solid, CadError> {
+    validate_loft(sections)?;
+    let mut built: Vec<Vec<Edge>> = Vec::with_capacity(sections.len());
+    let mut previous_polygon: Option<Vec<[f64; 2]>> = None;
+    for section in sections {
+        let z = section.at[2];
+        match &section.profile {
+            Profile::Circle { radius } => {
+                let radius = positive("sections[].profile.radius", *radius)?;
+                let circle = Edge::circle(radius, DVec3::Z).map_err(|_| CadError::BooleanFailed)?;
+                built.push(vec![circle.translate(DVec3::new(0.0, 0.0, z))]);
+                previous_polygon = None;
+            }
+            Profile::Polygon { points } => {
+                let mut shifted = points.clone();
+                if let Some(previous) = &previous_polygon {
+                    let shift = best_cyclic_shift(previous, &shifted);
+                    if shift != 0 {
+                        shifted.rotate_left(shift);
+                    }
+                }
+                let edges = raw_polygon_edges(&shifted, z)?;
+                built.push(edges);
+                previous_polygon = Some(shifted);
+            }
+            Profile::Plate { .. } => unreachable!("plate rejected by validate_loft"),
+        }
+    }
+    Solid::loft(built.iter().map(Vec::as_slice), ruled).map_err(|_| CadError::BooleanFailed)
+}
+
+// ==================== Sweep ====================
+
+/// Проверяет траекторию [`PathSpec`].
+fn validate_path(path: &PathSpec) -> Result<(), CadError> {
+    match path {
+        PathSpec::Polyline {
+            points,
+            corner_radius,
+        } => {
+            if points.len() < 2 {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.points: для polyline нужно не меньше 2 точек, получено {}",
+                    points.len()
+                )));
+            }
+            for (index, point) in points.iter().enumerate() {
+                finite_point(&format!("path.points[{index}]"), *point)?;
+            }
+            for (index, pair) in points.windows(2).enumerate() {
+                let dx = pair[1][0] - pair[0][0];
+                let dy = pair[1][1] - pair[0][1];
+                let dz = pair[1][2] - pair[0][2];
+                if (dx * dx + dy * dy + dz * dz).sqrt() <= 1e-12 {
+                    return Err(CadError::InvalidParameter(format!(
+                        "path.points: звено {index} имеет нулевую длину (точки {index} и {})",
+                        index + 1
+                    )));
+                }
+            }
+            if let Some(radius) = corner_radius
+                && (!radius.is_finite() || *radius < 0.0)
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.corner_radius: ожидается неотрицательное конечное число, получено {radius}"
+                )));
+            }
+            // Резкий излом ломаной MakePipeShell строит с самопересечением
+            // (неверный объём), поэтому без corner_radius допускаем только
+            // прямую линию.
+            if corner_radius.unwrap_or(0.0) == 0.0 {
+                for (index, pair) in points.windows(2).enumerate() {
+                    let next = points.get(index + 2);
+                    let Some(next) = next else {
+                        break;
+                    };
+                    let a = DVec3::from_array(pair[1]) - DVec3::from_array(pair[0]);
+                    let b = DVec3::from_array(*next) - DVec3::from_array(pair[1]);
+                    if let (Some(a), Some(b)) = (a.try_normalize(), b.try_normalize())
+                        && a.cross(b).length() > 1e-9
+                    {
+                        return Err(CadError::InvalidParameter(format!(
+                            "path.corner_radius: у polyline излом в точке {} — задайте \
+                             corner_radius > 0 (резкие изломы не поддержаны)",
+                            index + 1
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        PathSpec::Helix {
+            radius,
+            pitch,
+            height,
+            at,
+            ..
+        } => {
+            positive("path.radius", *radius)?;
+            positive("path.pitch", *pitch)?;
+            positive("path.height", *height)?;
+            finite_point("path.at", *at)?;
+            Ok(())
+        }
+        PathSpec::Spline { points, closed } => {
+            let min = if *closed { 3 } else { 2 };
+            if points.len() < min {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.points: для spline ({}) нужно не меньше {min} точек, получено {}",
+                    if *closed { "closed" } else { "open" },
+                    points.len()
+                )));
+            }
+            for (index, point) in points.iter().enumerate() {
+                finite_point(&format!("path.points[{index}]"), *point)?;
+            }
+            if *closed && points.first() == points.last() {
+                return Err(CadError::InvalidParameter(
+                    "path.points: у замкнутого spline первая и последняя точки не должны \
+                     совпадать (замкнутость задаёт closed: true)"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Проверяет ориентацию [`FrameSpec`].
+fn validate_frame(frame: Option<&FrameSpec>) -> Result<(), CadError> {
+    if let Some(FrameSpec::Up { axis }) = frame {
+        if axis.iter().any(|value| !value.is_finite()) {
+            return Err(CadError::InvalidParameter(
+                "frame.axis: координаты должны быть конечными числами".to_string(),
+            ));
+        }
+        let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if length <= 1e-12 {
+            return Err(CadError::InvalidParameter(
+                "frame.axis: ожидается ненулевой вектор направления".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Структурная валидация [`FeatureKind::Sweep`].
+fn validate_sweep(
+    profile: &Profile,
+    path: &PathSpec,
+    frame: Option<&FrameSpec>,
+) -> Result<(), CadError> {
+    validate_single_contour_profile(profile, "profile", "sweep")?;
+    validate_path(path)?;
+    validate_frame(frame)
+}
+
+/// Результат построения траектории sweep.
+struct BuiltPath {
+    edges: Vec<Edge>,
+    /// Нормаль плоскости, если траектория плоская.
+    plane_normal: Option<DVec3>,
+    /// Ось helix-траектории (для авто-ориентации — `Up(axis)`).
+    helix_axis: Option<DVec3>,
+    /// Все точки лежат на одной прямой.
+    straight: bool,
+}
+
+/// Определяет плоскость и прямолинейность по точкам траектории.
+fn analyze_path_points(points: &[[f64; 3]]) -> (Option<DVec3>, bool) {
+    let mut first_direction: Option<DVec3> = None;
+    let mut normal: Option<DVec3> = None;
+    for pair in points.windows(2) {
+        let direction = DVec3::from_array(pair[1]) - DVec3::from_array(pair[0]);
+        let Some(direction) = direction.try_normalize() else {
+            continue;
+        };
+        match first_direction {
+            None => first_direction = Some(direction),
+            Some(first) => {
+                let cross = first.cross(direction);
+                if cross.length() > 1e-6 {
+                    let candidate = cross.normalize();
+                    match normal {
+                        None => normal = Some(candidate),
+                        Some(existing) => {
+                            if existing.cross(candidate).length() > 1e-6
+                                || existing.dot(candidate).abs() < 1.0 - 1e-6
+                            {
+                                // Не все направления лежат в одной плоскости.
+                                return (None, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match normal {
+        Some(normal) => (Some(normal), false),
+        None => (None, true),
+    }
+}
+
+/// Скруглённый внутренний угол ломаной.
+struct PolylineCorner {
+    /// Точка касания на следующем ребре (от вершины к `p[i+1]`).
+    start: DVec3,
+    /// Точка касания на предыдущем ребре (от вершины к `p[i-1]`).
+    end: DVec3,
+    /// Середина дуги скругления.
+    mid: DVec3,
+}
+
+/// Строит рёбра ломаной траектории, скругляя внутренние углы дугами радиуса
+/// `corner_radius`.
+fn build_polyline_edges(
+    points: &[[f64; 3]],
+    corner_radius: Option<f64>,
+) -> Result<Vec<Edge>, CadError> {
+    let pts: Vec<DVec3> = points
+        .iter()
+        .map(|&point| DVec3::from_array(point))
+        .collect();
+    let n = pts.len();
+    let radius = corner_radius.unwrap_or(0.0);
+    let mut corners: Vec<Option<PolylineCorner>> = (0..n).map(|_| None).collect();
+    if radius > 0.0 {
+        for index in 1..n - 1 {
+            let prev = pts[index - 1] - pts[index];
+            let next = pts[index + 1] - pts[index];
+            let prev_len = prev.length();
+            let next_len = next.length();
+            if prev_len <= 1e-12 || next_len <= 1e-12 {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.points[{index}]: вырожденное звено ломаной"
+                )));
+            }
+            let prev_dir = prev / prev_len;
+            let next_dir = next / next_len;
+            let dot = prev_dir.dot(next_dir).clamp(-1.0, 1.0);
+            if dot < -1.0 + 1e-9 {
+                // Развёрнутый угол: точка лежит на прямой, скруглять нечего.
+                continue;
+            }
+            if dot > 1.0 - 1e-9 {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.points[{index}]: излом 180° (луч возвращается назад) — \
+                     corner_radius неприменим"
+                )));
+            }
+            let half = dot.acos() / 2.0;
+            let tangent_len = radius / half.tan();
+            if !tangent_len.is_finite() || tangent_len <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.corner_radius: недопустимый радиус {radius} для вершины {index}"
+                )));
+            }
+            if tangent_len > prev_len + 1e-9 || tangent_len > next_len + 1e-9 {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.corner_radius: радиус {radius} слишком велик для вершины {index} \
+                     (точка касания выходит за длину звена)"
+                )));
+            }
+            let Some(bisector) = (prev_dir + next_dir).try_normalize() else {
+                return Err(CadError::InvalidParameter(format!(
+                    "path.points[{index}]: не удалось построить биссектрису угла"
+                )));
+            };
+            let center_distance = radius / half.sin();
+            let mid = pts[index] + bisector * (center_distance - radius);
+            corners[index] = Some(PolylineCorner {
+                start: pts[index] + next_dir * tangent_len,
+                end: pts[index] + prev_dir * tangent_len,
+                mid,
+            });
+        }
+    }
+
+    // Скругления соседних углов не должны перекрывать общий сегмент.
+    for index in 1..n - 1 {
+        let segment_start = corners[index]
+            .as_ref()
+            .map_or(pts[index], |corner| corner.start);
+        let segment_end = corners[index + 1]
+            .as_ref()
+            .map_or(pts[index + 1], |corner| corner.end);
+        let length = (pts[index + 1] - pts[index]).length();
+        let used = segment_start.distance(pts[index]) + segment_end.distance(pts[index + 1]);
+        if used > length + 1e-9 {
+            return Err(CadError::InvalidParameter(format!(
+                "path.corner_radius: скругления углов перекрывают сегмент {index} \
+                 (нужно уменьшить радиус)"
+            )));
+        }
+    }
+
+    let mut edges = Vec::new();
+    for index in 0..n - 1 {
+        let segment_start = if index == 0 {
+            pts[0]
+        } else {
+            corners[index]
+                .as_ref()
+                .map_or(pts[index], |corner| corner.start)
+        };
+        let segment_end = if index == n - 2 {
+            pts[n - 1]
+        } else {
+            corners[index + 1]
+                .as_ref()
+                .map_or(pts[index + 1], |corner| corner.end)
+        };
+        if segment_start.distance(segment_end) > 1e-9 {
+            edges.push(Edge::line(segment_start, segment_end).map_err(|_| {
+                CadError::InvalidParameter(format!(
+                    "path.polyline: не удалось построить звено {index}"
+                ))
+            })?);
+        }
+        if index < n - 2
+            && let Some(corner) = &corners[index + 1]
+        {
+            edges.push(
+                Edge::arc_3pts(corner.end, corner.mid, corner.start).map_err(|_| {
+                    CadError::InvalidParameter(format!(
+                        "path.polyline: не удалось построить дугу скругления в вершине {}",
+                        index + 1
+                    ))
+                })?,
+            );
+        }
+    }
+    Ok(edges)
+}
+
+/// Строит рёбра траектории и информацию для авто-ориентации.
+fn build_path(path: &PathSpec) -> Result<BuiltPath, CadError> {
+    match path {
+        PathSpec::Polyline {
+            points,
+            corner_radius,
+        } => {
+            let edges = build_polyline_edges(points, *corner_radius)?;
+            let (plane_normal, straight) = analyze_path_points(points);
+            Ok(BuiltPath {
+                edges,
+                plane_normal,
+                helix_axis: None,
+                straight,
+            })
+        }
+        PathSpec::Helix {
+            radius,
+            pitch,
+            height,
+            at,
+            axis,
+            handedness,
+        } => {
+            let axis_vec = axis.vector();
+            let x_ref = axis.x_ref();
+            let mut edge =
+                Edge::helix(*radius, *pitch, *height, axis_vec, x_ref).map_err(|_| {
+                    CadError::InvalidParameter(
+                        "path: не удалось построить винтовую линию (проверьте radius/pitch/height)"
+                            .to_string(),
+                    )
+                })?;
+            if *handedness == Handedness::Left {
+                let normal = axis_vec.cross(x_ref).normalize();
+                edge = edge.mirror(DVec3::ZERO, normal);
+            }
+            let origin = kernel::point(*at)?;
+            if origin != DVec3::ZERO {
+                edge = edge.translate(origin);
+            }
+            Ok(BuiltPath {
+                edges: vec![edge],
+                plane_normal: None,
+                helix_axis: Some(axis_vec),
+                straight: false,
+            })
+        }
+        PathSpec::Spline { points, closed } => {
+            let pts: Vec<DVec3> = points
+                .iter()
+                .map(|&point| DVec3::from_array(point))
+                .collect();
+            let boundary = if *closed {
+                Boundary::Periodic
+            } else {
+                Boundary::NotAKnot
+            };
+            let edge = Edge::bspline(&pts, boundary).map_err(|_| {
+                CadError::InvalidParameter(
+                    "path: не удалось построить сплайн по точкам".to_string(),
+                )
+            })?;
+            let (plane_normal, straight) = analyze_path_points(points);
+            Ok(BuiltPath {
+                edges: vec![edge],
+                plane_normal,
+                helix_axis: None,
+                straight,
+            })
+        }
+    }
+}
+
+/// Выбирает рамку `cadrum::Frame` и направление «вверх» для выравнивания
+/// профиля на старте траектории.
+fn resolve_sweep_frame(
+    frame: Option<&FrameSpec>,
+    path: &BuiltPath,
+    tangent: DVec3,
+) -> Result<(Frame<'static>, DVec3), CadError> {
+    let fallback_up = if tangent.cross(DVec3::Z).length() > 1e-6 {
+        DVec3::Z
+    } else {
+        DVec3::Y
+    };
+    match frame.unwrap_or(&FrameSpec::Auto) {
+        FrameSpec::Auto => {
+            if let Some(axis) = path.helix_axis {
+                Ok((Frame::Up(axis), axis))
+            } else if let Some(normal) = path.plane_normal {
+                Ok((Frame::Up(normal), normal))
+            } else if path.straight {
+                Ok((Frame::Up(fallback_up), fallback_up))
+            } else {
+                Ok((Frame::Torsion, fallback_up))
+            }
+        }
+        FrameSpec::Fixed => Ok((Frame::Fixed, fallback_up)),
+        FrameSpec::Torsion => Ok((Frame::Torsion, fallback_up)),
+        FrameSpec::Up { axis } => {
+            let direction = DVec3::from_array(*axis).try_normalize().ok_or_else(|| {
+                CadError::InvalidParameter("frame.axis: ожидается ненулевой вектор".to_string())
+            })?;
+            Ok((Frame::Up(direction), direction))
+        }
+    }
+}
+
+/// Подбирает `x_hint` для `Edge::align_z`: локальная ось Y профиля ложится
+/// на `up`, ось X — на `up × tangent`.
+fn alignment_x_hint(tangent: DVec3, up: DVec3) -> DVec3 {
+    if let Some(hint) = up.cross(tangent).try_normalize() {
+        return hint;
+    }
+    if tangent.cross(DVec3::X).length() > 1e-6 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    }
+}
+
+/// Строит тело [`FeatureKind::Sweep`]: профиль в локальной `XY` переносится
+/// в начало траектории (`+Z` → касательная) и протягивается вдоль неё.
+fn build_sweep(
+    profile: &Profile,
+    path: &PathSpec,
+    frame: Option<&FrameSpec>,
+) -> Result<Solid, CadError> {
+    validate_sweep(profile, path, frame)?;
+    let built = build_path(path)?;
+    let first = built
+        .edges
+        .first()
+        .ok_or_else(|| CadError::InvalidParameter("path: траектория пуста".to_string()))?;
+    let start = first.start_point();
+    let tangent = first.start_tangent().try_normalize().ok_or_else(|| {
+        CadError::InvalidParameter("path: у траектории нет касательной на старте".to_string())
+    })?;
+    let (cad_frame, up) = resolve_sweep_frame(frame, &built, tangent)?;
+    let x_hint = alignment_x_hint(tangent, up);
+    let local_edges = profile_edges(profile, 0.0)?;
+    let profile_edges: Vec<Edge> = local_edges
+        .into_iter()
+        .map(|edge| edge.align_z(tangent, x_hint).translate(start))
+        .collect();
+    let spine = built.edges;
+    Solid::sweep(&profile_edges, &spine, cad_frame).map_err(|_| CadError::BooleanFailed)
+}
+
+// ==================== Coil ====================
+
+/// Структурная валидация [`FeatureKind::Coil`].
+fn validate_coil(
+    radius: f64,
+    wire_radius: f64,
+    pitch: f64,
+    turns: f64,
+    at: [f64; 3],
+) -> Result<(), CadError> {
+    positive("radius", radius)?;
+    positive("wire_radius", wire_radius)?;
+    positive("pitch", pitch)?;
+    positive("turns", turns)?;
+    kernel::point(at)?;
+    if pitch < 2.0 * wire_radius {
+        return Err(CadError::InvalidParameter(format!(
+            "pitch: шаг {pitch} меньше диаметра провода {} — витки самопересекаются \
+             (нужно pitch >= 2 * wire_radius)",
+            2.0 * wire_radius
+        )));
+    }
+    if !(pitch * turns).is_finite() {
+        return Err(CadError::InvalidParameter(format!(
+            "turns: высота спирали pitch*turns не является конечным числом ({pitch} * {turns})"
+        )));
+    }
+    Ok(())
+}
+
+/// Строит тело [`FeatureKind::Coil`]: круглый профиль `wire_radius` по
+/// винтовой линии радиуса `radius` с шагом `pitch` на `turns` витков.
+fn build_coil(
+    radius: f64,
+    wire_radius: f64,
+    pitch: f64,
+    turns: f64,
+    at: [f64; 3],
+    axis: Axis,
+    handedness: Handedness,
+) -> Result<Solid, CadError> {
+    validate_coil(radius, wire_radius, pitch, turns, at)?;
+    let height = pitch * turns;
+    let axis_vec = axis.vector();
+    let x_ref = axis.x_ref();
+    let mut helix =
+        Edge::helix(radius, pitch, height, axis_vec, x_ref).map_err(|_| CadError::BooleanFailed)?;
+    if handedness == Handedness::Left {
+        let normal = axis_vec.cross(x_ref).normalize();
+        helix = helix.mirror(DVec3::ZERO, normal);
+    }
+    let origin = kernel::point(at)?;
+    if origin != DVec3::ZERO {
+        helix = helix.translate(origin);
+    }
+    let start = helix.start_point();
+    let tangent = helix.start_tangent().try_normalize().ok_or_else(|| {
+        CadError::InvalidParameter("coil: у спирали нет касательной на старте".to_string())
+    })?;
+    let profile = Edge::circle(wire_radius, DVec3::Z).map_err(|_| CadError::BooleanFailed)?;
+    let profile = profile.align_z(tangent, x_ref).translate(start);
+    Solid::sweep(&[profile], &[helix], Frame::Up(axis_vec)).map_err(|_| CadError::BooleanFailed)
+}
+
 /// Строит примитив фичи и возвращает его режим применения.
 ///
 /// [`FeatureKind::FilletAll`], [`FeatureKind::ChamferAll`], `Shell`,
@@ -2077,6 +3009,38 @@ fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, S
             at,
             mode,
         } => (*mode, build_revolve(profile, *angle_deg, *at)?),
+        FeatureKind::Loft {
+            sections,
+            ruled,
+            mode,
+        } => (*mode, build_loft(sections, *ruled)?),
+        FeatureKind::Sweep {
+            profile,
+            path,
+            frame,
+            mode,
+        } => (*mode, build_sweep(profile, path, frame.as_ref())?),
+        FeatureKind::Coil {
+            radius,
+            wire_radius,
+            pitch,
+            turns,
+            at,
+            axis,
+            handedness,
+            mode,
+        } => (
+            *mode,
+            build_coil(
+                *radius,
+                *wire_radius,
+                *pitch,
+                *turns,
+                *at,
+                *axis,
+                *handedness,
+            )?,
+        ),
         FeatureKind::Step {
             path,
             at,

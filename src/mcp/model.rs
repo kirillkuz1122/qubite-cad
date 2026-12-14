@@ -495,6 +495,167 @@ fn validate_points2(value: &Value, base: &str, min: usize, max: usize) -> Result
     Ok(array.len())
 }
 
+fn validate_points3(value: &Value, base: &str, min: usize) -> Result<usize, ToolError> {
+    let Some(array) = value.as_array() else {
+        return Err(ToolError::new(E_SCHEMA, "points: ожидается массив точек").with_path(base));
+    };
+    if array.len() < min {
+        return Err(ToolError::new(
+            E_ARG,
+            format!("нужно не меньше {min} точек, получено {}", array.len()),
+        )
+        .with_path(base));
+    }
+    if array.len() > MAX_SKETCH_POINTS {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!(
+                "точек больше предела {MAX_SKETCH_POINTS}: получено {}",
+                array.len()
+            ),
+        )
+        .with_path(base));
+    }
+    for (index, point) in array.iter().enumerate() {
+        let point_path = format!("{base}/{index}");
+        let Some(coords) = point.as_array().filter(|p| p.len() == 3) else {
+            return Err(ToolError::new(E_ARG, "точка: ожидается [x, y, z]").with_path(point_path));
+        };
+        for (axis, raw) in coords.iter().enumerate() {
+            let Some(num) = finite_number(raw) else {
+                return Err(
+                    ToolError::new(E_ARG, "координата: ожидается конечное число")
+                        .with_path(format!("{point_path}/{axis}")),
+                );
+            };
+            if num.abs() > MAX_COORD {
+                return Err(ToolError::new(
+                    E_LIMIT,
+                    format!("координата {num} выходит за предел ±{MAX_COORD} мм"),
+                )
+                .with_path(format!("{point_path}/{axis}")));
+            }
+        }
+    }
+    Ok(array.len())
+}
+
+fn validate_path_spec(path: &Value, base: &str) -> Result<(), ToolError> {
+    let Some(obj) = path.as_object() else {
+        return Err(ToolError::new(E_SCHEMA, "path: ожидается объект").with_path(base));
+    };
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return Err(
+            ToolError::new(E_SCHEMA, "path.type: не указан тип траектории")
+                .with_path(format!("{base}/type")),
+        );
+    };
+    match kind {
+        "polyline" => {
+            let Some(points) = obj.get("points") else {
+                return Err(ToolError::new(E_ARG, "поле points обязательно")
+                    .with_path(format!("{base}/points")));
+            };
+            validate_points3(points, &format!("{base}/points"), 2)?;
+            if let Some(raw) = obj.get("corner_radius").filter(|value| !value.is_null()) {
+                let Some(radius) = finite_number(raw) else {
+                    return Err(ToolError::new(E_ARG, "corner_radius: ожидается число")
+                        .with_path(format!("{base}/corner_radius")));
+                };
+                if radius < 0.0 || radius > MAX_COORD {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!(
+                            "corner_radius: ожидается число в [0, {MAX_COORD}], получено {radius}"
+                        ),
+                    )
+                    .with_path(format!("{base}/corner_radius")));
+                }
+            }
+        }
+        "helix" => {
+            positive_number(obj, "radius", base)?;
+            positive_number(obj, "pitch", base)?;
+            positive_number(obj, "height", base)?;
+            optional_at(obj, base)?;
+            if let Some(axis) = obj.get("axis")
+                && !matches!(axis.as_str(), Some("x" | "y" | "z"))
+            {
+                return Err(ToolError::new(E_ARG, "axis: допустимо x, y или z")
+                    .with_path(format!("{base}/axis")));
+            }
+            if let Some(handedness) = obj.get("handedness")
+                && !matches!(handedness.as_str(), Some("right" | "left"))
+            {
+                return Err(
+                    ToolError::new(E_ARG, "handedness: допустимо right или left")
+                        .with_path(format!("{base}/handedness")),
+                );
+            }
+        }
+        "spline" => {
+            let Some(points) = obj.get("points") else {
+                return Err(ToolError::new(E_ARG, "поле points обязательно")
+                    .with_path(format!("{base}/points")));
+            };
+            let closed = match obj.get("closed") {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(|| {
+                    ToolError::new(E_ARG, "closed: ожидается true или false")
+                        .with_path(format!("{base}/closed"))
+                })?,
+            };
+            validate_points3(
+                points,
+                &format!("{base}/points"),
+                if closed { 3 } else { 2 },
+            )?;
+        }
+        other => {
+            return Err(ToolError::new(
+                E_SCHEMA,
+                format!("неизвестный тип траектории «{other}»; допустимы polyline, helix, spline"),
+            )
+            .with_path(format!("{base}/type")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_frame_spec(frame: &Value, base: &str) -> Result<(), ToolError> {
+    let Some(obj) = frame.as_object() else {
+        return Err(ToolError::new(E_SCHEMA, "frame: ожидается объект").with_path(base));
+    };
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return Err(
+            ToolError::new(E_SCHEMA, "frame.type: не указан тип ориентации")
+                .with_path(format!("{base}/type")),
+        );
+    };
+    match kind {
+        "auto" | "fixed" | "torsion" => Ok(()),
+        "up" => {
+            if obj.contains_key("axis") {
+                let axis = number_array::<3>(obj, "axis", base)?;
+                let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                if length <= 1.0e-12 {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        "axis: ожидается ненулевой вектор направления",
+                    )
+                    .with_path(format!("{base}/axis")));
+                }
+            }
+            Ok(())
+        }
+        other => Err(ToolError::new(
+            E_SCHEMA,
+            format!("неизвестный тип frame «{other}»; допустимы auto, fixed, torsion, up"),
+        )
+        .with_path(format!("{base}/type"))),
+    }
+}
+
 fn validate_profile(profile: &Value, base: &str) -> Result<(), ToolError> {
     let Some(obj) = profile.as_object() else {
         return Err(ToolError::new(E_SCHEMA, "profile: ожидается объект").with_path(base));
@@ -758,6 +919,136 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 .with_path(format!("{BASE}/profile/type")));
             }
         }
+        "loft" => {
+            let Some(sections) = obj.get("sections") else {
+                return Err(ToolError::new(E_ARG, "поле sections обязательно")
+                    .with_path(format!("{BASE}/sections")));
+            };
+            let Some(array) = sections.as_array() else {
+                return Err(ToolError::new(E_ARG, "sections: ожидается массив сечений")
+                    .with_path(format!("{BASE}/sections")));
+            };
+            if array.len() < 2 {
+                return Err(ToolError::new(
+                    E_ARG,
+                    format!(
+                        "sections: нужно не меньше 2 сечений, получено {}",
+                        array.len()
+                    ),
+                )
+                .with_path(format!("{BASE}/sections")));
+            }
+            if array.len() > MAX_FEATURES {
+                return Err(ToolError::new(
+                    E_LIMIT,
+                    format!(
+                        "сечений больше предела {MAX_FEATURES}: получено {}",
+                        array.len()
+                    ),
+                )
+                .with_path(format!("{BASE}/sections")));
+            }
+            let mut polygon_count: Option<usize> = None;
+            for (index, section) in array.iter().enumerate() {
+                let section_base = format!("{BASE}/sections/{index}");
+                let Some(section_obj) = section.as_object() else {
+                    return Err(
+                        ToolError::new(E_ARG, "сечение: ожидается объект").with_path(section_base)
+                    );
+                };
+                let Some(profile) = section_obj.get("profile") else {
+                    return Err(ToolError::new(E_ARG, "поле profile обязательно")
+                        .with_path(format!("{section_base}/profile")));
+                };
+                validate_profile(profile, &format!("{section_base}/profile"))?;
+                if profile.get("type").and_then(Value::as_str) == Some("plate") {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        "profile: loft поддерживает только circle или polygon",
+                    )
+                    .with_path(format!("{section_base}/profile/type")));
+                }
+                if section_obj.contains_key("at") {
+                    number_array::<3>(section_obj, "at", &section_base)?;
+                }
+                if let Some(points) = profile.get("points").and_then(Value::as_array) {
+                    match polygon_count {
+                        Some(count) if count != points.len() => {
+                            return Err(ToolError::new(
+                                E_ARG,
+                                format!(
+                                    "у polygon-секций должно быть одинаковое число точек \
+                                     (ожидалось {count}, получено {})",
+                                    points.len()
+                                ),
+                            )
+                            .with_path(format!("{section_base}/profile/points")));
+                        }
+                        None => polygon_count = Some(points.len()),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(ruled) = obj.get("ruled")
+                && !ruled.is_boolean()
+            {
+                return Err(ToolError::new(E_ARG, "ruled: ожидается true или false")
+                    .with_path(format!("{BASE}/ruled")));
+            }
+        }
+        "sweep" => {
+            let Some(profile) = obj.get("profile") else {
+                return Err(ToolError::new(E_ARG, "поле profile обязательно")
+                    .with_path(format!("{BASE}/profile")));
+            };
+            validate_profile(profile, &format!("{BASE}/profile"))?;
+            if profile.get("type").and_then(Value::as_str) == Some("plate") {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "profile: sweep поддерживает только circle или polygon",
+                )
+                .with_path(format!("{BASE}/profile/type")));
+            }
+            let Some(path) = obj.get("path") else {
+                return Err(ToolError::new(E_ARG, "поле path обязательно")
+                    .with_path(format!("{BASE}/path")));
+            };
+            validate_path_spec(path, &format!("{BASE}/path"))?;
+            if let Some(frame) = obj.get("frame") {
+                validate_frame_spec(frame, &format!("{BASE}/frame"))?;
+            }
+        }
+        "coil" => {
+            positive_number(obj, "radius", BASE)?;
+            let wire_radius = positive_number(obj, "wire_radius", BASE)?;
+            let pitch = positive_number(obj, "pitch", BASE)?;
+            positive_number(obj, "turns", BASE)?;
+            optional_at(obj, BASE)?;
+            if pitch < 2.0 * wire_radius {
+                return Err(ToolError::new(
+                    E_ARG,
+                    format!(
+                        "pitch: шаг {pitch} меньше диаметра провода {} — витки самопересекаются",
+                        2.0 * wire_radius
+                    ),
+                )
+                .with_path(format!("{BASE}/pitch")));
+            }
+            if let Some(axis) = obj.get("axis")
+                && !matches!(axis.as_str(), Some("x" | "y" | "z"))
+            {
+                return Err(ToolError::new(E_ARG, "axis: допустимо x, y или z")
+                    .with_path(format!("{BASE}/axis")));
+            }
+            if let Some(handedness) = obj.get("handedness")
+                && !matches!(handedness.as_str(), Some("right" | "left"))
+            {
+                return Err(
+                    ToolError::new(E_ARG, "handedness: допустимо right или left")
+                        .with_path(format!("{BASE}/handedness")),
+                );
+            }
+        }
         "step" => {
             let Some(path) = obj.get("path") else {
                 return Err(ToolError::new(E_ARG, "поле path обязательно")
@@ -865,8 +1156,8 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 E_SCHEMA,
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
-                     extrude, sketch_extrude, revolve, step, fillet_all, chamfer_all, hole, \
-                     shell, fillet_edges, chamfer_edges, linear_pattern, mirror"
+                     extrude, sketch_extrude, revolve, loft, sweep, coil, step, fillet_all, \
+                     chamfer_all, hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror"
                 ),
             )
             .with_path(format!("{BASE}/type")));
@@ -898,6 +1189,9 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SketchExtrude { .. } => "sketch_extrude",
         FeatureKind::Revolve { .. } => "revolve",
+        FeatureKind::Loft { .. } => "loft",
+        FeatureKind::Sweep { .. } => "sweep",
+        FeatureKind::Coil { .. } => "coil",
         FeatureKind::Step { .. } => "step",
         FeatureKind::FilletAll { .. } => "fillet_all",
         FeatureKind::ChamferAll { .. } => "chamfer_all",
@@ -920,6 +1214,9 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::Extrude { mode, .. }
         | FeatureKind::SketchExtrude { mode, .. }
         | FeatureKind::Revolve { mode, .. }
+        | FeatureKind::Loft { mode, .. }
+        | FeatureKind::Sweep { mode, .. }
+        | FeatureKind::Coil { mode, .. }
         | FeatureKind::Step { mode, .. }
         | FeatureKind::Hole { mode, .. } => Some(mode_name(*mode)),
         FeatureKind::FilletAll { .. }
@@ -1012,6 +1309,39 @@ pub fn feature_summary(feature: &Feature) -> String {
             num(*angle_deg),
             profile_name(profile),
             vec3_text(*at)
+        ),
+        FeatureKind::Loft {
+            sections, ruled, ..
+        } => format!(
+            "loft секций={} {}",
+            sections.len(),
+            if *ruled {
+                "линейчатый"
+            } else {
+                "гладкий"
+            }
+        ),
+        FeatureKind::Sweep { profile, path, .. } => format!(
+            "sweep profile={} path={}",
+            profile_name(profile),
+            match path {
+                qubite_cad::part::PathSpec::Polyline { .. } => "polyline",
+                qubite_cad::part::PathSpec::Helix { .. } => "helix",
+                qubite_cad::part::PathSpec::Spline { .. } => "spline",
+            }
+        ),
+        FeatureKind::Coil {
+            radius,
+            wire_radius,
+            pitch,
+            turns,
+            ..
+        } => format!(
+            "coil r={} wire={} pitch={} turns={}",
+            num(*radius),
+            num(*wire_radius),
+            num(*pitch),
+            num(*turns)
         ),
         FeatureKind::Step { path, at, .. } => {
             format!("step {} @ {}", path, vec3_text(*at))
