@@ -2,16 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
+use cadrum::{Solid, Step};
+
 use qubite_cad::error::CadError;
 use qubite_cad::io::{export_step, export_stl};
-use truck_modeling::{Point3, Solid, Vector3, builder};
+use qubite_cad::kernel::make_box;
 
-/// Единичный куб [0,1]^3, построенный напрямую на `truck_modeling::builder`.
+/// Единичный куб [0,1]^3 через ядро.
 fn unit_cube() -> Solid {
-    let v = builder::vertex(Point3::new(0.0, 0.0, 0.0));
-    let e = builder::tsweep(&v, Vector3::unit_x());
-    let f = builder::tsweep(&e, Vector3::unit_y());
-    builder::tsweep(&f, Vector3::unit_z())
+    make_box([1.0, 1.0, 1.0], [0.5, 0.5, 0.5]).expect("единичный куб должен строиться")
 }
 
 /// Уникальная пустая директория под `CARGO_TARGET_TMPDIR`.
@@ -42,16 +41,22 @@ fn export_step_writes_parseable_file() {
         "bad step preamble"
     );
     assert!(
-        step_string.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"),
+        step_string.contains("MANIFOLD_SOLID_BREP")
+            || step_string.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"),
         "no brep representation in step file"
     );
-    assert!(
-        step_string.contains("Qubite-CAD"),
-        "header does not mention the originating system"
-    );
 
-    // Файл должен проходить обратный разбор ruststep.
-    ruststep::parser::parse(&step_string).expect("step file does not parse back");
+    // Файл должен читаться обратно и содержать непустой список тел.
+    let mut reader = std::fs::File::open(&path).expect("reopen step file");
+    let solids =
+        Solid::read_step(&mut reader, Step::default()).expect("step file does not read back");
+    assert!(!solids.is_empty(), "step file contains no solids");
+    assert_eq!(solids.len(), 1);
+    assert!(
+        (solids[0].volume() - 1.0).abs() <= 1e-9,
+        "volume changed after STEP round-trip: {}",
+        solids[0].volume()
+    );
 }
 
 #[test]

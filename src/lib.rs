@@ -1,6 +1,7 @@
 //! Qubite CAD — параметрический CAD для Linux.
 //!
-//! Ядро на чистм Rust B-rep (`truck`). Модульная структура:
+//! Ядро на `cadrum` (статически слинкованный headless OpenCASCADE 8.0.2).
+//! Модульная структура:
 //! - [`kernel`] — примитивы и трансформации;
 //! - [`boolean`] — булевы операции;
 //! - [`io`] — экспорт STEP/STL;
@@ -12,3 +13,7 @@ pub mod error;
 pub mod io;
 pub mod kernel;
 pub mod part;
+
+/// Реэкспорт геометрического ядра: [`cadrum::Solid`] — тип тела, с которым
+/// работают все публичные функции крейта.
+pub use cadrum::{self, Solid};
