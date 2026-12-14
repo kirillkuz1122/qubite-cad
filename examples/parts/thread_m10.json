@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "thread_m10",
+  "units": "mm",
+  "features": [
+    {
+      "type": "thread",
+      "kind": "external",
+      "name": "M10x1.5",
+      "standard": "M10x1.5",
+      "length": 12,
+      "at": [0, 0, 0],
+      "axis": "z",
+      "handedness": "right"
+    }
+  ]
+}

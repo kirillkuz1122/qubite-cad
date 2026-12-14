@@ -186,6 +186,35 @@ pub enum Handedness {
     Left,
 }
 
+/// Тип резьбы [`FeatureKind::Thread`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadKind {
+    /// Наружная резьба (болт/шпилька): витки добавляются (`add`) и могут
+    /// быть первой фичей.
+    #[default]
+    External,
+    /// Внутренняя резьба (гайка/отверстие): резьбовой инструмент вырезается
+    /// (`cut`) из уже построенного тела.
+    Internal,
+}
+
+/// Шаг по умолчанию для `standard` без явного `x<шаг>` (ISO 261, мм).
+const METRIC_THREAD_PITCHES: &[(f64, f64)] = &[
+    (3.0, 0.5),
+    (4.0, 0.7),
+    (5.0, 0.8),
+    (6.0, 1.0),
+    (8.0, 1.25),
+    (10.0, 1.5),
+    (12.0, 1.75),
+    (16.0, 2.0),
+    (20.0, 2.5),
+];
+
+/// Зазор внутренней резьбы по умолчанию (на диаметр), мм.
+pub const DEFAULT_THREAD_CLEARANCE: f64 = 0.1;
+
 /// Секция [`FeatureKind::Loft`]: 2D-профиль в плоскости `z = at[2]` с
 /// центром в `(at[0], at[1])`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -587,6 +616,49 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: Mode,
     },
+    /// Резьба (thread): наружная (`kind: "external"`) или внутренняя
+    /// (`kind: "internal"`).
+    ///
+    /// Размер задаётся `standard` (`"M3"`…`"M20"`, `"M10x1.5"`) или парой
+    /// `diameter` + `pitch`; при наличии `standard` явные поля его
+    /// переопределяют. Профиль — треугольник ISO 68-1 (`H = √3/2·P`) на
+    /// винтовой линии с шагом `pitch` и длиной `length`: наружная резьба
+    /// объединяется со стержнем и обрезается цилиндром номинального диаметра
+    /// (`add`, может быть первой фичей). Внутренняя резьба вырезает такой же
+    /// резьбовой инструмент диаметра `diameter + clearance` (`cut`, только по
+    /// уже построенному телу; `clearance` по умолчанию
+    /// [`DEFAULT_THREAD_CLEARANCE`] мм).
+    Thread {
+        /// Наружная или внутренняя резьба.
+        kind: ThreadKind,
+        /// Стандартная запись: `M3`…`M20` или `M10x1.5`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standard: Option<String>,
+        /// Наружный диаметр, мм; обязателен без `standard`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diameter: Option<f64>,
+        /// Шаг резьбы, мм; обязателен без `standard`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pitch: Option<f64>,
+        /// Длина резьбы вдоль оси, мм (> 0).
+        length: f64,
+        /// Начало резьбы (центр торца).
+        #[serde(default)]
+        at: [f64; 3],
+        /// Ось резьбы (по умолчанию Z).
+        #[serde(default)]
+        axis: Axis,
+        /// Направление навивки (по умолчанию правая).
+        #[serde(default)]
+        handedness: Handedness,
+        /// Зазор внутренней резьбы на диаметр, мм (по умолчанию 0.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clearance: Option<f64>,
+        /// Режим фиксирован типом (`external` — `add`, `internal` — `cut`);
+        /// поле проверяется, если задано.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<Mode>,
+    },
     /// Импортированное STEP-тело (без истории).
     ///
     /// `path` — путь к STEP-файлу относительно каталога `part.json` (для
@@ -724,6 +796,7 @@ impl FeatureKind {
             FeatureKind::Loft { .. } => "loft",
             FeatureKind::Sweep { .. } => "sweep",
             FeatureKind::Coil { .. } => "coil",
+            FeatureKind::Thread { .. } => "thread",
             FeatureKind::Step { .. } => "step",
             FeatureKind::FilletAll { .. } => "fillet_all",
             FeatureKind::ChamferAll { .. } => "chamfer_all",
@@ -749,6 +822,7 @@ impl FeatureKind {
             FeatureKind::Loft { .. } => "Loft",
             FeatureKind::Sweep { .. } => "Sweep",
             FeatureKind::Coil { .. } => "Coil",
+            FeatureKind::Thread { .. } => "Thread",
             FeatureKind::Step { .. } => "Step",
             FeatureKind::FilletAll { .. } => "Fillet",
             FeatureKind::ChamferAll { .. } => "Chamfer",
@@ -789,6 +863,10 @@ impl FeatureKind {
             | FeatureKind::Coil { mode, .. }
             | FeatureKind::Step { mode, .. }
             | FeatureKind::Hole { mode, .. } => *mode,
+            FeatureKind::Thread { kind, .. } => match kind {
+                ThreadKind::External => Mode::Add,
+                ThreadKind::Internal => Mode::Cut,
+            },
             _ => return None,
         })
     }
@@ -948,6 +1026,32 @@ impl Feature {
                 }
                 _ => set_at(at, &key, value),
             },
+            FeatureKind::Thread {
+                diameter,
+                pitch,
+                length,
+                clearance,
+                at,
+                ..
+            } => match key.as_str() {
+                "diameter" | "d" => {
+                    *diameter = Some(value);
+                    true
+                }
+                "pitch" | "p" => {
+                    *pitch = Some(value);
+                    true
+                }
+                "length" | "l" => {
+                    *length = value;
+                    true
+                }
+                "clearance" | "c" => {
+                    *clearance = Some(value);
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
             FeatureKind::Step { at, scale, .. } => match key.as_str() {
                 "scale" => {
                     *scale = Some(value);
@@ -1074,6 +1178,7 @@ impl Feature {
             | FeatureKind::Coil { mode: current, .. }
             | FeatureKind::Step { mode: current, .. }
             | FeatureKind::Hole { mode: current, .. } => *current = mode,
+            FeatureKind::Thread { mode: current, .. } => *current = Some(mode),
             FeatureKind::FilletAll { .. }
             | FeatureKind::ChamferAll { .. }
             | FeatureKind::Shell { .. }
@@ -1624,6 +1729,40 @@ impl Part {
             }
         }
 
+        // Резьба: `standard` должен разбираться, а без него обязательны
+        // `diameter` и `pitch` — ошибка ловится уже при чтении JSON.
+        for (index, feature) in self.features.iter().enumerate() {
+            if let FeatureKind::Thread {
+                kind,
+                standard,
+                diameter,
+                pitch,
+                length,
+                at,
+                clearance,
+                mode,
+                ..
+            } = &feature.kind
+            {
+                validate_thread(
+                    *kind,
+                    standard.as_deref(),
+                    *diameter,
+                    *pitch,
+                    *length,
+                    *at,
+                    *clearance,
+                    *mode,
+                )
+                .map_err(|err| match err {
+                    CadError::InvalidParameter(message) => {
+                        CadError::InvalidParameter(format!("features[{index}]: {message}"))
+                    }
+                    other => other,
+                })?;
+            }
+        }
+
         // Файл всегда читаем как актуальную схему.
         self.schema_version = SCHEMA_VERSION;
         Ok(())
@@ -1682,6 +1821,9 @@ fn resolve_feature_value_in_place(
         "pitch",
         "turns",
         "corner_radius",
+        "diameter",
+        "length",
+        "clearance",
     ] {
         if let Some(value) = obj.get_mut(key)
             && !value.is_null()
@@ -1945,6 +2087,7 @@ fn apply_kind(
             let tool = build_hole(*radius, *depth, *at, solid)?;
             apply_tool(solid, *mode, tool)
         }
+        FeatureKind::Thread { .. } => apply_thread(solid, &features[index].kind, base_dir),
         _ => {
             let (mode, tool) = build_feature(kind, base_dir)?;
             apply_tool(solid, mode, tool)
@@ -2240,6 +2383,27 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
             at,
             ..
         } => validate_coil(*radius, *wire_radius, *pitch, *turns, *at),
+        FeatureKind::Thread {
+            kind,
+            standard,
+            diameter,
+            pitch,
+            length,
+            at,
+            clearance,
+            mode,
+            ..
+        } => validate_thread(
+            *kind,
+            standard.as_deref(),
+            *diameter,
+            *pitch,
+            *length,
+            *at,
+            *clearance,
+            *mode,
+        )
+        .map(|_| ()),
         FeatureKind::Step {
             path, at, scale, ..
         } => {
@@ -2954,6 +3118,264 @@ fn build_coil(
     Solid::sweep(&[profile], &[helix], Frame::Up(axis_vec)).map_err(|_| CadError::BooleanFailed)
 }
 
+// ==================== Thread ====================
+
+/// Режим, закреплённый за типом резьбы: наружная — `add`, внутренняя — `cut`.
+fn thread_mode(kind: ThreadKind) -> Mode {
+    match kind {
+        ThreadKind::External => Mode::Add,
+        ThreadKind::Internal => Mode::Cut,
+    }
+}
+
+/// Разбирает `standard` резьбы: `M3`…`M20` (шаг из таблицы) или `M10x1.5`.
+fn parse_thread_standard(standard: &str) -> Result<(f64, f64), CadError> {
+    let text = standard.trim();
+    let Some(rest) = text.strip_prefix('M').or_else(|| text.strip_prefix('m')) else {
+        return Err(CadError::InvalidParameter(format!(
+            "standard: ожидается запись вида M8 или M10x1.5, получено «{standard}»"
+        )));
+    };
+    let rest = rest.trim();
+    let split = rest
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, 'x' | 'X' | '×' | '*'));
+    let (diameter_text, pitch_text) = match split {
+        Some((pos, sep)) => (&rest[..pos], Some(&rest[pos + sep.len_utf8()..])),
+        None => (rest, None),
+    };
+    let diameter: f64 = diameter_text.trim().parse().map_err(|_| {
+        CadError::InvalidParameter(format!(
+            "standard: не удалось разобрать диаметр в «{standard}»"
+        ))
+    })?;
+    positive("standard.diameter", diameter)?;
+    if let Some(pitch_text) = pitch_text {
+        let pitch: f64 = pitch_text.trim().parse().map_err(|_| {
+            CadError::InvalidParameter(format!("standard: не удалось разобрать шаг в «{standard}»"))
+        })?;
+        positive("standard.pitch", pitch)?;
+        return Ok((diameter, pitch));
+    }
+    METRIC_THREAD_PITCHES
+        .iter()
+        .find(|(known, _)| (*known - diameter).abs() < 1.0e-9)
+        .map(|(_, pitch)| (diameter, *pitch))
+        .ok_or_else(|| {
+            CadError::InvalidParameter(format!(
+                "standard: неизвестная резьба «{standard}»; поддержаны M3, M4, M5, M6, M8, \
+                 M10, M12, M16, M20 или запись M10x1.5"
+            ))
+        })
+}
+
+/// Возвращает `(diameter, pitch)` резьбы из `standard` и/или явных полей.
+fn resolve_thread_dims(
+    standard: Option<&str>,
+    diameter: Option<f64>,
+    pitch: Option<f64>,
+) -> Result<(f64, f64), CadError> {
+    match standard {
+        Some(text) => {
+            let (base_diameter, base_pitch) = parse_thread_standard(text)?;
+            let diameter = diameter.unwrap_or(base_diameter);
+            let pitch = pitch.unwrap_or(base_pitch);
+            positive("diameter", diameter)?;
+            positive("pitch", pitch)?;
+            Ok((diameter, pitch))
+        }
+        None => match (diameter, pitch) {
+            (Some(diameter), Some(pitch)) => {
+                positive("diameter", diameter)?;
+                positive("pitch", pitch)?;
+                Ok((diameter, pitch))
+            }
+            _ => Err(CadError::InvalidParameter(
+                "thread: укажите standard (M3…M20 или M10x1.5) либо оба поля diameter и pitch"
+                    .to_string(),
+            )),
+        },
+    }
+}
+
+/// Структурная валидация [`FeatureKind::Thread`]; возвращает `(diameter, pitch)`.
+#[allow(clippy::too_many_arguments)]
+fn validate_thread(
+    kind: ThreadKind,
+    standard: Option<&str>,
+    diameter: Option<f64>,
+    pitch: Option<f64>,
+    length: f64,
+    at: [f64; 3],
+    clearance: Option<f64>,
+    mode: Option<Mode>,
+) -> Result<(f64, f64), CadError> {
+    let (diameter, pitch) = resolve_thread_dims(standard, diameter, pitch)?;
+    positive("length", length)?;
+    kernel::point(at)?;
+    if pitch >= diameter {
+        return Err(CadError::InvalidParameter(format!(
+            "pitch: шаг {pitch} должен быть меньше диаметра {diameter}"
+        )));
+    }
+    if let Some(clearance) = clearance
+        && (!clearance.is_finite() || clearance < 0.0)
+    {
+        return Err(CadError::InvalidParameter(format!(
+            "clearance: ожидается неотрицательное конечное число, получено {clearance}"
+        )));
+    }
+    let required = thread_mode(kind);
+    if let Some(mode) = mode
+        && mode != required
+    {
+        return Err(CadError::InvalidParameter(format!(
+            "mode: для резьбы kind \"{}\" допустим только режим {}",
+            match kind {
+                ThreadKind::External => "external",
+                ThreadKind::Internal => "internal",
+            },
+            mode_name(required)
+        )));
+    }
+    // ISO 68-1: H = √3/2·P; спираль идёт по радиусу впадины, вершина
+    // треугольника выступает на H/8 за номинальный радиус и срезается
+    // цилиндром, стержень поднимается до r − 5H/8.
+    let h = 3f64.sqrt() / 2.0 * pitch;
+    let major_r = diameter / 2.0;
+    let root_r = major_r - 5.0 * h / 8.0;
+    let helix_r = major_r - 7.0 * h / 8.0;
+    if root_r <= 0.0 || helix_r <= 0.0 {
+        return Err(CadError::InvalidParameter(format!(
+            "pitch: шаг {pitch} слишком велик для диаметра {diameter} — профиль вырождается \
+             (радиус спирали {helix_r}, стержня {root_r})"
+        )));
+    }
+    if !(pitch * (length / pitch)).is_finite() {
+        return Err(CadError::InvalidParameter(format!(
+            "length: длина резьбы {length} не является конечным числом"
+        )));
+    }
+    Ok((diameter, pitch))
+}
+
+/// Строит наружную резьбу (стержень с витками) диаметра `diameter` и шага
+/// `pitch`: треугольник ISO 68-1 по спирали + стержень, пересечение с
+/// цилиндром номинального диаметра (срез вершин до наружного диаметра).
+fn build_threaded_rod(
+    diameter: f64,
+    pitch: f64,
+    length: f64,
+    at: [f64; 3],
+    axis: Axis,
+    handedness: Handedness,
+) -> Result<Solid, CadError> {
+    let h = 3f64.sqrt() / 2.0 * pitch;
+    let major_r = diameter / 2.0;
+    let helix_r = major_r - 7.0 * h / 8.0;
+    let root_r = major_r - 5.0 * h / 8.0;
+    let axis_vec = axis.vector();
+    let x_ref = axis.x_ref();
+    let origin = kernel::point(at)?;
+
+    let mut helix = Edge::helix(helix_r, pitch, length, axis_vec, x_ref).map_err(|_| {
+        CadError::InvalidParameter(format!(
+            "thread: не удалось построить винтовую линию (d={diameter}, pitch={pitch}, \
+             length={length})"
+        ))
+    })?;
+    if handedness == Handedness::Left {
+        let normal = axis_vec.cross(x_ref).normalize();
+        helix = helix.mirror(DVec3::ZERO, normal);
+    }
+    if origin != DVec3::ZERO {
+        helix = helix.translate(origin);
+    }
+    let start = helix.start_point();
+    let tangent = helix.start_tangent().try_normalize().ok_or_else(|| {
+        CadError::InvalidParameter("thread: у спирали нет касательной на старте".to_string())
+    })?;
+    let triangle = [
+        DVec3::new(0.0, -pitch / 2.0, 0.0),
+        DVec3::new(h, 0.0, 0.0),
+        DVec3::new(0.0, pitch / 2.0, 0.0),
+    ];
+    let profile: Vec<Edge> = Edge::polygon(&triangle)
+        .map_err(|_| CadError::BooleanFailed)?
+        .into_iter()
+        .map(|edge| edge.align_z(tangent, x_ref).translate(start))
+        .collect();
+    let thread = Solid::sweep(&profile, &[helix], Frame::Up(axis_vec))
+        .map_err(|_| CadError::BooleanFailed)?;
+
+    let margin = pitch;
+    let shaft_length = length + 2.0 * margin;
+    let shaft =
+        Solid::cylinder(root_r, axis_vec * shaft_length).translate(origin - axis_vec * margin);
+    let crest = Solid::cylinder(major_r, axis_vec * length).translate(origin);
+    let shafted = boolean::union(&thread, &shaft, BOOLEAN_TOL)?;
+    boolean::intersection(&shafted, &crest, BOOLEAN_TOL)
+}
+
+/// Строит тело резьбы: наружная — стержень с витками, внутренняя — резьбовой
+/// инструмент (наружная резьба диаметра `diameter + clearance`), который
+/// затем вырезается из тела в [`apply_thread`].
+#[allow(clippy::too_many_arguments)]
+fn build_thread(
+    kind: ThreadKind,
+    standard: Option<&str>,
+    diameter: Option<f64>,
+    pitch: Option<f64>,
+    length: f64,
+    at: [f64; 3],
+    axis: Axis,
+    handedness: Handedness,
+    clearance: Option<f64>,
+    mode: Option<Mode>,
+) -> Result<Solid, CadError> {
+    let (diameter, pitch) =
+        validate_thread(kind, standard, diameter, pitch, length, at, clearance, mode)?;
+    match kind {
+        ThreadKind::External => build_threaded_rod(diameter, pitch, length, at, axis, handedness),
+        ThreadKind::Internal => {
+            let clearance = clearance.unwrap_or(DEFAULT_THREAD_CLEARANCE);
+            build_threaded_rod(diameter + clearance, pitch, length, at, axis, handedness)
+        }
+    }
+}
+
+/// Применяет [`FeatureKind::Thread`]: наружная добавляется булевым `union`,
+/// внутренняя вырезается (`cut`) из уже построенного тела.
+fn apply_thread(
+    solid: Option<&Solid>,
+    kind: &FeatureKind,
+    base_dir: Option<&Path>,
+) -> Result<Solid, CadError> {
+    let FeatureKind::Thread {
+        kind: thread_kind, ..
+    } = kind
+    else {
+        unreachable!("apply_thread вызван не для Thread");
+    };
+    match thread_kind {
+        ThreadKind::External => {
+            let (_, tool) = build_feature(kind, base_dir)?;
+            apply_tool(solid, Mode::Add, tool)
+        }
+        ThreadKind::Internal => {
+            let body = solid.ok_or_else(|| {
+                CadError::InvalidParameter(
+                    "thread: внутренняя резьба (kind \"internal\") вырезается из уже \
+                     построенного тела и не может быть первой фичей"
+                        .to_string(),
+                )
+            })?;
+            let (_, tool) = build_feature(kind, base_dir)?;
+            combine(body, Mode::Cut, &tool)
+        }
+    }
+}
+
 /// Строит примитив фичи и возвращает его режим применения.
 ///
 /// [`FeatureKind::FilletAll`], [`FeatureKind::ChamferAll`], `Shell`,
@@ -3039,6 +3461,32 @@ fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, S
                 *at,
                 *axis,
                 *handedness,
+            )?,
+        ),
+        FeatureKind::Thread {
+            kind,
+            standard,
+            diameter,
+            pitch,
+            length,
+            at,
+            axis,
+            handedness,
+            clearance,
+            mode,
+        } => (
+            thread_mode(*kind),
+            build_thread(
+                *kind,
+                standard.as_deref(),
+                *diameter,
+                *pitch,
+                *length,
+                *at,
+                *axis,
+                *handedness,
+                *clearance,
+                *mode,
             )?,
         ),
         FeatureKind::Step {

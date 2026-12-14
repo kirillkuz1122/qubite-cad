@@ -1049,6 +1049,89 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 );
             }
         }
+        "thread" => {
+            let thread_kind = match obj.get("kind").and_then(Value::as_str) {
+                Some(kind @ ("external" | "internal")) => kind,
+                _ => {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        "kind: ожидается \"external\" или \"internal\"",
+                    )
+                    .with_path(format!("{BASE}/kind")));
+                }
+            };
+            positive_number(obj, "length", BASE)?;
+            optional_at(obj, BASE)?;
+            if let Some(axis) = obj.get("axis")
+                && !matches!(axis.as_str(), Some("x" | "y" | "z"))
+            {
+                return Err(ToolError::new(E_ARG, "axis: допустимо x, y или z")
+                    .with_path(format!("{BASE}/axis")));
+            }
+            if let Some(handedness) = obj.get("handedness")
+                && !matches!(handedness.as_str(), Some("right" | "left"))
+            {
+                return Err(
+                    ToolError::new(E_ARG, "handedness: допустимо right или left")
+                        .with_path(format!("{BASE}/handedness")),
+                );
+            }
+            if let Some(clearance) = obj.get("clearance")
+                && !clearance.is_null()
+            {
+                let Some(num) = finite_number(clearance) else {
+                    return Err(ToolError::new(E_ARG, "clearance: ожидается число")
+                        .with_path(format!("{BASE}/clearance")));
+                };
+                if num < 0.0 || num > MAX_COORD {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!("clearance: ожидается число от 0 до {MAX_COORD}, получено {num}"),
+                    )
+                    .with_path(format!("{BASE}/clearance")));
+                }
+            }
+            if let Some(mode) = obj.get("mode") {
+                let expected = if thread_kind == "external" {
+                    "add"
+                } else {
+                    "cut"
+                };
+                if mode.as_str() != Some(expected) {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!(
+                            "mode: для резьбы kind \"{thread_kind}\" допустим только режим {expected}"
+                        ),
+                    )
+                    .with_path(format!("{BASE}/mode")));
+                }
+            }
+            let standard = obj.get("standard").filter(|value| !value.is_null());
+            if let Some(standard) = standard
+                && !standard
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+            {
+                return Err(ToolError::new(E_ARG, "standard: ожидается непустая строка")
+                    .with_path(format!("{BASE}/standard")));
+            }
+            let has_diameter = obj.get("diameter").is_some_and(|value| !value.is_null());
+            let has_pitch = obj.get("pitch").is_some_and(|value| !value.is_null());
+            if standard.is_none() && !(has_diameter && has_pitch) {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "thread: укажите standard (M3…M20 или M10x1.5) либо оба поля diameter и pitch",
+                )
+                .with_path(format!("{BASE}/standard")));
+            }
+            if has_diameter {
+                positive_number(obj, "diameter", BASE)?;
+            }
+            if has_pitch {
+                positive_number(obj, "pitch", BASE)?;
+            }
+        }
         "step" => {
             let Some(path) = obj.get("path") else {
                 return Err(ToolError::new(E_ARG, "поле path обязательно")
@@ -1156,7 +1239,7 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 E_SCHEMA,
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
-                     extrude, sketch_extrude, revolve, loft, sweep, coil, step, fillet_all, \
+                     extrude, sketch_extrude, revolve, loft, sweep, coil, thread, step, fillet_all, \
                      chamfer_all, hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror"
                 ),
             )
@@ -1192,6 +1275,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::Loft { .. } => "loft",
         FeatureKind::Sweep { .. } => "sweep",
         FeatureKind::Coil { .. } => "coil",
+        FeatureKind::Thread { .. } => "thread",
         FeatureKind::Step { .. } => "step",
         FeatureKind::FilletAll { .. } => "fillet_all",
         FeatureKind::ChamferAll { .. } => "chamfer_all",
@@ -1219,6 +1303,10 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::Coil { mode, .. }
         | FeatureKind::Step { mode, .. }
         | FeatureKind::Hole { mode, .. } => Some(mode_name(*mode)),
+        FeatureKind::Thread { kind, .. } => Some(match kind {
+            qubite_cad::part::ThreadKind::External => "add",
+            qubite_cad::part::ThreadKind::Internal => "cut",
+        }),
         FeatureKind::FilletAll { .. }
         | FeatureKind::ChamferAll { .. }
         | FeatureKind::Shell { .. }
@@ -1343,6 +1431,28 @@ pub fn feature_summary(feature: &Feature) -> String {
             num(*pitch),
             num(*turns)
         ),
+        FeatureKind::Thread {
+            kind,
+            standard,
+            diameter,
+            pitch,
+            length,
+            ..
+        } => {
+            let kind = match kind {
+                qubite_cad::part::ThreadKind::External => "external",
+                qubite_cad::part::ThreadKind::Internal => "internal",
+            };
+            let size = match standard {
+                Some(standard) => standard.clone(),
+                None => format!(
+                    "d{}×{}",
+                    num(diameter.unwrap_or(0.0)),
+                    num(pitch.unwrap_or(0.0))
+                ),
+            };
+            format!("thread {kind} {size} L={}", num(*length))
+        }
         FeatureKind::Step { path, at, .. } => {
             format!("step {} @ {}", path, vec3_text(*at))
         }

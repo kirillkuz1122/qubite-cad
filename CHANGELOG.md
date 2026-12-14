@@ -3,6 +3,11 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Резьба `thread`:** внешняя (`kind: "external"` — первая фича или `union`) и внутренняя (`kind: "internal"` — только `cut` по уже построенному телу, `clearance` по умолчанию 0.1 мм; для FDM 0.2–0.3). Размер задаётся `standard` (`M3`…`M20` — шаг из таблицы ISO 261, или `M10x1.5`) либо парой `diameter` + `pitch`; поддерживаются `length`, `at`, `axis` (`x|y|z`) и `handedness` (`right|left`). Геометрия — винтовой sweep треугольника ISO 68-1 (`H = √3/2·P`) со стержнем и срезом по наружному диаметру; валидация параметров и невалидного `standard` при чтении JSON. Пример `examples/parts/thread_m10.json`, тесты `tests/thread.rs` (объём/габариты, стандарты, внутренняя резьба, STEP и JSON round-trip).
+
 ## [0.6.0] — 2026-12-14
 
 ### Added
