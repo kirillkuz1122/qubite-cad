@@ -571,6 +571,8 @@ fn tool_new_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
         schema_version: SCHEMA_VERSION,
         name: name.to_string(),
         units: UNITS_MM.to_string(),
+        rollback: None,
+        next_feature_id: 0,
         features: Vec::new(),
     };
     let part_id = server
@@ -691,11 +693,21 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let index_arg = opt_usize(obj, "index")?;
     let check = opt_bool(obj, "check", true)?;
 
-    let (feature, feature_name) = parse_feature(feature_json)?;
+    let (mut feature, feature_name) = parse_feature(feature_json)?;
     let (len, rollback) = {
         let doc = server.store.get(&part_id)?;
         (doc.part.features.len(), doc.rollback)
     };
+    // Новый id по тем же правилам, что в history::apply (монотонно, >= 1).
+    let new_id = {
+        let doc = server.store.get(&part_id)?;
+        let max_id = doc.part.features.iter().map(|f| f.id).max().unwrap_or(0);
+        doc.part.next_feature_id.max(max_id + 1).max(1)
+    };
+    feature.id = new_id;
+    if feature.name.is_none() {
+        feature.name = feature_name.clone();
+    }
     if len >= MAX_FEATURES {
         return Err(ToolError::new(
             E_LIMIT,
@@ -718,6 +730,8 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         schema_version: SCHEMA_VERSION,
         name: server.store.get(&part_id)?.part.name.clone(),
         units: UNITS_MM.to_string(),
+        rollback: None,
+        next_feature_id: new_id + 1,
         features: candidate_features,
     };
 
@@ -733,6 +747,8 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
             schema_version: candidate.schema_version,
             name: candidate.name.clone(),
             units: candidate.units.clone(),
+            rollback: None,
+            next_feature_id: candidate.next_feature_id,
             features: candidate.features[..check_count].to_vec(),
         };
         match build_solid(&check_part) {
@@ -752,6 +768,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
 
     let doc = server.store.get_mut(&part_id)?;
     doc.part.features.insert(index, feature);
+    doc.part.next_feature_id = doc.part.next_feature_id.max(new_id + 1);
     if doc.feature_names.len() < doc.part.features.len() - 1 {
         doc.feature_names.resize(doc.part.features.len() - 1, None);
     }

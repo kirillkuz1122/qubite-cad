@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use qubite_cad::Solid;
 use qubite_cad::error::CadError;
-use qubite_cad::part::{Feature, Mode, Part};
+use qubite_cad::part::{Feature, FeatureKind, Mode, Part};
 use serde_json::{Map, Value, json};
 
 /// Коды доменных ошибок (см. `docs/ideas/mcp-server.md`, §2).
@@ -201,6 +201,8 @@ fn find_failing_index(part: &Part) -> Option<usize> {
             schema_version: part.schema_version,
             name: part.name.clone(),
             units: part.units.clone(),
+            rollback: None,
+            next_feature_id: part.next_feature_id,
             features: part.features[..count].to_vec(),
         };
         if prefix.evaluate().is_err() {
@@ -676,30 +678,30 @@ pub fn parse_feature(value: &Value) -> Result<(Feature, Option<String>), ToolErr
 
 /// Имя типа фичи (как в JSON).
 pub fn feature_type_name(feature: &Feature) -> &'static str {
-    match feature {
-        Feature::Box { .. } => "box",
-        Feature::Cylinder { .. } => "cylinder",
-        Feature::Sphere { .. } => "sphere",
-        Feature::Cone { .. } => "cone",
-        Feature::Extrude { .. } => "extrude",
-        Feature::SketchExtrude { .. } => "sketch_extrude",
-        Feature::Revolve { .. } => "revolve",
-        Feature::FilletAll { .. } => "fillet_all",
-        Feature::ChamferAll { .. } => "chamfer_all",
+    match &feature.kind {
+        FeatureKind::Box { .. } => "box",
+        FeatureKind::Cylinder { .. } => "cylinder",
+        FeatureKind::Sphere { .. } => "sphere",
+        FeatureKind::Cone { .. } => "cone",
+        FeatureKind::Extrude { .. } => "extrude",
+        FeatureKind::SketchExtrude { .. } => "sketch_extrude",
+        FeatureKind::Revolve { .. } => "revolve",
+        FeatureKind::FilletAll { .. } => "fillet_all",
+        FeatureKind::ChamferAll { .. } => "chamfer_all",
     }
 }
 
 /// Режим фичи (у `fillet_all`/`chamfer_all` его нет).
 pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
-    match feature {
-        Feature::Box { mode, .. }
-        | Feature::Cylinder { mode, .. }
-        | Feature::Sphere { mode, .. }
-        | Feature::Cone { mode, .. }
-        | Feature::Extrude { mode, .. }
-        | Feature::SketchExtrude { mode, .. }
-        | Feature::Revolve { mode, .. } => Some(mode_name(*mode)),
-        Feature::FilletAll { .. } | Feature::ChamferAll { .. } => None,
+    match &feature.kind {
+        FeatureKind::Box { mode, .. }
+        | FeatureKind::Cylinder { mode, .. }
+        | FeatureKind::Sphere { mode, .. }
+        | FeatureKind::Cone { mode, .. }
+        | FeatureKind::Extrude { mode, .. }
+        | FeatureKind::SketchExtrude { mode, .. }
+        | FeatureKind::Revolve { mode, .. } => Some(mode_name(*mode)),
+        FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => None,
     }
 }
 
@@ -726,15 +728,15 @@ fn vec3_text(at: [f64; 3]) -> String {
 
 /// Короткое описание фичи для `list_features`.
 pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
-    let body = match feature {
-        Feature::Box { size, at, .. } => format!(
+    let body = match &feature.kind {
+        FeatureKind::Box { size, at, .. } => format!(
             "box {}×{}×{} @ {}",
             num(size[0]),
             num(size[1]),
             num(size[2]),
             vec3_text(*at)
         ),
-        Feature::Cylinder {
+        FeatureKind::Cylinder {
             radius, height, at, ..
         } => format!(
             "cylinder r={} h={} @ {}",
@@ -742,10 +744,10 @@ pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
             num(*height),
             vec3_text(*at)
         ),
-        Feature::Sphere { radius, at, .. } => {
+        FeatureKind::Sphere { radius, at, .. } => {
             format!("sphere r={} @ {}", num(*radius), vec3_text(*at))
         }
-        Feature::Cone {
+        FeatureKind::Cone {
             radius, height, at, ..
         } => format!(
             "cone r={} h={} @ {}",
@@ -753,7 +755,7 @@ pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
             num(*height),
             vec3_text(*at)
         ),
-        Feature::Extrude {
+        FeatureKind::Extrude {
             profile,
             height,
             at,
@@ -764,7 +766,7 @@ pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
             profile_name(profile),
             vec3_text(*at)
         ),
-        Feature::SketchExtrude {
+        FeatureKind::SketchExtrude {
             sketch, height, at, ..
         } => format!(
             "sketch_extrude h={} точек={} линий={} @ {}",
@@ -773,7 +775,7 @@ pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
             sketch.lines.len(),
             vec3_text(*at)
         ),
-        Feature::Revolve {
+        FeatureKind::Revolve {
             profile,
             angle_deg,
             at,
@@ -784,8 +786,8 @@ pub fn feature_summary(feature: &Feature, name: Option<&str>) -> String {
             profile_name(profile),
             vec3_text(*at)
         ),
-        Feature::FilletAll { radius } => format!("fillet_all r={}", num(*radius)),
-        Feature::ChamferAll { distance } => format!("chamfer_all d={}", num(*distance)),
+        FeatureKind::FilletAll { radius } => format!("fillet_all r={}", num(*radius)),
+        FeatureKind::ChamferAll { distance } => format!("chamfer_all d={}", num(*distance)),
     };
     match name.filter(|n| !n.is_empty()) {
         Some(name) => format!("{name}: {body}"),
@@ -933,6 +935,8 @@ impl PartDoc {
             schema_version: self.part.schema_version,
             name: self.part.name.clone(),
             units: self.part.units.clone(),
+            rollback: None,
+            next_feature_id: self.part.next_feature_id,
             features: self.part.features.iter().take(count).cloned().collect(),
         }
     }
