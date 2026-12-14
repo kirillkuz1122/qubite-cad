@@ -161,10 +161,7 @@ fn run_list(cli: &Cli, args: &ParamsListArgs) -> Result<ExitCode, CadError> {
         if parameters.is_empty() {
             println!("  параметров нет");
         } else {
-            println!(
-                "{:<16} {:<24} {:<16} Ед.",
-                "Имя", "Выражение", "Значение"
-            );
+            println!("{:<16} {:<24} {:<16} Ед.", "Имя", "Выражение", "Значение");
             for (param_name, param_value) in &parameters {
                 let expression = match param_value {
                     ParamValue::Number(number) => format_number(*number),
