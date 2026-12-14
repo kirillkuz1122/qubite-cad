@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "rounded_plate",
+  "units": "mm",
+  "features": [
+    { "type": "box", "mode": "add", "size": [100, 60, 10], "at": [0, 0, 0] },
+    { "type": "fillet_all", "radius": 5 }
+  ]
+}

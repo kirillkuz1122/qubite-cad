@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "plate_hole",
+  "units": "mm",
+  "features": [
+    { "type": "extrude", "mode": "add", "height": 2, "at": [0, 0, 0], "profile": { "type": "plate", "outer": [[-40, -30], [40, -30], [40, 30], [-40, 30]], "holes": [{ "radius": 15, "center": [0, 0] }] } }
+  ]
+}

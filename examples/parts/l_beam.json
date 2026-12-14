@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "l_beam",
+  "units": "mm",
+  "features": [
+    { "type": "extrude", "mode": "add", "profile": { "type": "polygon", "points": [[0, 0], [4, 0], [4, 1], [1, 1], [1, 3], [0, 3]] }, "height": 120, "at": [0, 0, 0] }
+  ]
+}
