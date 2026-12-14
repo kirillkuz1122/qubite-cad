@@ -1,108 +1,79 @@
 //! Булевы операции над [`Solid`] (объединение, разность, пересечение).
 //!
-//! Реализация — тонкая обёртка над `truck-shapeops`:
-//! - [`union`] → [`truck_shapeops::or`];
-//! - [`intersection`] → [`truck_shapeops::and`];
-//! - [`difference`] → `A ∧ ¬B`, то есть [`truck_shapeops::and`] с инвертированной копией `b`.
+//! Реализация — тонкая обёртка над `cadrum` (`Boolean` = ленивое дерево
+//! выражений, вычисляемое одним проходом `BOPAlgo_CellsBuilder` из
+//! OpenCASCADE 8.0.2):
+//! - [`union`] → `a + b`;
+//! - [`difference`] → `a - b`;
+//! - [`intersection`] → `a * b`.
 //!
-//! # Ограничения `truck-shapeops` 0.4
+//! # Ограничения и отличия от `truck-shapeops`
 //!
-//! - Поддерживаются только **трансверсальные** пересечения граней. Если грани касаются
-//!   (общая плоскость, ребро или вершина без пересечения тел по объёму), операция может
-//!   вернуть `None` или геометрически неверный результат — это ограничение движка, а не
-//!   обёртки.
-//! - Производительность: пересечения ищутся прямым перебором пар граней с триангуляцией
-//!   (`truck_meshalgo`) без BSP/octree, поэтому время растёт как `O(n·m)` по числу граней.
-//!   На десятках граней это доли секунды, на сотнях — уже секунды.
-//! - Допуск `tol` должен быть не меньше `truck::TOLERANCE` (1e-6): сам движок паникует на
-//!   меньших значениях (`nonpositive_tolerance!`), поэтому такие значения отсекаются здесь
-//!   как [`CadError::InvalidParameter`].
+//! - OpenCASCADE корректно обрабатывает **касательные** грани, рёбра и вершины
+//!   (общая плоскость, касание по линии), на которых старый движок падал или
+//!   возвращал `None`.
+//! - Допуск `tol` сохранён в сигнатуре ради совместимости API, валидируется
+//!   (`> 0`, конечное число) и **не используется**: точность булевых операций
+//!   задаётся внутренними допусками OCCT (`Precision::Confusion`, 1e-7) и не
+//!   настраивается через `cadrum`.
+//! - `cadrum` возвращает `Vec<Solid>`: результат может распасться на несколько
+//!   тел (например, объединение непересекающихся тел или разность, разрезающая
+//!   тело на части). Наш API возвращает одно тело, поэтому такой результат —
+//!   [`CadError::BooleanFailed`]. Пустой результат (непересекающиеся тела в
+//!   `intersection`) — тоже [`CadError::BooleanFailed`].
 //! - Результат — новое тело; входные `Solid` не изменяются.
 
-use truck_modeling::Solid;
-use truck_shapeops::{and, or};
+use cadrum::Solid;
 
 use crate::error::CadError;
 
-/// Минимальный допуск, который принимает `truck-shapeops`
-/// (`truck_base::tolerance::TOLERANCE`, реэкспортируется как `truck_modeling::base::TOLERANCE`).
-///
-/// Меньшие значения приводят к `assert!` внутри `truck-shapeops`, поэтому отсекаются до вызова.
-const MIN_TOL: f64 = truck_modeling::base::TOLERANCE;
-
 /// Проверяет допуск булевой операции.
 ///
-/// Требования: конечное число, строго больше нуля и не меньше [`MIN_TOL`].
+/// Требования: конечное число, строго больше нуля. Верхняя граница не
+/// проверяется: `tol` в `cadrum` не передаётся.
 fn validate_tol(tol: f64) -> Result<(), CadError> {
     if !tol.is_finite() || tol <= 0.0 {
         return Err(CadError::InvalidParameter(format!(
             "tolerance must be a positive finite number, got {tol}"
         )));
     }
-    if tol < MIN_TOL {
-        return Err(CadError::InvalidParameter(format!(
-            "tolerance {tol} is below truck minimum tolerance {MIN_TOL}"
-        )));
-    }
     Ok(())
 }
 
-/// Количество граней во всех оболочках тела.
-fn face_count(solid: &Solid) -> usize {
-    solid.boundaries().iter().map(|shell| shell.face_iter().count()).sum()
-}
-
-/// Проверяет, что тело пригодно как вход булевой операции.
+/// Приводит результат вычисления `cadrum` к одному телу.
 ///
-/// `truck-shapeops` разыменовывает первую оболочку без проверки, поэтому пустое тело
-/// (без оболочек или с пустыми оболочками) отсекается заранее.
-fn validate_solid(solid: &Solid) -> Result<(), CadError> {
-    if solid.boundaries().is_empty() || face_count(solid) == 0 {
-        return Err(CadError::BooleanFailed);
+/// Ошибки движка (в том числе `NotOne(n)` — результат распался на несколько
+/// тел или пуст) и пустой список тел означают одно и то же для вызывающего
+/// кода: [`CadError::BooleanFailed`].
+fn finish(result: Result<Vec<Solid>, cadrum::Error>) -> Result<Solid, CadError> {
+    match result {
+        Ok(mut solids) if solids.len() == 1 => Ok(solids.pop().expect("len == 1")),
+        Ok(_) => Err(CadError::BooleanFailed),
+        Err(_) => Err(CadError::BooleanFailed),
     }
-    Ok(())
-}
-
-/// Превращает результат `truck-shapeops` в `Result`, отбраковывая пустую геометрию.
-///
-/// `truck-shapeops` возвращает `None` при неудаче пересечения и `Some`, но с пустым телом,
-/// когда пересечение оказалось пустым (например, `AND` двух непересекающихся тел).
-/// Оба случая для вызывающего кода одинаковы — [`CadError::BooleanFailed`].
-fn finish(result: Option<Solid>) -> Result<Solid, CadError> {
-    let solid = result.ok_or(CadError::BooleanFailed)?;
-    if solid.boundaries().is_empty() || face_count(&solid) == 0 {
-        return Err(CadError::BooleanFailed);
-    }
-    Ok(solid)
 }
 
 /// Объединение двух тел: `a ∪ b`.
 ///
 /// # Errors
 ///
-/// - [`CadError::InvalidParameter`] — `tol` не положителен, не конечен или меньше 1e-6;
-/// - [`CadError::BooleanFailed`] — движок не смог построить результат (вырожденная
-///   геометрия, касательные грани) или результат пуст.
+/// - [`CadError::InvalidParameter`] — `tol` не положителен или не конечен;
+/// - [`CadError::BooleanFailed`] — движок не смог построить результат или
+///   результат распался на несколько несвязных тел.
 pub fn union(a: &Solid, b: &Solid, tol: f64) -> Result<Solid, CadError> {
     validate_tol(tol)?;
-    validate_solid(a)?;
-    validate_solid(b)?;
-    finish(or(a, b, tol))
+    finish((a + b).build_vec())
 }
 
-/// Разность двух тел: `a ∖ b` = `a ∧ ¬b`.
+/// Разность двух тел: `a ∖ b`.
 ///
 /// # Errors
 ///
 /// См. [`union`].
 pub fn difference(a: &Solid, b: &Solid, tol: f64) -> Result<Solid, CadError> {
     validate_tol(tol)?;
-    validate_solid(a)?;
-    validate_solid(b)?;
-    // `not` инвертирует ориентацию граней у копии: входное тело `b` остаётся нетронутым.
-    let mut inverted_b = b.clone();
-    inverted_b.not();
-    finish(and(a, &inverted_b, tol))
+    // Оператор `-` не меняет входные тела: `Boolean` хранит ссылки на них.
+    finish((a - b).build_vec())
 }
 
 /// Пересечение двух тел: `a ∩ b`.
@@ -113,7 +84,5 @@ pub fn difference(a: &Solid, b: &Solid, tol: f64) -> Result<Solid, CadError> {
 /// [`CadError::BooleanFailed`].
 pub fn intersection(a: &Solid, b: &Solid, tol: f64) -> Result<Solid, CadError> {
     validate_tol(tol)?;
-    validate_solid(a)?;
-    validate_solid(b)?;
-    finish(and(a, b, tol))
+    finish((a * b).build_vec())
 }

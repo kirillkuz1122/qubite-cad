@@ -1,27 +1,16 @@
 //! Интеграционные тесты примитивов ядра: размеры, позиционирование и валидация.
 
+use std::path::{Path, PathBuf};
+
+use cadrum::{Solid, Step};
+
 use qubite_cad::error::CadError;
+use qubite_cad::io::export_step;
 use qubite_cad::kernel::{make_box, make_cone, make_cylinder, make_sphere};
-use truck_modeling::*;
-use truck_stepio::out;
-use truck_topology::compress::CompressedSolid;
 
-/// Число точек выборки на каждом ребре при вычислении габаритов.
-const SPAN: usize = 512;
-
-/// Габаритный ящик тела по выборке точек на его рёбрах.
+/// Габаритный ящик тела: `(min, max)`.
 fn bounds(solid: &Solid) -> ([f64; 3], [f64; 3]) {
-    let mut bbox = BoundingBox::<Point3>::new();
-    for edge in solid.edge_iter() {
-        let curve = edge.oriented_curve();
-        let (t0, t1) = curve.range_tuple();
-        for i in 0..=SPAN {
-            let t = t0 + (t1 - t0) * (i as f64 / SPAN as f64);
-            bbox.push(curve.subs(t));
-        }
-    }
-    assert!(!bbox.is_empty(), "тело пустое: у него нет рёбер");
-    let (min, max) = (bbox.min(), bbox.max());
+    let [min, max] = solid.bounding_box();
     ([min.x, min.y, min.z], [max.x, max.y, max.z])
 }
 
@@ -44,93 +33,86 @@ fn assert_bounds(solid: &Solid, expected_min: [f64; 3], expected_max: [f64; 3], 
     }
 }
 
-/// Тело должно быть замкнутым, связным и без вырожденных вершин.
-fn assert_valid_solid(solid: &Solid) {
-    assert!(solid.face_iter().count() > 0, "у тела нет граней");
-    assert!(solid.edge_iter().count() > 0, "у тела нет рёбер");
-    // Повторная валидация всех оболочек: замкнутость, связность, многообразие.
-    let shells = solid.boundaries().clone();
-    Solid::try_new(shells).expect("тело должно быть замкнутым многообразием");
-}
-
-/// Полная проверка согласованности топологии и геометрии.
-///
-/// Применима только к телам без вырожденных вершин: в `truck` 0.6 проверка
-/// `is_geometric_consistent` уходит в бесконечную рекурсию на телах вращения
-/// с полюсом (вершина конуса, полюса сферы), поэтому для них достаточно
-/// `Solid::try_new` и выгрузки в STEP.
-fn assert_geometrically_consistent(solid: &Solid) {
+/// Проверка объёма тела: геометрия построена правильно, а не просто непустая.
+fn assert_volume(solid: &Solid, expected: f64, tol: f64) {
+    let actual = solid.volume();
     assert!(
-        solid.is_geometric_consistent(),
-        "топология и геометрия тела рассогласованы"
+        (actual - expected).abs() <= tol,
+        "объём {actual}, ожидалось {expected} (допуск {tol})"
     );
 }
 
-fn is_invalid_parameter<T: std::fmt::Debug>(result: std::result::Result<T, CadError>) -> bool {
+fn is_invalid_parameter<T: std::fmt::Debug>(result: Result<T, CadError>) -> bool {
     match result {
         Err(CadError::InvalidParameter(_)) => true,
         other => panic!("ожидалась CadError::InvalidParameter, получено {other:?}"),
     }
 }
 
+/// Уникальная пустая директория под `CARGO_TARGET_TMPDIR`.
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("qc-kernel-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("failed to create scratch dir");
+    dir
+}
+
 #[test]
 fn box_builds_at_given_center() {
     let solid = make_box([2.0, 1.5, 0.8], [10.0, -3.0, 2.0]).expect("box должен строиться");
 
-    assert_eq!(solid.face_iter().count(), 6, "у параллелепипеда 6 граней");
-    assert!(
-        solid.vertex_iter().count() >= 8,
-        "у параллелепипеда минимум 8 вершин"
-    );
+    assert_eq!(solid.iter_face().count(), 6, "у параллелепипеда 6 граней");
+    assert_eq!(solid.iter_edge().count(), 12, "у параллелепипеда 12 рёбер");
     // at — центр габаритной области.
-    assert_bounds(&solid, [9.0, -3.75, 1.6], [11.0, -2.25, 2.4], 1e-9);
-    assert_valid_solid(&solid);
-    assert_geometrically_consistent(&solid);
+    assert_bounds(&solid, [9.0, -3.75, 1.6], [11.0, -2.25, 2.4], 1e-6);
+    assert_volume(&solid, 2.0 * 1.5 * 0.8, 1e-6);
 }
 
 #[test]
 fn cylinder_builds_on_base_center() {
     let solid = make_cylinder(1.0, 2.0, 32, [5.0, 5.0, 1.0]).expect("cylinder должен строиться");
 
-    // Как минимум дно, бок и верх (truck может дробить бок на части).
+    // Дно, бок и верх.
     assert!(
-        solid.face_iter().count() >= 3,
+        solid.iter_face().count() >= 3,
         "цилиндр: дно, бок, верх, получено {}",
-        solid.face_iter().count()
+        solid.iter_face().count()
     );
     // at — центр основания, тело растёт в +Z.
-    assert_bounds(&solid, [4.0, 4.0, 1.0], [6.0, 6.0, 3.0], 1e-3);
-    assert_valid_solid(&solid);
-    assert_geometrically_consistent(&solid);
+    assert_bounds(&solid, [4.0, 4.0, 1.0], [6.0, 6.0, 3.0], 1e-6);
+    assert_volume(&solid, std::f64::consts::PI * 2.0, 1e-6);
 }
 
 #[test]
 fn sphere_builds_at_given_center() {
     let solid = make_sphere(1.5, 24, [-2.0, 0.0, 4.0]).expect("sphere должен строиться");
 
-    // Как минимум два полюсных куска (truck может дробить на сектора).
     assert!(
-        solid.face_iter().count() >= 2,
-        "сфера: минимум два куска, получено {}",
-        solid.face_iter().count()
+        solid.iter_face().count() >= 1,
+        "у сферы должна быть хотя бы одна грань"
     );
-    assert_bounds(&solid, [-3.5, -1.5, 2.5], [-0.5, 1.5, 5.5], 1e-3);
-    assert_valid_solid(&solid);
+    assert_bounds(&solid, [-3.5, -1.5, 2.5], [-0.5, 1.5, 5.5], 1e-6);
+    assert_volume(
+        &solid,
+        4.0 / 3.0 * std::f64::consts::PI * 1.5_f64.powi(3),
+        1e-6,
+    );
 }
 
 #[test]
 fn cone_builds_on_base_center() {
     let solid = make_cone(1.0, 3.0, 16, [0.0, 0.0, 0.0]).expect("cone должен строиться");
 
-    // Как минимум дно и бок.
+    // Дно и бок.
     assert!(
-        solid.face_iter().count() >= 2,
+        solid.iter_face().count() >= 2,
         "конус: минимум дно и бок, получено {}",
-        solid.face_iter().count()
+        solid.iter_face().count()
     );
     // Основание в z = at.z, вершина в at.z + height.
-    assert_bounds(&solid, [-1.0, -1.0, 0.0], [1.0, 1.0, 3.0], 1e-3);
-    assert_valid_solid(&solid);
+    assert_bounds(&solid, [-1.0, -1.0, 0.0], [1.0, 1.0, 3.0], 1e-6);
+    assert_volume(&solid, std::f64::consts::PI * 3.0 / 3.0, 1e-6);
 }
 
 #[test]
@@ -229,9 +211,10 @@ fn cone_rejects_bad_parameters() {
     }
 }
 
-/// Тело примитива должно выгружаться в STEP и разбираться обратно.
+/// Тело примитива должно выгружаться в STEP и читаться обратно с тем же объёмом.
 #[test]
 fn primitives_export_to_valid_step() {
+    let dir = scratch_dir("step");
     let solids = [
         ("box", make_box([2.0, 1.0, 0.5], [1.0, 2.0, 3.0]).unwrap()),
         (
@@ -243,21 +226,31 @@ fn primitives_export_to_valid_step() {
     ];
 
     for (name, solid) in solids {
-        let compressed: CompressedSolid<Point3, Curve, Surface> = solid.compress();
-        let step = out::CompleteStepDisplay::new(
-            out::StepModel::from(&compressed),
-            out::StepHeaderDescriptor {
-                organization_system: "Qubite-CAD".to_owned(),
-                ..Default::default()
-            },
-        )
-        .to_string();
+        let path = dir.join(format!("{name}.step"));
+        export_step(&solid, &path).unwrap_or_else(|err| panic!("{name}: export_step: {err}"));
 
+        let text = std::fs::read_to_string(&path).expect("STEP должен быть UTF-8");
         assert!(
-            step.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"),
+            text.starts_with("ISO-10303-21;"),
+            "{name}: неверная преамбула STEP"
+        );
+        assert!(
+            text.contains("MANIFOLD_SOLID_BREP")
+                || text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"),
             "{name}: в STEP нет B-rep представления"
         );
-        ruststep::parser::parse(&step)
-            .unwrap_or_else(|err| panic!("{name}: STEP не разобрался: {err:?}"));
+
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let read_back = Solid::read_step(&mut reader, Step::default())
+            .unwrap_or_else(|err| panic!("{name}: STEP не читается обратно: {err}"));
+        assert_eq!(
+            read_back.len(),
+            1,
+            "{name}: ожидалось одно тело после чтения"
+        );
+        assert!(
+            (read_back[0].volume() - solid.volume()).abs() <= 1e-6,
+            "{name}: объём после round-trip изменился"
+        );
     }
 }

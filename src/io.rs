@@ -1,53 +1,67 @@
 //! Экспорт твёрдого тела (`Solid`) в STEP и бинарный STL.
+//!
+//! Форматы пишет `cadrum` (OpenCASCADE 8.0.2):
+//! - STEP — `Solid::write_step`, с обратным разбором `Solid::read_step`;
+//! - STL — `Solid::mesh` (тесселяция с допуском) + `Mesh::write_stl`.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 
-use truck_meshalgo::prelude::*;
-use truck_modeling::Solid;
-use truck_polymesh::stl::{self, StlType};
-use truck_stepio::out::{self, CompleteStepDisplay, StepHeaderDescriptor};
+use cadrum::{Solid, Step, Tessellation};
 
 use crate::error::CadError;
 
-/// Экспортирует тело в STEP (AP203/AP214-подобный обменный файл ISO-10303-21).
+/// Экспортирует тело в STEP (ISO-10303-21).
 ///
-/// Тело сжимается в [`CompressedSolid`](truck_topology::compress::CompressedSolid),
-/// раскладывается в STEP-текст и перед записью проверяется обратным разбором
-/// (`ruststep::parser::parse`). Ошибка разбора возвращается как
-/// [`CadError::StepValidation`] — невалидный файл на диск не попадает.
+/// Файл пишется через `Solid::write_step`, после чего **читается обратно**
+/// (`Solid::read_step`): если разбор не удался или не дал ни одного тела,
+/// возвращается [`CadError::StepValidation`]. Родительские директории
+/// создаются автоматически.
+///
+/// # Errors
+/// - [`CadError::Io`] — ошибка файловой системы;
+/// - [`CadError::StepValidation`] — записанный STEP не прошёл обратный разбор.
 pub fn export_step(solid: &Solid, path: &Path) -> Result<(), CadError> {
-    let compressed = solid.compress();
-    let display = CompleteStepDisplay::new(
-        out::StepModel::from(&compressed),
-        StepHeaderDescriptor {
-            file_name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            organization_system: "Qubite-CAD".to_string(),
-            ..Default::default()
-        },
-    );
-    let step_string = display.to_string();
-
-    ruststep::parser::parse(&step_string)
-        .map_err(|err| CadError::StepValidation(err.to_string()))?;
-
     ensure_parent_dir(path)?;
-    write_bytes(path, step_string.as_bytes())
+
+    {
+        let mut file = create_file(path)?;
+        Solid::write_step(std::slice::from_ref(solid), &mut file, Step::default())
+            .map_err(|err| map_write_error(err, path))?;
+        file.flush().map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+
+    // Валидация: файл должен читаться обратно как STEP и содержать тело.
+    let mut reader = fs::File::open(path).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let solids = Solid::read_step(&mut reader, Step::default())
+        .map_err(|err| CadError::StepValidation(err.to_string()))?;
+    if solids.is_empty() {
+        return Err(CadError::StepValidation(
+            "записанный STEP не содержит ни одного тела".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
-/// Экспортирует тело в бинарный STL, триангулируя каждую оболочку `solid`.
+/// Экспортирует тело в бинарный STL, триангулируя его с допуском `tolerance`.
 ///
-/// Допуск `tolerance` задаёт точность отклонения триангуляции от поверхности
-/// (в единицах модели) и обязан быть положительным конечным числом, иначе
-/// возвращается [`CadError::InvalidParameter`]. Меши всех оболочек
-/// сливаются в один [`PolygonMesh`](truck_polymesh::PolygonMesh).
+/// Допуск `tolerance` — максимальное отклонение грани от точной поверхности в
+/// единицах модели (абсолютное, не относительное); обязан быть положительным
+/// конечным числом, иначе [`CadError::InvalidParameter`]. Создаёт родительские
+/// директории автоматически.
 ///
-/// Если ни одна грань не дала треугольников, возвращается
-/// [`CadError::BooleanFailed`] (вырожденная геометрия) — пустой файл не пишется.
+/// # Errors
+/// - [`CadError::InvalidParameter`] — `tolerance` не положителен или не конечен;
+/// - [`CadError::BooleanFailed`] — тесселяция не дала ни одного треугольника;
+/// - [`CadError::Io`] — ошибка файловой системы.
 pub fn export_stl(solid: &Solid, path: &Path, tolerance: f64) -> Result<(), CadError> {
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err(CadError::InvalidParameter(format!(
@@ -55,35 +69,43 @@ pub fn export_stl(solid: &Solid, path: &Path, tolerance: f64) -> Result<(), CadE
         )));
     }
 
-    let mut mesh = PolygonMesh::default();
-    for shell in solid.boundaries() {
-        // robust_triangulation — вариант триангуляции, который подгоняет
-        // параметры граничных кривых под поверхность (см. truck-meshalgo).
-        let meshed = shell.robust_triangulation(tolerance);
-        let poly = meshed.to_polygon();
-        mesh.merge(poly);
-    }
-
-    if mesh.faces().triangle_iter().next().is_none() {
+    let tessellation = Tessellation {
+        deflection_linear: tolerance,
+        relative_linear: false,
+        ..Tessellation::default()
+    };
+    let mesh = Solid::mesh(std::slice::from_ref(solid), tessellation)
+        .map_err(|_| CadError::BooleanFailed)?;
+    if mesh.indices.len() < 3 {
         return Err(CadError::BooleanFailed);
     }
 
     ensure_parent_dir(path)?;
     let mut file = create_file(path)?;
-    stl::write(&mesh, &mut file, StlType::Binary).map_err(|err| match err {
-        truck_polymesh::errors::Error::FromIO(source) => CadError::Io {
+    mesh.write_stl(&mut file).map_err(|err| match err {
+        cadrum::Error::Io(source) => CadError::Io {
             path: path.to_path_buf(),
             source,
         },
-        other => CadError::Io {
-            path: path.to_path_buf(),
-            source: io::Error::other(other.to_string()),
-        },
+        // Для STL незаписываемых данных нет: всё, что не I/O, — сбой тесселяции.
+        _ => CadError::BooleanFailed,
     })?;
     file.flush().map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Маппит ошибку записи `cadrum` в [`CadError`]: I/O — в [`CadError::Io`],
+/// остальное — в [`CadError::StepValidation`].
+fn map_write_error(err: cadrum::Error, path: &Path) -> CadError {
+    match err {
+        cadrum::Error::Io(source) => CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => CadError::StepValidation(other.to_string()),
+    }
 }
 
 /// Создаёт родительские директории для `path`, если их ещё нет.
@@ -102,19 +124,6 @@ fn ensure_parent_dir(path: &Path) -> Result<(), CadError> {
 /// Создаёт (перезаписывает) файл, маппя ошибки в [`CadError::Io`].
 fn create_file(path: &Path) -> Result<fs::File, CadError> {
     fs::File::create(path).map_err(|source| CadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-/// Пишет байты в файл целиком, маппя ошибки в [`CadError::Io`].
-fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), CadError> {
-    let mut file = create_file(path)?;
-    file.write_all(bytes).map_err(|source| CadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    file.flush().map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })

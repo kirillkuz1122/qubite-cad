@@ -1,56 +1,126 @@
-//! Qubite CAD — smoke test: build a parametric cube and export to STEP.
-//! Vertical slice RB: geometry kernel (truck) → STEP output works on Linux.
+//! Qubite CAD — CLI-демо: куб с настоящим сквозным цилиндрическим отверстием.
+//!
+//! Строит куб (по умолчанию 20×20×20), вычитает сквозной цилиндр радиуса 5
+//! (булева разность силами OpenCASCADE из `cadrum`), пишет STEP и STL в
+//! `examples_output/` и печатает размеры файлов и время по этапам.
 
-use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::Instant;
 
-use truck_modeling::*;
-use truck_stepio::out;
-use truck_topology::compress::CompressedSolid;
+use clap::Parser;
+use qubite_cad::boolean::difference;
+use qubite_cad::error::CadError;
+use qubite_cad::io::{export_step, export_stl};
+use qubite_cad::kernel::{make_box, make_cylinder};
 
-fn main() {
-    let t = std::time::Instant::now();
-    // Parametric "feature": box centered at origin, driven by three dims.
-    let dims = [2.0f64, 1.5, 0.8];
-    let v = builder::vertex(Point3::new(-dims[0] / 2.0, -dims[1] / 2.0, -dims[2] / 2.0));
-    let e = builder::tsweep(&v, Vector3::new(dims[0], 0.0, 0.0));
-    let f = builder::tsweep(&e, Vector3::new(0.0, dims[1], 0.0));
-    let cube: Solid = builder::tsweep(&f, Vector3::new(0.0, 0.0, dims[2]));
+/// Допуск булевой операции (валидируется, но OpenCASCADE его не использует).
+const BOOLEAN_TOL: f64 = 1.0e-6;
 
-    // Compress to a JSON-serializable STEP model and render a STEP document.
-    let compressed: CompressedSolid<Point3, Curve, Surface> = cube.compress();
-    let step_str = out::CompleteStepDisplay::new(
-        out::StepModel::from(&compressed),
-        out::StepHeaderDescriptor {
-            organization_system: "Qubite-CAD".to_owned(),
-            ..Default::default()
-        },
-    )
-    .to_string();
+/// Строит куб с сквозным цилиндрическим отверстием и экспортирует demo.stp/demo.stl.
+#[derive(Debug, Parser)]
+#[command(
+    name = "qubite-cad",
+    version,
+    about = "Qubite CAD: демо ядра CAD (cadrum / OpenCASCADE)"
+)]
+struct Cli {
+    /// Ребро куба, мм.
+    #[arg(long, default_value_t = 20.0)]
+    size: f64,
 
-    std::fs::create_dir_all("examples_output").ok();
-    let mut f = std::fs::File::create("examples_output/box.stp").expect("create step file");
-    f.write_all(step_str.as_bytes()).expect("write step");
-    drop(f);
+    /// Радиус сквозного отверстия, мм.
+    #[arg(long, default_value_t = 5.0)]
+    hole_radius: f64,
 
-    let meta = std::fs::metadata("examples_output/box.stp").unwrap();
+    /// Допуск триангуляции STL (отклонение от поверхности), мм.
+    #[arg(long, default_value_t = 0.05)]
+    stl_tolerance: f64,
+
+    /// Каталог для demo.stp и demo.stl.
+    #[arg(long, default_value = "examples_output")]
+    out_dir: PathBuf,
+}
+
+fn main() -> Result<(), CadError> {
+    let cli = Cli::parse();
+    let total = Instant::now();
+
     println!(
-        "OK: box {}x{}x{} built in {:?}, STEP file {} bytes",
-        dims[0],
-        dims[1],
-        dims[2],
-        t.elapsed(),
-        meta.len()
+        "Qubite CAD: куб {s}×{s}×{s} мм, сквозное отверстие r={r} мм",
+        s = cli.size,
+        r = cli.hole_radius
     );
 
-    // Re-parse the STEP to prove it round-trips.
-    let parsed =
-        ruststep::parser::parse(&std::fs::read_to_string("examples_output/box.stp").unwrap())
-            .map_err(|e| format!("parse failed: {e:?}"));
-    match parsed {
-        Ok(_) => println!("STEP re-parse: Ok"),
-        Err(e) => {
-            println!("STEP re-parse: {e}");
-            std::process::exit(2);
-        }
-    }
+    // 1. Куб по центру в начале координат.
+    let t = Instant::now();
+    let cube = make_box([cli.size; 3], [0.0; 3])?;
+    let cube_time = t.elapsed();
+
+    // 2. Цилиндр-вычитатель: выше куба на 2×margin, чтобы отверстие было сквозным.
+    let t = Instant::now();
+    let margin = cli.size.max(1.0) * 0.25;
+    let cutter = make_cylinder(
+        cli.hole_radius,
+        cli.size + 2.0 * margin,
+        64,
+        [0.0, 0.0, -cli.size / 2.0 - margin],
+    )?;
+    let cutter_time = t.elapsed();
+
+    // 3. Булева разность: куб минус цилиндр.
+    let t = Instant::now();
+    let part = difference(&cube, &cutter, BOOLEAN_TOL)?;
+    let boolean_time = t.elapsed();
+
+    println!(
+        "Геометрия: куб {:?}, цилиндр {:?}, разность {:?}",
+        cube_time, cutter_time, boolean_time
+    );
+
+    // 4. Экспорт STEP и STL.
+    let step_path = cli.out_dir.join("demo.stp");
+    let stl_path = cli.out_dir.join("demo.stl");
+
+    let t = Instant::now();
+    export_step(&part, &step_path)?;
+    let step_time = t.elapsed();
+
+    let t = Instant::now();
+    export_stl(&part, &stl_path, cli.stl_tolerance)?;
+    let stl_time = t.elapsed();
+
+    let step_size = file_len(&step_path)?;
+    let stl_size = file_len(&stl_path)?;
+
+    let [min, max] = part.bounding_box();
+    println!("Объём детали: {:.3} мм³", part.volume());
+    println!(
+        "Габариты: [{:.2}, {:.2}, {:.2}] … [{:.2}, {:.2}, {:.2}] мм",
+        min.x, min.y, min.z, max.x, max.y, max.z
+    );
+    println!(
+        "STEP: {} — {} байт (запись + обратный разбор {:?})",
+        step_path.display(),
+        step_size,
+        step_time
+    );
+    println!(
+        "STL:  {} — {} байт (тесселяция + запись {:?})",
+        stl_path.display(),
+        stl_size,
+        stl_time
+    );
+    println!("Готово за {:?}", total.elapsed());
+
+    Ok(())
+}
+
+/// Размер файла с маппингом ошибки ввода-вывода в [`CadError::Io`].
+fn file_len(path: &std::path::Path) -> Result<u64, CadError> {
+    std::fs::metadata(path)
+        .map(|meta| meta.len())
+        .map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
 }
