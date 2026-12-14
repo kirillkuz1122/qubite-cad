@@ -3,9 +3,11 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [0.6.0] — 2026-12-14
 
 ### Added
+- **Палитра команд (клавиша S, как в Fusion):** окно поиска с фильтром (регистр не важен, «skr»/«скруг» → «Скругление всех рёбер»), ↑/↓, Enter — выполнить, Esc — закрыть; все команды GUI (открыть/сохранить/экспорт/нарезка/эскиз/отверстие/скругление/фаска/undo/redo/вписать/импорт STEP/примеры).
+- **Мастер отверстий:** диалог под стандартный крепёж M2…M10 (clearance-диаметры для печати), сквозное/глухое, координаты X/Y → фича `hole` с undo-снимком; кнопка в меню/тулбаре. Тесты GUI 22 → 26.
 - **Продвинутая геометрия (волна 5):** фичи `loft` (тело по сечениям, `ruled`, анти-twist для polygon-секций), `sweep` (профиль по траектории `polyline`/`helix`/`spline`, скругление углов `corner_radius`, ориентация `frame`: `auto`/`fixed`/`torsion`/`up`) и `coil` (пружина: `radius`, `wire_radius`, `pitch`, `turns`, `at`, `axis`, `handedness`). Валидация параметров (`InvalidParameter`), объёмы совпадают с аналитикой; `loft`/`sweep`/`coil` доступны в CLI и MCP. Резкие изломы polyline без `corner_radius` отклоняются (OCCT строит их с самопересечением).
 - Примеры `examples/parts/{loft,sweep_u,coil}.json`; тесты `tests/advanced.rs` (объёмы, ошибки, анти-twist, STEP round-trip, JSON round-trip) и MCP-сценарий.
 
