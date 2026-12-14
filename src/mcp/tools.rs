@@ -7,15 +7,15 @@ use qubite_cad::Solid;
 use qubite_cad::error::CadError;
 use qubite_cad::io;
 use qubite_cad::part::{
-    Feature, Mode, ParamValue, Part, SCHEMA_VERSION, UNITS_MM, resolve_feature_value,
+    Feature, FeatureKind, Mode, ParamValue, Part, SCHEMA_VERSION, UNITS_MM, resolve_feature_value,
 };
 use qubite_cad::threemf;
 use serde_json::{Map, Value, json};
 
 use super::model::{
-    E_CONFLICT, E_INTERNAL, E_IO, E_LIMIT, E_MODEL, E_NOT_FOUND, E_SCHEMA, E_STATE, MAX_FEATURES,
-    MAX_NAME_LEN, PartDoc, ToolError, build_solid, cad_error_tool, feature_mode, feature_summary,
-    feature_type_name, feature_value, geometry_value, parse_feature, part_value,
+    E_CONFLICT, E_INTERNAL, E_IO, E_LIMIT, E_MODEL, E_NOT_FOUND, E_PATH, E_SCHEMA, E_STATE,
+    MAX_FEATURES, MAX_NAME_LEN, PartDoc, ToolError, build_solid, cad_error_tool, feature_mode,
+    feature_summary, feature_type_name, feature_value, geometry_value, parse_feature,
     validate_feature_value,
 };
 use super::render::{self, base64_encode};
@@ -23,7 +23,7 @@ use super::sandbox::MAX_MODEL_BYTES;
 use super::server::Server;
 
 /// Имена всех инструментов MCP-сервера.
-pub const TOOL_NAMES: [&str; 21] = [
+pub const TOOL_NAMES: [&str; 22] = [
     "new_part",
     "open_part",
     "save_part",
@@ -45,6 +45,7 @@ pub const TOOL_NAMES: [&str; 21] = [
     "render_snapshot",
     "list_examples",
     "get_example",
+    "import_step",
 ];
 
 /// Результат успешного вызова инструмента.
@@ -111,15 +112,15 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
 fn feature_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole).",
+        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|step|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). step импортирует STEP-файл из sandbox (path относительно --root).",
         "properties": {
             "type": {
                 "type": "string",
                 "enum": [
                     "box", "cylinder", "sphere", "cone", "extrude",
-                    "sketch_extrude", "revolve", "fillet_all", "chamfer_all",
-                    "hole", "shell", "fillet_edges", "chamfer_edges",
-                    "linear_pattern", "mirror"
+                    "sketch_extrude", "revolve", "step", "fillet_all",
+                    "chamfer_all", "hole", "shell", "fillet_edges",
+                    "chamfer_edges", "linear_pattern", "mirror"
                 ]
             },
             "name": { "type": "string", "maxLength": 128 },
@@ -491,6 +492,20 @@ pub fn list_tools() -> Vec<Value> {
             true,
             false,
         ),
+        tool_entry(
+            "import_step",
+            "Импорт STEP",
+            "Импортировать STEP-файл из sandbox как готовое тело без истории и получить part_id; возвращает объём и габариты.",
+            schema_object(
+                json!({
+                    "path": path_prop("Путь к STEP-файлу относительно --root"),
+                    "name": { "type": "string", "maxLength": 128, "description": "Имя детали (по умолчанию — имя файла STEP)" },
+                }),
+                &["path"],
+            ),
+            false,
+            false,
+        ),
     ]
 }
 
@@ -697,6 +712,7 @@ fn make_part(base: &Part, features: Vec<Feature>, rollback: Option<usize>) -> Pa
         next_feature_id: base.next_feature_id,
         features,
         expression_sources: base.expression_sources.clone(),
+        base_dir: base.base_dir.clone(),
     }
 }
 
@@ -820,6 +836,12 @@ fn tool_new_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
         }
         None => (None, None),
     };
+    let base_dir = Some(
+        path.as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| server.sandbox.root().to_path_buf()),
+    );
     let part = Part {
         schema_version: SCHEMA_VERSION,
         name: name.to_string(),
@@ -829,6 +851,7 @@ fn tool_new_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
         next_feature_id: 0,
         features: Vec::new(),
         expression_sources: std::collections::BTreeMap::new(),
+        base_dir,
     };
     let part_id = server.store.insert(part, path, rel.clone(), None)?;
     Ok(json!({
@@ -860,7 +883,8 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
                 .with_retryable(false));
             }
             let (_, _, text) = server.sandbox.read_text(raw, MAX_MODEL_BYTES)?;
-            let part = parse_part_text(&text)?;
+            let mut part = parse_part_text(&text)?;
+            part.base_dir = abs.parent().map(Path::to_path_buf);
             let material = extract_material(&text);
             let doc = server.store.get_mut(&id)?;
             doc.part = part;
@@ -877,7 +901,8 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
     }
 
     let (_, rel_text, text) = server.sandbox.read_text(raw, MAX_MODEL_BYTES)?;
-    let part = parse_part_text(&text)?;
+    let mut part = parse_part_text(&text)?;
+    part.base_dir = abs.parent().map(Path::to_path_buf);
     let material = extract_material(&text);
     let id = server
         .store
@@ -893,7 +918,7 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
     let overwrite = opt_bool(obj, "overwrite", false)?;
     let path_arg = opt_str(obj, "path")?.map(str::to_string);
 
-    let (abs, rel, own, text, revision) = {
+    let (abs, rel, own, text, revision, new_base, saved_part) = {
         let doc = server.store.get(&part_id)?;
         if doc.part.features.is_empty() {
             return Err(ToolError::new(
@@ -921,16 +946,36 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
         } else {
             None
         };
-        let value = part_value(doc);
+        let new_base = abs.parent().map(Path::to_path_buf);
+        let mut saved_part = doc.part.clone();
+        if let Some(dir) = &new_base {
+            saved_part.rebase_step_paths(dir);
+        }
+        let mut value = saved_part
+            .to_value()
+            .map_err(|err| internal_error(&format!("сериализация part.json: {err}")))?;
+        if let (Some(map), Some(material)) = (value.as_object_mut(), &doc.material) {
+            map.insert("material".to_string(), material.clone());
+        }
         let text = serde_json::to_string_pretty(&value)
             .map_err(|err| internal_error(&format!("сериализация part.json: {err}")))?;
-        (abs, rel, own, format!("{text}\n"), doc.revision)
+        (
+            abs,
+            rel,
+            own,
+            format!("{text}\n"),
+            doc.revision,
+            new_base,
+            saved_part,
+        )
     };
 
     server
         .sandbox
         .write_atomic(&abs, &rel, text.as_bytes(), overwrite, own.as_deref())?;
     let doc = server.store.get_mut(&part_id)?;
+    doc.part = saved_part;
+    doc.part.base_dir = new_base;
     doc.path = Some(abs);
     doc.rel_path = Some(rel.clone());
     doc.path_owned = true;
@@ -940,6 +985,89 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
         "bytes": text.len(),
         "revision": revision,
         "dirty": false,
+    }))
+}
+
+/// Максимальный размер STEP-файла для `import_step`, байт.
+const MAX_STEP_BYTES: u64 = 64 * 1024 * 1024;
+
+fn tool_import_step(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let raw_path = need_str(obj, "path")?;
+    let (abs, rel) = server.sandbox.resolve(raw_path)?;
+    let meta = fs::metadata(&abs).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            ToolError::new(E_NOT_FOUND, format!("файл STEP не найден: {rel}"))
+                .with_path("/path")
+                .with_hint("путь указывается относительно --root")
+                .with_retryable(false)
+        } else {
+            ToolError::new(E_IO, format!("не удалось прочитать {rel}: {source}")).with_path("/path")
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(
+            ToolError::new(E_PATH, format!("{rel}: ожидается обычный файл")).with_path("/path"),
+        );
+    }
+    if meta.len() > MAX_STEP_BYTES {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!(
+                "{rel}: STEP больше предела {MAX_STEP_BYTES} байт ({} байт)",
+                meta.len()
+            ),
+        )
+        .with_path("/path")
+        .with_retryable(false));
+    }
+    let name = match opt_str(obj, "name")? {
+        Some(name) => {
+            check_name(name)?;
+            name.to_string()
+        }
+        None => abs
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("imported")
+            .to_string(),
+    };
+    let part = Part {
+        schema_version: SCHEMA_VERSION,
+        name: name.clone(),
+        units: UNITS_MM.to_string(),
+        parameters: std::collections::BTreeMap::new(),
+        rollback: None,
+        next_feature_id: 2,
+        features: vec![Feature::with_kind(
+            FeatureKind::Step {
+                path: rel.clone(),
+                at: [0.0; 3],
+                scale: None,
+                mode: Mode::Add,
+            },
+            1,
+        )],
+        expression_sources: std::collections::BTreeMap::new(),
+        base_dir: Some(server.sandbox.root().to_path_buf()),
+    };
+    let solid = build_solid(&part).map_err(|mut err| {
+        if err.feature_index.is_none() {
+            err.feature_index = Some(0);
+        }
+        err
+    })?;
+    let geometry = geometry_value(&solid);
+    let part_id = server.store.insert(part, None, None, None)?;
+    Ok(json!({
+        "part_id": part_id,
+        "name": name,
+        "path": rel,
+        "feature_count": 1,
+        "revision": 0,
+        "geometry": geometry,
+        "volume_mm3": geometry["volume_mm3"],
+        "bbox": geometry["bbox"],
     }))
 }
 
@@ -996,6 +1124,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         next_feature_id: new_id + 1,
         features: candidate_features,
         expression_sources,
+        base_dir: base_part.base_dir.clone(),
     };
 
     let check_count = match rollback {
@@ -1015,6 +1144,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
             next_feature_id: candidate.next_feature_id,
             features: candidate.features[..check_count].to_vec(),
             expression_sources: candidate.expression_sources.clone(),
+            base_dir: candidate.base_dir.clone(),
         };
         match build_solid(&check_part) {
             Ok(solid) => Some(solid),
@@ -2180,6 +2310,7 @@ pub fn call_tool(
         "render_snapshot" => tool_render_snapshot(server, obj),
         "list_examples" => Ok(ToolOutput::ok(tool_list_examples(server, obj)?)),
         "get_example" => Ok(ToolOutput::ok(tool_get_example(server, obj)?)),
+        "import_step" => Ok(ToolOutput::ok(tool_import_step(server, obj)?)),
         other => Err(
             ToolError::new(E_NOT_FOUND, format!("инструмент «{other}» не найден"))
                 .with_hint("список инструментов: tools/list"),

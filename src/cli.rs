@@ -6,6 +6,7 @@
 //! - `build` — `Part` из JSON → STEP (и опционально STL);
 //! - `export` — то же, но формат задаётся явно (`step|stl|3mf`);
 //! - `info` — метаданные детали и, если геометрия строится, габариты и грани;
+//! - `import` — импорт STEP как готового тела без истории → `part.json`;
 //! - `validate` — только разбор JSON и построение тела, без файлов;
 //! - `check-print` — проверка сетки перед печатью (манифолд, габариты, объём);
 //! - `slice` — нарезка детали в G-code через OrcaSlicer CLI;
@@ -39,6 +40,7 @@ pub use crate::commands::{
         FeatureRenameArgs, FeatureSelectArgs, Selector,
     },
     gcode_info::GcodeInfoArgs,
+    import::ImportArgs,
     info::InfoArgs,
     params::{ParamsArgs, ParamsCommand},
     plate::PlateArgs,
@@ -83,6 +85,8 @@ pub enum Command {
     Export(ExportArgs),
     /// Показать метаданные детали, габариты и число граней.
     Info(InfoArgs),
+    /// Импортировать STEP как готовое тело (без истории) и создать part.json.
+    Import(ImportArgs),
     /// Проверить деталь: разбор JSON и построение тела без записи файлов.
     Validate(ValidateArgs),
     /// Показать историю построения (таймлайн) и статусы фич.
@@ -127,6 +131,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Build(args)) => commands::build::run(cli, args),
         Some(Command::Export(args)) => commands::export::run(cli, args),
         Some(Command::Info(args)) => commands::info::run(cli, args),
+        Some(Command::Import(args)) => commands::import::run(cli, args),
         Some(Command::Validate(args)) => commands::validate::run(cli, args),
         Some(Command::Timeline(args)) => commands::timeline::run(cli, args),
         Some(Command::Params(args)) => commands::params::run(cli, args),

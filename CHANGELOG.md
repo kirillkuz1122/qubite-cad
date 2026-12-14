@@ -3,6 +3,14 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Импорт STEP без истории:** фича `step` в `part.json` (`path`, `at`, `scale`, `mode`); путь — относительно каталога `part.json`; несколько тел STEP объединяются булевым `union`; ошибки `StepImport` с путём для отсутствующего/битого файла.
+- **CLI:** `qc import <file.stp> [-o out.json] [--name NAME]` — копирует STEP рядом с `part.json`, создаёт фичу `step` и печатает объём/габариты/грани; `qc info` работает как обычно и помечает импорт STEP.
+- **MCP:** 22-й инструмент `import_step` (`path`, `name?`) — импорт STEP внутри sandbox, возвращает `part_id`, объём и габариты; фича `step` доступна и в `add_feature`.
+- Тесты: `tests/step_import.rs` (объём/габариты, фичи поверх, ошибки, относительный путь, `qc import`) и MCP-сценарий `import_step`.
+
 ## [0.4.0] — 2026-12-14
 
 ### Added

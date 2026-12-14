@@ -51,6 +51,7 @@
 //! возвращает `Err`, если тело не построилось.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
@@ -401,6 +402,26 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: Mode,
     },
+    /// Импортированное STEP-тело (без истории).
+    ///
+    /// `path` — путь к STEP-файлу относительно каталога `part.json` (для
+    /// `Part::from_json` без файла — относительно текущего каталога).
+    /// Тело читается `Solid::read_step`; несколько тел объединяются булевым
+    /// объединением. `scale` масштабирует тело относительно начала координат
+    /// (по умолчанию 1), затем тело сдвигается на `at`.
+    Step {
+        /// Путь к STEP-файлу.
+        path: String,
+        /// Сдвиг тела после импорта.
+        #[serde(default)]
+        at: [f64; 3],
+        /// Масштаб относительно начала координат; `None` — без масштаба.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f64>,
+        /// Режим применения.
+        #[serde(default)]
+        mode: Mode,
+    },
     /// Скругление всех рёбер текущего тела; не имеет `mode`.
     FilletAll {
         /// Радиус скругления, мм (> 0).
@@ -515,6 +536,7 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } => "extrude",
             FeatureKind::SketchExtrude { .. } => "sketch_extrude",
             FeatureKind::Revolve { .. } => "revolve",
+            FeatureKind::Step { .. } => "step",
             FeatureKind::FilletAll { .. } => "fillet_all",
             FeatureKind::ChamferAll { .. } => "chamfer_all",
             FeatureKind::Hole { .. } => "hole",
@@ -536,6 +558,7 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } => "Extrude",
             FeatureKind::SketchExtrude { .. } => "SketchExtrude",
             FeatureKind::Revolve { .. } => "Revolve",
+            FeatureKind::Step { .. } => "Step",
             FeatureKind::FilletAll { .. } => "Fillet",
             FeatureKind::ChamferAll { .. } => "Chamfer",
             FeatureKind::Hole { .. } => "Hole",
@@ -570,6 +593,7 @@ impl FeatureKind {
             | FeatureKind::Extrude { mode, .. }
             | FeatureKind::SketchExtrude { mode, .. }
             | FeatureKind::Revolve { mode, .. }
+            | FeatureKind::Step { mode, .. }
             | FeatureKind::Hole { mode, .. } => *mode,
             _ => return None,
         })
@@ -703,6 +727,13 @@ impl Feature {
                     set_at(at, &key, value)
                 }
             }
+            FeatureKind::Step { at, scale, .. } => match key.as_str() {
+                "scale" => {
+                    *scale = Some(value);
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
             FeatureKind::FilletAll { radius } => {
                 if matches!(key.as_str(), "radius" | "r") {
                     *radius = value;
@@ -817,6 +848,7 @@ impl Feature {
             | FeatureKind::Extrude { mode: current, .. }
             | FeatureKind::SketchExtrude { mode: current, .. }
             | FeatureKind::Revolve { mode: current, .. }
+            | FeatureKind::Step { mode: current, .. }
             | FeatureKind::Hole { mode: current, .. } => *current = mode,
             FeatureKind::FilletAll { .. }
             | FeatureKind::ChamferAll { .. }
@@ -877,6 +909,10 @@ pub struct Part {
     /// в JSON детали не попадает, восстанавливается при загрузке.
     #[serde(skip)]
     pub expression_sources: BTreeMap<u32, Value>,
+    /// Каталог файла `part.json` для относительных путей STEP; не
+    /// сериализуется и не участвует в сравнении деталей.
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
 }
 
 impl PartialEq for Part {
@@ -925,6 +961,64 @@ pub struct EvalReport {
 }
 
 impl Part {
+    /// Читает деталь из файла `part.json` и запоминает его каталог как
+    /// `base_dir`: относительные пути STEP в фичах ищутся от него.
+    ///
+    /// # Errors
+    /// - [`CadError::Io`] — файл не читается;
+    /// - остальные ошибки — как у [`Part::from_json`].
+    pub fn from_file(path: &Path) -> Result<Part, CadError> {
+        let text = std::fs::read_to_string(path).map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut part = Part::from_json(&text)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base_dir = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|source| CadError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?
+                .join(parent)
+        };
+        part.base_dir = Some(base_dir);
+        Ok(part)
+    }
+
+    /// Пересчитывает относительные пути STEP под новый каталог `part.json`.
+    ///
+    /// Используется при сохранении детали в другой каталог: путь в фиче
+    /// остаётся относительным, но указывает на тот же файл. Абсолютные пути
+    /// не меняются.
+    pub fn rebase_step_paths(&mut self, new_base_dir: &Path) {
+        let new_base = absolute_dir(new_base_dir);
+        let old_base = self
+            .base_dir
+            .as_deref()
+            .map(absolute_dir)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        for feature in &mut self.features {
+            if let FeatureKind::Step { path, .. } = &mut feature.kind {
+                let current = Path::new(path.as_str());
+                if current.is_absolute() {
+                    continue;
+                }
+                let target = old_base.join(current);
+                if let Some(relative) = relative_path(&new_base, &target) {
+                    *path = relative.to_string_lossy().into_owned();
+                }
+            }
+        }
+        self.base_dir = Some(new_base);
+    }
+
     /// Разбирает деталь из JSON, разрешает выражения параметров и фич,
     /// мигрирует v1 → v2 и проверяет метаданные.
     ///
@@ -1142,7 +1236,7 @@ impl Part {
             if !feature.enabled {
                 continue;
             }
-            match apply_kind(solid.as_ref(), &self.features, i) {
+            match apply_kind(solid.as_ref(), &self.features, i, self.base_dir.as_deref()) {
                 Ok(next) => solid = Some(next),
                 Err(err) => {
                     error = Some(err);
@@ -1199,7 +1293,7 @@ impl Part {
                 statuses[i] = FeatureStatus::Disabled;
                 continue;
             }
-            match apply_kind(solid.as_ref(), &self.features, i) {
+            match apply_kind(solid.as_ref(), &self.features, i, self.base_dir.as_deref()) {
                 Ok(next) => {
                     solid = Some(next);
                     last_applied = Some(i);
@@ -1359,6 +1453,7 @@ fn resolve_feature_value_in_place(
         "dz",
         "offset",
         "depth",
+        "scale",
     ] {
         if let Some(value) = obj.get_mut(key)
             && !value.is_null()
@@ -1550,6 +1645,7 @@ fn apply_kind(
     solid: Option<&Solid>,
     features: &[Feature],
     index: usize,
+    base_dir: Option<&Path>,
 ) -> Result<Solid, CadError> {
     let kind = &features[index].kind;
     match kind {
@@ -1569,8 +1665,8 @@ fn apply_kind(
         FeatureKind::ChamferEdges { distance, edges } => {
             fillet::chamfer_selected_edges(solid_as_body(solid)?, *distance, edges)
         }
-        FeatureKind::LinearPattern { .. } => apply_pattern(solid, features, index),
-        FeatureKind::Mirror { .. } => apply_mirror(solid, features, index),
+        FeatureKind::LinearPattern { .. } => apply_pattern(solid, features, index, base_dir),
+        FeatureKind::Mirror { .. } => apply_mirror(solid, features, index, base_dir),
         FeatureKind::Hole {
             radius,
             depth,
@@ -1581,7 +1677,7 @@ fn apply_kind(
             apply_tool(solid, *mode, tool)
         }
         _ => {
-            let (mode, tool) = build_feature(kind)?;
+            let (mode, tool) = build_feature(kind, base_dir)?;
             apply_tool(solid, mode, tool)
         }
     }
@@ -1675,12 +1771,16 @@ fn referenced_feature<'a>(
 
 /// Строит инструмент для фичи `kind`, которая может дать инструмент (в том
 /// числе сквозное отверстие — ему нужно тело для габарита).
-fn build_tool(kind: &FeatureKind, body: Option<&Solid>) -> Result<Solid, CadError> {
+fn build_tool(
+    kind: &FeatureKind,
+    body: Option<&Solid>,
+    base_dir: Option<&Path>,
+) -> Result<Solid, CadError> {
     match kind {
         FeatureKind::Hole {
             radius, depth, at, ..
         } => build_hole(*radius, *depth, *at, body),
-        _ => Ok(build_feature(kind)?.1),
+        _ => Ok(build_feature(kind, base_dir)?.1),
     }
 }
 
@@ -1689,6 +1789,7 @@ fn apply_pattern(
     solid: Option<&Solid>,
     features: &[Feature],
     index: usize,
+    base_dir: Option<&Path>,
 ) -> Result<Solid, CadError> {
     let body = solid_as_body(solid)?;
     let FeatureKind::LinearPattern {
@@ -1720,7 +1821,7 @@ fn apply_pattern(
     let step = DVec3::new(*dx, *dy, *dz);
     let mut current = body.clone();
     for k in 1..*count {
-        let tool = build_tool(referenced, Some(&current))?;
+        let tool = build_tool(referenced, Some(&current), base_dir)?;
         let tool = tool.translate(step * k as f64);
         current = combine(&current, mode, &tool)?;
     }
@@ -1732,6 +1833,7 @@ fn apply_mirror(
     solid: Option<&Solid>,
     features: &[Feature],
     index: usize,
+    base_dir: Option<&Path>,
 ) -> Result<Solid, CadError> {
     let body = solid_as_body(solid)?;
     let FeatureKind::Mirror { of, plane, offset } = &features[index].kind else {
@@ -1753,7 +1855,7 @@ fn apply_mirror(
             )));
         }
     };
-    let tool = build_tool(referenced, Some(body))?;
+    let tool = build_tool(referenced, Some(body), base_dir)?;
     let mirrored = tool.mirror(origin, normal);
     combine(body, mode, &mirrored)
 }
@@ -1850,8 +1952,26 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
             }
             Ok(())
         }
+        FeatureKind::Step {
+            path, at, scale, ..
+        } => {
+            if path.trim().is_empty() {
+                return Err(CadError::InvalidParameter(
+                    "path: путь к STEP не должен быть пустым".to_string(),
+                ));
+            }
+            kernel::point(*at)?;
+            if let Some(scale) = scale
+                && (!scale.is_finite() || *scale <= 0.0)
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "scale: ожидается положительное конечное число, получено {scale}"
+                )));
+            }
+            Ok(())
+        }
         _ => {
-            let _ = build_feature(kind)?;
+            let _ = build_feature(kind, None)?;
             Ok(())
         }
     }
@@ -1908,7 +2028,7 @@ fn positive(name: &str, value: f64) -> Result<f64, CadError> {
 /// `FilletEdges`, `ChamferEdges`, `LinearPattern`, `Mirror` — операции над
 /// телом/историей, а не примитивы: сюда они попадать не должны, поэтому
 /// возвращают ошибку, а не панику.
-fn build_feature(kind: &FeatureKind) -> Result<(Mode, Solid), CadError> {
+fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, Solid), CadError> {
     let (mode, solid) = match kind {
         FeatureKind::Box { size, at, mode } => (*mode, kernel::make_box(*size, *at)?),
         FeatureKind::Cylinder {
@@ -1957,6 +2077,12 @@ fn build_feature(kind: &FeatureKind) -> Result<(Mode, Solid), CadError> {
             at,
             mode,
         } => (*mode, build_revolve(profile, *angle_deg, *at)?),
+        FeatureKind::Step {
+            path,
+            at,
+            scale,
+            mode,
+        } => (*mode, build_step(path, *at, *scale, base_dir)?),
         FeatureKind::FilletAll { .. }
         | FeatureKind::ChamferAll { .. }
         | FeatureKind::Hole { .. }
@@ -1972,6 +2098,148 @@ fn build_feature(kind: &FeatureKind) -> Result<(Mode, Solid), CadError> {
         }
     };
     Ok((mode, solid))
+}
+
+/// Делает каталог абсолютным (если возможно), не требуя его существования.
+fn absolute_dir(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Лексически убирает `.` и `..` из пути (без обращения к файловой системе).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Относительный путь от каталога `from` к пути `to` (лексически).
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from = normalize_lexical(from);
+    let to = normalize_lexical(to);
+    let from_parts: Vec<_> = from.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 && from.is_absolute() != to.is_absolute() {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..from_parts.len() {
+        relative.push("..");
+    }
+    for component in &to_parts[common..] {
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    Some(relative)
+}
+
+/// Путь к STEP-файлу: абсолютный путь берётся как есть, относительный —
+/// от каталога `part.json` (`base_dir`), а без него — от текущего каталога.
+fn resolve_step_path(path: &str, base_dir: Option<&Path>) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let base = base_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    match base {
+        Some(base) => base.join(path),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Импортирует STEP-тело: читает все тела из файла, объединяет их (если тел
+/// несколько), масштабирует и сдвигает.
+fn build_step(
+    path: &str,
+    at: [f64; 3],
+    scale: Option<f64>,
+    base_dir: Option<&Path>,
+) -> Result<Solid, CadError> {
+    if path.trim().is_empty() {
+        return Err(CadError::InvalidParameter(
+            "path: путь к STEP не должен быть пустым".to_string(),
+        ));
+    }
+    kernel::point(at)?;
+    if let Some(scale) = scale
+        && (!scale.is_finite() || scale <= 0.0)
+    {
+        return Err(CadError::InvalidParameter(format!(
+            "scale: ожидается положительное конечное число, получено {scale}"
+        )));
+    }
+    let resolved = resolve_step_path(path, base_dir);
+    let mut file = std::fs::File::open(&resolved).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            CadError::StepImport(format!("файл STEP не найден: {}", resolved.display()))
+        } else {
+            CadError::StepImport(format!(
+                "не удалось открыть STEP {}: {source}",
+                resolved.display()
+            ))
+        }
+    })?;
+    let solids = Solid::read_step(&mut file, cadrum::Step::default()).map_err(|err| {
+        CadError::StepImport(format!(
+            "не удалось разобрать STEP {}: {err}",
+            resolved.display()
+        ))
+    })?;
+    let count = solids.len();
+    let mut solids = solids.into_iter();
+    let Some(mut solid) = solids.next() else {
+        return Err(CadError::StepImport(format!(
+            "STEP {} не содержит тел",
+            resolved.display()
+        )));
+    };
+    for other in solids {
+        solid = boolean::union(&solid, &other, BOOLEAN_TOL).map_err(|_| {
+            CadError::StepImport(format!(
+                "STEP {} содержит {count} тел; объединить их в одно тело не удалось",
+                resolved.display()
+            ))
+        })?;
+    }
+    if let Some(scale) = scale
+        && (scale - 1.0).abs() > f64::EPSILON
+    {
+        solid = solid.scale(DVec3::new(0.0, 0.0, 0.0), scale);
+    }
+    if at != [0.0, 0.0, 0.0] {
+        solid = solid.translate(DVec3::new(at[0], at[1], at[2]));
+    }
+    Ok(solid)
 }
 
 /// Строит тело выдавливанием 2D-профиля [`Profile`].

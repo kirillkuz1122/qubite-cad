@@ -853,6 +853,7 @@ pub fn build_part(name: &str, features: Vec<FeatureKind>) -> Part {
         next_feature_id: entries.len() as u32 + 1,
         features: entries,
         expression_sources: std::collections::BTreeMap::new(),
+        base_dir: None,
     }
 }
 

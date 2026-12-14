@@ -5,6 +5,7 @@
 //! list_features → export_step → export_stl → render_snapshot → ошибка и откат.
 //! GUI не требуется; если wgpu-адаптера нет, шаг рендера честно пропускается.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -12,6 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use qubite_cad::Solid;
+use qubite_cad::cadrum::DVec3;
+use qubite_cad::io;
 use qubite_cad::part::Part;
 
 /// Уникальный временный каталог в `std::env::temp_dir()`.
@@ -153,6 +157,110 @@ fn feature_types(result: &Value) -> Vec<String> {
 }
 
 #[test]
+fn mcp_import_step_scenario() {
+    let root = scratch_dir("import-step");
+    fs::create_dir_all(root.join("in")).expect("создать in");
+    let cube = Solid::cube(
+        DVec3::new(-10.0, -10.0, -10.0),
+        DVec3::new(10.0, 10.0, 10.0),
+    );
+    io::export_step(&cube, &root.join("in").join("block.stp")).expect("экспорт STEP");
+
+    let mut client = Client::spawn(&root);
+    let imported = client.call(
+        "import_step",
+        json!({ "path": "in/block.stp", "name": "imported" }),
+    );
+    assert_eq!(imported["isError"], false, "import_step: {imported}");
+    let sc = structured(&imported);
+    assert_eq!(sc["name"], "imported");
+    let part_id = sc["part_id"].as_str().expect("part_id").to_string();
+    let volume = sc["geometry"]["volume_mm3"].as_f64().expect("volume");
+    assert!((volume - 8000.0).abs() < 1e-4, "объём импорта: {volume}");
+    let size = sc["geometry"]["size_mm"].as_array().expect("size_mm");
+    for value in size {
+        assert!((value.as_f64().unwrap() - 20.0).abs() < 1e-6, "{sc}");
+    }
+    assert!((sc["volume_mm3"].as_f64().unwrap() - 8000.0).abs() < 1e-4);
+
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(feature_types(&listed), vec!["step".to_string()]);
+
+    // Поверх импортированного тела можно добавить вырез и экспортировать.
+    let cut = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": {
+                "type": "cylinder",
+                "radius": 4,
+                "height": 30,
+                "at": [0, 0, -15],
+                "mode": "cut"
+            }
+        }),
+    );
+    assert_eq!(cut["isError"], false, "add_feature cut: {cut}");
+    let expected = 8000.0 - std::f64::consts::PI * 16.0 * 20.0;
+    let after = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(after["isError"], false, "evaluate: {after}");
+    let after_volume = structured(&after)["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume");
+    assert!((after_volume - expected).abs() < 0.5, "{after}");
+
+    let exported_step = client.call(
+        "export_step",
+        json!({ "part_id": part_id, "path": "out/imported.step" }),
+    );
+    assert_eq!(exported_step["isError"], false, "{exported_step}");
+    let step_text = fs::read_to_string(root.join("out").join("imported.step")).expect("STEP");
+    assert!(step_text.starts_with("ISO-10303-21;"));
+    let exported_stl = client.call(
+        "export_stl",
+        json!({ "part_id": part_id, "path": "out/imported.stl", "tolerance_mm": 0.1 }),
+    );
+    assert_eq!(exported_stl["isError"], false, "{exported_stl}");
+    assert!(root.join("out").join("imported.stl").is_file());
+
+    // Путь за пределы sandbox и отсутствующий файл — доменные ошибки.
+    let escape = client.call("import_step", json!({ "path": "../outside.stp" }));
+    assert_eq!(escape["isError"], true, "побег из sandbox: {escape}");
+    assert_eq!(structured(&escape)["error"]["code"], "E_PATH");
+    let missing = client.call("import_step", json!({ "path": "in/missing.stp" }));
+    assert_eq!(missing["isError"], true, "нет файла: {missing}");
+    assert_eq!(structured(&missing)["error"]["code"], "E_NOT_FOUND");
+
+    // Сохранение в подкаталог пересчитывает относительный путь STEP,
+    // повторное открытие с диска находит файл.
+    let saved = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "path": "out/nested/part.json" }),
+    );
+    assert_eq!(saved["isError"], false, "save_part: {saved}");
+    let opened = client.call("open_part", json!({ "path": "out/nested/part.json" }));
+    assert_eq!(opened["isError"], false, "open_part: {opened}");
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(
+        evaluated["isError"], false,
+        "evaluate после открытия: {evaluated}"
+    );
+    let reopened = Part::from_file(&root.join("out").join("nested").join("part.json"))
+        .expect("part.json читается с диска");
+    let reopened_volume = reopened
+        .evaluate()
+        .expect("относительный путь STEP")
+        .volume();
+    assert!(
+        (reopened_volume - expected).abs() < 0.5,
+        "{reopened_volume}"
+    );
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn mcp_tools_cover_required_names() {
     let dir = scratch_dir("dump");
     let output = Command::new(env!("CARGO_BIN_EXE_qc-mcp"))
@@ -167,8 +275,8 @@ fn mcp_tools_cover_required_names() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("--dump-tools печатает JSON");
     let tools = value["tools"].as_array().expect("tools — массив");
     assert!(
-        tools.len() >= 20,
-        "ожидалось >=20 tools, получено {}",
+        tools.len() >= 22,
+        "ожидалось >=22 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools
@@ -196,6 +304,7 @@ fn mcp_tools_cover_required_names() {
         "render_snapshot",
         "list_examples",
         "get_example",
+        "import_step",
     ] {
         assert!(names.contains(&required), "нет инструмента {required}");
     }
@@ -529,13 +638,13 @@ fn mcp_edit_freeze_export_3mf_scenario() {
     let root = scratch_dir("edit");
     let mut client = Client::spawn(&root);
 
-    // tools/list: ровно 21 инструмент, включая пять новых и set_parameters.
-    let list = client.request("tools/list", json!({}));
-    let tools = list["result"]["tools"].as_array().expect("tools — массив");
+    // tools/list: ровно 22 инструмента, включая пять новых, set_parameters и import_step.
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools");
     assert_eq!(
         tools.len(),
-        21,
-        "ожидалось 21 tools, получено {}",
+        22,
+        "ожидалось 22 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools

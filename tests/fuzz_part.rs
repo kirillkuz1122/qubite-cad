@@ -1133,6 +1133,7 @@ fn is_eval_safe(part: &Part) -> bool {
                     "xy" | "xz" | "yz"
                 )
         }
+        FeatureKind::Step { .. } => false,
     })
 }
 

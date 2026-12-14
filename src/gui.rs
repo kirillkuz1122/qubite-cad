@@ -588,6 +588,10 @@ impl FeatureEditor {
                 self.mirror_plane = plane;
                 self.offset = format_value(offset);
             }
+            FeatureKind::Step { at, mode, .. } => {
+                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.mode = mode;
+            }
         }
     }
 
@@ -698,6 +702,12 @@ impl FeatureEditor {
                 of: parse_uint("of", &self.of)? as usize,
                 plane: self.mirror_plane.trim().to_string(),
                 offset: parse_number("offset", &self.offset)?,
+            },
+            FeatureKind::Step { path, scale, .. } => FeatureKind::Step {
+                path,
+                at,
+                scale,
+                mode,
             },
         };
         Ok(Feature {
@@ -821,18 +831,14 @@ impl QcApp {
     /// камеру. При ошибке статус становится [`Status::Error`], а уже
     /// показанная деталь остаётся на экране.
     pub fn load_part(&mut self, path: &Path) -> Result<(), CadError> {
-        let json = match std::fs::read_to_string(path) {
-            Ok(json) => json,
-            Err(source) => {
-                let err = CadError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                };
+        let part = match Part::from_file(path) {
+            Ok(part) => part,
+            Err(err) => {
                 self.status = Status::Error(err.to_string());
                 return Err(err);
             }
         };
-        self.load_part_str(&json)?;
+        self.load_part_with(part)?;
 
         self.path_input = path.display().to_string();
         self.save_path = path.display().to_string();
@@ -865,6 +871,11 @@ impl QcApp {
                 return Err(err);
             }
         };
+        self.load_part_with(part)
+    }
+
+    /// Принимает уже разобранную деталь (из файла с `base_dir` или из строки).
+    fn load_part_with(&mut self, part: Part) -> Result<(), CadError> {
         let report = part.evaluate_report();
         self.part = Some(part);
         if let Err(err) = self.apply_report(report) {
@@ -3286,6 +3297,11 @@ fn feature_editor_ui(
                     number_row(ui, "plane (yz/xz/xy)", &mut editor.mirror_plane);
                     number_row(ui, "offset", &mut editor.offset);
                 }
+                FeatureKind::Step { path, .. } => {
+                    ui.label("STEP (без истории)");
+                    ui.weak(path.as_str());
+                    ui.end_row();
+                }
             }
             number_row(ui, "at x", &mut editor.at[0]);
             number_row(ui, "at y", &mut editor.at[1]);
@@ -3331,6 +3347,7 @@ fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::ChamferEdges { .. } => "◸",
         FeatureKind::LinearPattern { .. } => "⋯",
         FeatureKind::Mirror { .. } => "⇄",
+        FeatureKind::Step { .. } => "⬇",
     }
 }
 
@@ -3445,6 +3462,15 @@ fn feature_params(feature: &Feature) -> String {
         FeatureKind::Mirror { of, plane, offset } => {
             (format!("of={of}, {plane}, off={offset:.2}"), None)
         }
+        FeatureKind::Step {
+            path, scale, mode, ..
+        } => (
+            match scale {
+                Some(scale) => format!("STEP {path}, ×{scale:.3}"),
+                None => format!("STEP {path}"),
+            },
+            Some(*mode),
+        ),
     };
     let Some(mode) = mode else {
         return params;

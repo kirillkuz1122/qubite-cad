@@ -508,6 +508,7 @@ fn evaluate_manual_part_without_features() {
         next_feature_id: 1,
         features: Vec::new(),
         expression_sources: std::collections::BTreeMap::new(),
+        base_dir: None,
     };
     assert!(matches!(
         part.evaluate().expect_err("empty part must fail"),

@@ -168,6 +168,10 @@ pub fn cad_error_tool(err: &CadError) -> ToolError {
             format!("STEP не прошёл обратный разбор: {message}"),
         )
         .with_retryable(false),
+        CadError::StepImport(message) => {
+            ToolError::new(E_KERNEL, format!("ошибка импорта STEP: {message}"))
+                .with_retryable(false)
+        }
         CadError::SketchUnsatisfied(message) => ToolError::new(
             E_SKETCH,
             format!("ограничения скетча несовместны: {message}"),
@@ -754,6 +758,34 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 .with_path(format!("{BASE}/profile/type")));
             }
         }
+        "step" => {
+            let Some(path) = obj.get("path") else {
+                return Err(ToolError::new(E_ARG, "поле path обязательно")
+                    .with_path(format!("{BASE}/path")));
+            };
+            if !path.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                return Err(
+                    ToolError::new(E_ARG, "path: ожидается непустой путь к STEP-файлу")
+                        .with_path(format!("{BASE}/path")),
+                );
+            }
+            optional_at(obj, BASE)?;
+            if let Some(scale) = obj.get("scale").filter(|value| !value.is_null()) {
+                let Some(num) = finite_number(scale) else {
+                    return Err(
+                        ToolError::new(E_ARG, "scale: ожидается положительное число")
+                            .with_path(format!("{BASE}/scale")),
+                    );
+                };
+                if num <= 0.0 || num > MAX_COORD {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!("scale: ожидается число в (0, {MAX_COORD}], получено {num}"),
+                    )
+                    .with_path(format!("{BASE}/scale")));
+                }
+            }
+        }
         "fillet_all" => {
             positive_number(obj, "radius", BASE)?;
         }
@@ -833,8 +865,8 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 E_SCHEMA,
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
-                     extrude, sketch_extrude, revolve, fillet_all, chamfer_all, hole, shell, \
-                     fillet_edges, chamfer_edges, linear_pattern, mirror"
+                     extrude, sketch_extrude, revolve, step, fillet_all, chamfer_all, hole, \
+                     shell, fillet_edges, chamfer_edges, linear_pattern, mirror"
                 ),
             )
             .with_path(format!("{BASE}/type")));
@@ -866,6 +898,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SketchExtrude { .. } => "sketch_extrude",
         FeatureKind::Revolve { .. } => "revolve",
+        FeatureKind::Step { .. } => "step",
         FeatureKind::FilletAll { .. } => "fillet_all",
         FeatureKind::ChamferAll { .. } => "chamfer_all",
         FeatureKind::Hole { .. } => "hole",
@@ -887,6 +920,7 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::Extrude { mode, .. }
         | FeatureKind::SketchExtrude { mode, .. }
         | FeatureKind::Revolve { mode, .. }
+        | FeatureKind::Step { mode, .. }
         | FeatureKind::Hole { mode, .. } => Some(mode_name(*mode)),
         FeatureKind::FilletAll { .. }
         | FeatureKind::ChamferAll { .. }
@@ -979,6 +1013,9 @@ pub fn feature_summary(feature: &Feature) -> String {
             profile_name(profile),
             vec3_text(*at)
         ),
+        FeatureKind::Step { path, at, .. } => {
+            format!("step {} @ {}", path, vec3_text(*at))
+        }
         FeatureKind::FilletAll { radius } => format!("fillet_all r={}", num(*radius)),
         FeatureKind::ChamferAll { distance } => format!("chamfer_all d={}", num(*distance)),
         FeatureKind::Hole {
@@ -1041,16 +1078,6 @@ fn profile_name(profile: &qubite_cad::part::Profile) -> &'static str {
 /// JSON фичи по serde-схеме (включая `name`).
 pub fn feature_value(feature: &Feature) -> Value {
     serde_json::to_value(feature).unwrap_or(Value::Null)
-}
-
-/// Полный `part.json` документа: `Part` целиком (rollback, next_feature_id,
-/// имена/статусы фич) плюс необязательный `material`.
-pub fn part_value(doc: &PartDoc) -> Value {
-    let mut value = doc.part.to_value().unwrap_or(Value::Null);
-    if let (Some(map), Some(material)) = (value.as_object_mut(), &doc.material) {
-        map.insert("material".to_string(), material.clone());
-    }
-    value
 }
 
 // ==================== Документы ====================
@@ -1130,6 +1157,7 @@ impl PartDoc {
             next_feature_id: self.part.next_feature_id,
             features: self.part.features.iter().take(count).cloned().collect(),
             expression_sources: self.part.expression_sources.clone(),
+            base_dir: self.part.base_dir.clone(),
         }
     }
 
