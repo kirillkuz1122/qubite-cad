@@ -1,14 +1,14 @@
 //! Параметрическая модель детали, описанная JSON.
 //!
-//! Деталь — упорядоченный список [`Feature`]. Первая фича создаёт тело и
-//! обязана быть режима [`Mode::Add`]; каждая следующая применяется к
-//! накопленному телу:
+//! Деталь — упорядоченный список фич (история построения). Первая фича
+//! создаёт тело и обязана быть режима [`Mode::Add`]; каждая следующая
+//! применяется к накопленному телу:
 //! - [`Mode::Add`] — [`boolean::union`];
 //! - [`Mode::Cut`] — [`boolean::difference`];
 //! - [`Mode::Intersect`] — [`boolean::intersection`].
 //!
-//! Фичи [`Feature::FilletAll`] и [`Feature::ChamferAll`] — не примитивы, а
-//! операции над текущим телом ([`fillet::fillet_all_edges`] и
+//! Фичи [`FeatureKind::FilletAll`] и [`FeatureKind::ChamferAll`] — не
+//! примитивы, а операции над текущим телом ([`fillet::fillet_all_edges`] и
 //! [`fillet::chamfer_all_edges`]); они не имеют `mode` и не могут быть первой
 //! фичей детали.
 //!
@@ -16,46 +16,39 @@
 //! точном B-rep `cadrum` (OpenCASCADE): `segments` валидируется ядром, но на
 //! B-rep не влияет.
 //!
-//! # Формат JSON
+//! # История и формат JSON
+//!
+//! Схема `schema_version: 2`. Каждая запись истории — [`Feature`]: обёртка с
+//! полями `id` (стабильный), `name` (подпись в UI/CLI), `enabled`
+//! (подавлена / нет) и [`FeatureKind`] — «телом» фичи, которое сериализуется
+//! в тот же плоский объект через `#[serde(flatten)]`:
 //!
 //! ```json
 //! {
-//!   "schema_version": 1,
+//!   "schema_version": 2,
 //!   "name": "фланец",
 //!   "units": "mm",
+//!   "rollback": 2,
+//!   "next_feature_id": 4,
 //!   "features": [
-//!     { "type": "cylinder", "radius": 20.0, "height": 10.0, "at": [0, 0, 0], "mode": "add" },
-//!     { "type": "cylinder", "radius": 8.0, "height": 20.0, "at": [0, 0, -5], "mode": "cut" }
+//!     { "id": 1, "name": "base", "type": "cylinder", "radius": 20.0, "height": 10.0, "at": [0, 0, 0], "mode": "add" },
+//!     { "id": 2, "name": "bore",  "type": "cylinder", "radius": 8.0,  "height": 20.0, "at": [0, 0, -5], "mode": "cut" }
 //!   ]
 //! }
 //! ```
 //!
-//! [`Feature::SketchExtrude`] сначала решает 2D-скетч
-//! ([`crate::sketch::Sketch`]), а затем выдавливает его замкнутый контур;
-//! [`Feature::Revolve`] вращает сечение [`Profile::Polygon`],
-//! заданное в полуплоскости `(r, z)`, вокруг вертикальной оси.
+//! Старые файлы `schema_version: 1` читаются как есть (имена внутри фич
+//! сохраняются — раньше они молча терялись), при загрузке им назначаются
+//! `id` по порядку `1..n`, `enabled = true`, `rollback = None`,
+//! `next_feature_id = n + 1`, а при сохранении файл становится v2.
 //!
-//! Выдавливание 2D-профиля ([`Feature::Extrude`]) и фичи [`Profile`]:
+//! `rollback` — сколько первых фич строить (`0..=len`); `Some(len)`
+//! нормализуется в `None`. `None` — вся история.
 //!
-//! ```json
-//! {
-//!   "schema_version": 1,
-//!   "name": "пластина",
-//!   "units": "mm",
-//!   "features": [
-//!     { "type": "extrude", "height": 2.0, "at": [0, 0, 0], "mode": "add",
-//!       "profile": {
-//!         "type": "plate",
-//!         "outer": [[-40, -30], [40, -30], [40, 30], [-40, 30]],
-//!         "holes": [{ "radius": 15.0, "center": [0, 0] }]
-//!       } },
-//!     { "type": "fillet_all", "radius": 2.0 }
-//!   ]
-//! }
-//! ```
-//!
-//! Режим (`mode`) по умолчанию — `add`, координаты `at` — `[0, 0, 0]`,
-//! `segments` — [`DEFAULT_SEGMENTS`].
+//! Сборка не падает на одной сломанной фиче: [`Part::evaluate_report`]
+//! возвращает тело-префикс (до первой ошибки или до маркера `rollback`) и
+//! статус каждой фичи. [`Part::evaluate`] — совместимая обёртка, которая
+//! возвращает `Err`, если тело не построилось.
 
 use serde::{Deserialize, Serialize};
 
@@ -76,11 +69,17 @@ pub const BOOLEAN_TOL: f64 = 1.0e-4;
 /// `segments` по умолчанию, если поле не указано в JSON.
 pub const DEFAULT_SEGMENTS: u32 = 64;
 
-/// Версия схемы JSON, которую понимает этот модуль.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Версия схемы JSON, которую понимает и всегда пишет этот модуль.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Старая версия схемы, которая читается при миграции.
+const SCHEMA_VERSION_V1: u32 = 1;
 
 /// Единицы измерения, поддерживаемые модулем.
 pub const UNITS_MM: &str = "mm";
+
+/// Ограничение длины имени фичи, символов.
+pub const MAX_FEATURE_NAME_LEN: usize = 64;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -92,6 +91,14 @@ fn default_units() -> String {
 
 fn default_segments() -> u32 {
     DEFAULT_SEGMENTS
+}
+
+fn enabled_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Способ применения фичи к накопленному телу.
@@ -108,7 +115,7 @@ pub enum Mode {
 }
 
 /// Замкнутый 2D-контур в плоскости `XY`, который выдавливается фичей
-/// [`Feature::Extrude`].
+/// [`FeatureKind::Extrude`].
 ///
 /// Координаты профиля — локальные: начало координат профиля совпадает с
 /// `(at[0], at[1])`, высота `z` берётся из `at[2]`.
@@ -145,7 +152,7 @@ pub struct Circle2 {
     pub center: [f64; 2],
 }
 
-/// Описание 2D-скетча для [`Feature::SketchExtrude`]: точки, линии и
+/// Описание 2D-скетча для [`FeatureKind::SketchExtrude`]: точки, линии и
 /// ограничения в миллиметрах в локальной плоскости скетча.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SketchSpec {
@@ -194,14 +201,15 @@ pub enum ConstraintSpec {
     },
 }
 
-/// Фича детали в целевых координатах.
+/// «Тело» фичи: тип и параметры, без полей истории. Сериализуется в тот же
+/// плоский объект, что и фича целиком (см. [`Feature`]).
 ///
 /// Позиционирование `at` — как у функций [`kernel`]: для `Box` — центр,
 /// для `Cylinder`/`Cone`/`Extrude` — центр основания (ось `Z`), для `Sphere` —
 /// центр.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Feature {
+pub enum FeatureKind {
     /// Параллелепипед с размерами `size` и центром `at`.
     Box {
         /// Размеры по `X`, `Y`, `Z`, мм.
@@ -323,17 +331,257 @@ pub enum Feature {
     },
 }
 
-impl Feature {
+impl FeatureKind {
     /// `true`, если фича — операция над телом, а не примитив с `mode`.
-    fn is_body_operation(&self) -> bool {
-        matches!(self, Feature::FilletAll { .. } | Feature::ChamferAll { .. })
+    pub fn is_body_operation(&self) -> bool {
+        matches!(
+            self,
+            FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. }
+        )
+    }
+
+    /// Машинное имя типа (совпадает с тегом JSON), для ошибок, CLI и MCP.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            FeatureKind::Box { .. } => "box",
+            FeatureKind::Cylinder { .. } => "cylinder",
+            FeatureKind::Sphere { .. } => "sphere",
+            FeatureKind::Cone { .. } => "cone",
+            FeatureKind::Extrude { .. } => "extrude",
+            FeatureKind::SketchExtrude { .. } => "sketch_extrude",
+            FeatureKind::Revolve { .. } => "revolve",
+            FeatureKind::FilletAll { .. } => "fillet_all",
+            FeatureKind::ChamferAll { .. } => "chamfer_all",
+        }
+    }
+
+    /// Человекочитаемое название типа («Box», «Cylinder» и т.п.).
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            FeatureKind::Box { .. } => "Box",
+            FeatureKind::Cylinder { .. } => "Cylinder",
+            FeatureKind::Sphere { .. } => "Sphere",
+            FeatureKind::Cone { .. } => "Cone",
+            FeatureKind::Extrude { .. } => "Extrude",
+            FeatureKind::SketchExtrude { .. } => "SketchExtrude",
+            FeatureKind::Revolve { .. } => "Revolve",
+            FeatureKind::FilletAll { .. } => "Fillet",
+            FeatureKind::ChamferAll { .. } => "Chamfer",
+        }
+    }
+
+    /// Режим применения у примитивов; у операций над телом — `None`.
+    pub fn mode(&self) -> Option<Mode> {
+        match self {
+            FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => None,
+            kind => kind.mode_field(),
+        }
+    }
+
+    fn mode_field(&self) -> Option<Mode> {
+        Some(match self {
+            FeatureKind::Box { mode, .. }
+            | FeatureKind::Cylinder { mode, .. }
+            | FeatureKind::Sphere { mode, .. }
+            | FeatureKind::Cone { mode, .. }
+            | FeatureKind::Extrude { mode, .. }
+            | FeatureKind::SketchExtrude { mode, .. }
+            | FeatureKind::Revolve { mode, .. } => *mode,
+            _ => return None,
+        })
     }
 }
 
-/// Параметрическая деталь: метаданные и упорядоченный список фич.
+/// Стабильная запись истории построения.
+///
+/// Обёртка вокруг [`FeatureKind`]: `id` не меняется при перестановке,
+/// переименовании и дублировании; `name` — подпись для UI/CLI (может быть
+/// пустой); `enabled = false` — фича подавлена, не строится и не
+/// валидируется. Поля истории и «тело» фичи сериализуются в один плоский
+/// объект:
+///
+/// ```json
+/// { "id": 3, "name": "hole", "type": "cylinder", "radius": 4.0, ... }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Feature {
+    /// Стабильный идентификатор записи; `1..`, уникален в рамках детали.
+    #[serde(default)]
+    pub id: u32,
+    /// Подпись фичи; `None` — показывается подпись по типу и `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `false` — подавлена (suppressed), не строится.
+    #[serde(default = "enabled_default", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// P1: ссылка на `Part.folders[].id`; в P0 всегда `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<u32>,
+    /// Тип и параметры фичи.
+    #[serde(flatten)]
+    pub kind: FeatureKind,
+}
+
+impl Feature {
+    /// Собирает запись истории из «тела» фичи и нового `id`.
+    pub fn with_kind(kind: FeatureKind, id: u32) -> Self {
+        Self {
+            id,
+            name: None,
+            enabled: true,
+            folder: None,
+            kind,
+        }
+    }
+
+    /// Имя для показа: подпись `name`, а пустое имя — подпись по типу и `id`.
+    pub fn display_name(&self) -> String {
+        match &self.name {
+            Some(name) if !name.trim().is_empty() => name.clone(),
+            _ => format!("{} #{}", self.kind.display_name(), self.id),
+        }
+    }
+
+    /// Меняет числовой параметр по имени ключа (см. [`FeatureKind`]).
+    ///
+    /// Ключи (регистр и `.`/`_` не важны):
+    /// - `Box`: `size_x`/`size_y`/`size_z` (алиасы `x`/`y`/`z`), `at_*`;
+    /// - `Cylinder`/`Cone`/`Sphere`: `radius` (`r`), `height` (`h`), `at_*`;
+    /// - `Extrude`/`SketchExtrude`: `height`, `at_*`;
+    /// - `Revolve`: `angle_deg` (`a`), `at_*`;
+    /// - `FilletAll`: `radius`; `ChamferAll`: `distance`.
+    pub fn set_param(&mut self, key: &str, value: f64) -> Result<(), CadError> {
+        if !value.is_finite() {
+            return Err(CadError::InvalidParameter(format!(
+                "{key}: ожидается конечное число, получено {value}"
+            )));
+        }
+        let key = key.trim().to_ascii_lowercase().replace('.', "_");
+        let matched = match &mut self.kind {
+            FeatureKind::Box { size, at, .. } => match key.as_str() {
+                "size_x" | "size0" | "x" => {
+                    size[0] = value;
+                    true
+                }
+                "size_y" | "size1" | "y" => {
+                    size[1] = value;
+                    true
+                }
+                "size_z" | "size2" | "z" => {
+                    size[2] = value;
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
+            FeatureKind::Cylinder {
+                radius, height, at, ..
+            }
+            | FeatureKind::Cone {
+                radius, height, at, ..
+            } => match key.as_str() {
+                "radius" | "r" => {
+                    *radius = value;
+                    true
+                }
+                "height" | "h" => {
+                    *height = value;
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
+            FeatureKind::Sphere { radius, at, .. } => {
+                if matches!(key.as_str(), "radius" | "r") {
+                    *radius = value;
+                    true
+                } else {
+                    set_at(at, &key, value)
+                }
+            }
+            FeatureKind::Extrude { height, at, .. }
+            | FeatureKind::SketchExtrude { height, at, .. } => {
+                if matches!(key.as_str(), "height" | "h") {
+                    *height = value;
+                    true
+                } else {
+                    set_at(at, &key, value)
+                }
+            }
+            FeatureKind::Revolve { angle_deg, at, .. } => {
+                if matches!(key.as_str(), "angle" | "angle_deg" | "a") {
+                    *angle_deg = value;
+                    true
+                } else {
+                    set_at(at, &key, value)
+                }
+            }
+            FeatureKind::FilletAll { radius } => {
+                if matches!(key.as_str(), "radius" | "r") {
+                    *radius = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            FeatureKind::ChamferAll { distance } => {
+                if matches!(key.as_str(), "distance" | "d") {
+                    *distance = value;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if matched {
+            Ok(())
+        } else {
+            Err(CadError::InvalidParameter(format!(
+                "у фичи {} нет параметра «{key}» (size_x/size_y/size_z, radius, height, at_x/at_y/at_z, angle_deg)",
+                self.kind.type_name()
+            )))
+        }
+    }
+
+    /// Меняет режим применения; у операций над телом — no-op.
+    pub fn set_mode(&mut self, mode: Mode) {
+        match &mut self.kind {
+            FeatureKind::Box { mode: current, .. }
+            | FeatureKind::Cylinder { mode: current, .. }
+            | FeatureKind::Sphere { mode: current, .. }
+            | FeatureKind::Cone { mode: current, .. }
+            | FeatureKind::Extrude { mode: current, .. }
+            | FeatureKind::SketchExtrude { mode: current, .. }
+            | FeatureKind::Revolve { mode: current, .. } => *current = mode,
+            FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => {}
+        }
+    }
+}
+
+/// Помогает разбирать `at_x`/`at_y`/`at_z`.
+fn set_at(at: &mut [f64; 3], key: &str, value: f64) -> bool {
+    let axis = match key {
+        "at_x" | "at0" => Some(0),
+        "at_y" | "at1" => Some(1),
+        "at_z" | "at2" => Some(2),
+        _ => None,
+    };
+    if let Some(axis) = axis {
+        at[axis] = value;
+    }
+    axis.is_some()
+}
+
+impl std::ops::Deref for Feature {
+    type Target = FeatureKind;
+
+    fn deref(&self) -> &FeatureKind {
+        &self.kind
+    }
+}
+
+/// Параметрическая деталь: метаданные и история построения.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Part {
-    /// Версия схемы JSON; поддерживается только [`SCHEMA_VERSION`].
+    /// Версия схемы JSON; всегда записывается [`SCHEMA_VERSION`] (2).
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Человекочитаемое имя детали.
@@ -341,24 +589,64 @@ pub struct Part {
     /// Единицы измерения; поддерживаются только [`UNITS_MM`].
     #[serde(default = "default_units")]
     pub units: String,
-    /// Фичи в порядке применения; не может быть пустым.
+    /// Сколько первых фич строить: `0..=len`; `None` — вся история.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<usize>,
+    /// Следующий свободный `id` фичи; монотонно не уменьшается.
+    #[serde(default)]
+    pub next_feature_id: u32,
+    /// Фичи в порядке построения; не может быть пустым.
     pub features: Vec<Feature>,
 }
 
+/// Статус одной фичи таймлайна (заполняет [`EvalReport`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeatureStatus {
+    /// Построена без ошибок.
+    Ok,
+    /// Подавлена (`enabled = false`) — не строится и не валидируется.
+    Disabled,
+    /// Построение упало; сообщение в формате
+    /// `features[i] (id=…, «имя», тип): причина`.
+    Error { message: String },
+    /// Сломалось что-то выше по истории; эта фича не считалась.
+    Blocked,
+    /// Находится за маркером `rollback` — не строится.
+    AfterRollback,
+}
+
+/// Отчёт о построении детали: тело-префикс и статус каждой фичи.
+///
+/// `solid` — тело после последней успешно применённой фичи (`last_applied`),
+/// а не после первой ошибки; если ошибка на первой фиче или `rollback = 0`,
+/// `solid = None` (это не паника и не потеря файла).
+#[derive(Debug)]
+pub struct EvalReport {
+    /// Тело до первой ошибки/маркера; `None`, если ничего не построено.
+    pub solid: Option<Solid>,
+    /// Статус каждой фичи; длина == `features.len()`.
+    pub statuses: Vec<FeatureStatus>,
+    /// Позиция первой ошибки, если была.
+    pub failed_at: Option<usize>,
+    /// Позиция последней реально применённой фичи.
+    pub last_applied: Option<usize>,
+}
+
 impl Part {
-    /// Разбирает деталь из JSON и проверяет метаданные модели.
+    /// Разбирает деталь из JSON, мигрирует v1 → v2 и проверяет метаданные.
     ///
     /// # Errors
     /// - [`CadError::Json`] — синтаксическая или структурная ошибка JSON;
-    /// - [`CadError::InvalidParameter`] — `schema_version != 1`, `units != "mm"`
-    ///   или пустой список `features`.
+    /// - [`CadError::InvalidParameter`] — `schema_version` не 1 и не 2,
+    ///   `units != "mm"`, пустой список `features`, повторный/нулевой `id` в
+    ///   v2 или `rollback` больше длины истории.
     pub fn from_json(json: &str) -> Result<Part, CadError> {
-        let part: Part = serde_json::from_str(json)?;
-        part.validate_meta()?;
+        let mut part: Part = serde_json::from_str(json)?;
+        part.validate_and_migrate()?;
         Ok(part)
     }
 
-    /// Сериализует деталь в компактный JSON.
+    /// Сериализует деталь в компактный JSON (`schema_version: 2`).
     ///
     /// # Errors
     /// [`CadError::Json`], если значения не сериализуются (например, `NaN`
@@ -367,64 +655,151 @@ impl Part {
         Ok(serde_json::to_string(self)?)
     }
 
-    /// Строит тело детали: первая фича — `Add`, остальные применяются по режиму.
-    ///
-    /// # Errors
-    /// - [`CadError::InvalidParameter`] — пустой список фич, первая фича не
-    ///   `Add`, первая фича — `FilletAll`/`ChamferAll` или параметры фичи
-    ///   некорректны (проверяют [`kernel`], [`build_extrude`],
-    ///   [`build_sketch_extrude`] и [`build_revolve`]);
-    /// - [`CadError::BooleanFailed`] — булева операция не дала одно тело,
-    ///   выдавливание не удалось или скругление/фаска не вмещаются в геометрию.
-    pub fn evaluate(&self) -> Result<Solid, CadError> {
-        let (first, rest) = self.features.split_first().ok_or_else(|| {
-            CadError::InvalidParameter(
-                "features: деталь должна содержать хотя бы одну фичу".to_string(),
-            )
-        })?;
-
-        if first.is_body_operation() {
-            return Err(CadError::InvalidParameter(
-                "features[0]: скругление (fillet_all) и фаска (chamfer_all) применяются к уже \
-                 построенному телу и не могут быть первой фичей"
-                    .to_string(),
-            ));
-        }
-
-        let (first_mode, mut solid) = build_feature(first)?;
-        if first_mode != Mode::Add {
-            return Err(CadError::InvalidParameter(format!(
-                "features[0]: первая фича должна быть режима add (сейчас {}), иначе деталь не из чего строить",
-                mode_name(first_mode)
-            )));
-        }
-
-        for feature in rest {
-            solid = match feature {
-                Feature::FilletAll { radius } => fillet::fillet_all_edges(&solid, *radius)?,
-                Feature::ChamferAll { distance } => fillet::chamfer_all_edges(&solid, *distance)?,
-                primitive => {
-                    let (mode, tool) = build_feature(primitive)?;
-                    match mode {
-                        Mode::Add => boolean::union(&solid, &tool, BOOLEAN_TOL)?,
-                        Mode::Cut => boolean::difference(&solid, &tool, BOOLEAN_TOL)?,
-                        Mode::Intersect => boolean::intersection(&solid, &tool, BOOLEAN_TOL)?,
-                    }
-                }
-            };
-        }
-
-        Ok(solid)
+    /// Число фич, которые реально строятся: `rollback.unwrap_or(len)`.
+    pub fn built_count(&self) -> usize {
+        self.rollback
+            .unwrap_or(self.features.len())
+            .min(self.features.len())
     }
 
-    /// Проверяет версию схемы, единицы и непустой список фич.
-    fn validate_meta(&self) -> Result<(), CadError> {
-        if self.schema_version != SCHEMA_VERSION {
-            return Err(CadError::InvalidParameter(format!(
-                "schema_version: поддерживается только {SCHEMA_VERSION}, получено {}",
-                self.schema_version
-            )));
+    /// Позиция фичи по стабильному `id`, или `None`.
+    pub fn position_of(&self, id: u32) -> Option<usize> {
+        self.features.iter().position(|feature| feature.id == id)
+    }
+
+    /// Фича по стабильному `id`.
+    pub fn feature_by_id(&self, id: u32) -> Option<&Feature> {
+        self.features.iter().find(|feature| feature.id == id)
+    }
+
+    /// Строит тело детали: первая построенная фича — `Add`, остальные
+    /// применяются по режиму. Уважает `enabled` и `rollback`.
+    ///
+    /// Совместимая обёртка над [`Part::evaluate_report`]:
+    /// - возвращает `Ok(solid)`, если тело построилось;
+    /// - `Err`, если отчёт пуст или в нём есть ошибка. Код ошибки сохраняет
+    ///   причину: `InvalidParameter` для неверных параметров/первой фичи,
+    ///   `BooleanFailed` для геометрического сбоя, `SketchUnsatisfied` для
+    ///   несовместных ограничений скетча.
+    pub fn evaluate(&self) -> Result<Solid, CadError> {
+        let (report, error) = self.build_report();
+        if report.failed_at.is_some()
+            && let Some(error) = error
+        {
+            return Err(error);
         }
+        if let Some(solid) = report.solid {
+            return Ok(solid);
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        Err(CadError::InvalidParameter(
+            "нет построенного тела: все фичи до маркера подавлены или rollback равен 0".to_string(),
+        ))
+    }
+
+    /// Строит только первые `n` фич истории (уважая `enabled`), до первой
+    /// ошибки. Используется для префиксов и будущего кэша подсветки.
+    ///
+    /// # Errors
+    /// Как у [`Part::evaluate`]; при `n == 0` — `InvalidParameter`
+    /// «ничего не построено».
+    pub fn evaluate_prefix(&self, n: usize) -> Result<Solid, CadError> {
+        let mut solid: Option<Solid> = None;
+        let mut error: Option<CadError> = None;
+        let bound = n.min(self.features.len());
+        for i in 0..bound {
+            let feature = &self.features[i];
+            if !feature.enabled {
+                continue;
+            }
+            let is_first = solid.is_none();
+            match apply_kind(solid.as_ref(), feature) {
+                Ok(next) => solid = Some(next),
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+            debug_assert!(is_first || solid.is_some());
+        }
+        if let Some(solid) = solid {
+            return Ok(solid);
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        Err(CadError::InvalidParameter(
+            "ничего не построено: все фичи префикса подавлены".to_string(),
+        ))
+    }
+
+    /// Строит деталь и возвращает отчёт по каждой фиче, не падая на первой
+    /// ошибке. См. [`EvalReport`].
+    pub fn evaluate_report(&self) -> EvalReport {
+        self.build_report().0
+    }
+
+    /// Внутренний построитель: возвращает отчёт и первичную ошибку в виде
+    /// [`CadError`], чтобы [`Part::evaluate`] сохранял её вариант
+    /// (`InvalidParameter`/`BooleanFailed`/`SketchUnsatisfied`).
+    fn build_report(&self) -> (EvalReport, Option<CadError>) {
+        let n = self.features.len();
+        let built = self.rollback.unwrap_or(n).min(n);
+
+        let mut statuses: Vec<FeatureStatus> = vec![FeatureStatus::Ok; n];
+        for status in statuses.iter_mut().skip(built) {
+            *status = FeatureStatus::AfterRollback;
+        }
+
+        let mut solid: Option<Solid> = None;
+        let mut last_applied: Option<usize> = None;
+        let mut failed_at: Option<usize> = None;
+        let mut error: Option<CadError> = None;
+
+        for (i, feature) in self.features.iter().enumerate().take(built) {
+            if failed_at.is_some() {
+                statuses[i] = FeatureStatus::Blocked;
+                continue;
+            }
+            if !feature.enabled {
+                statuses[i] = FeatureStatus::Disabled;
+                continue;
+            }
+            match apply_kind(solid.as_ref(), feature) {
+                Ok(next) => {
+                    solid = Some(next);
+                    last_applied = Some(i);
+                }
+                Err(err) => {
+                    let message = format_error_at(i, feature, &err);
+                    statuses[i] = FeatureStatus::Error { message };
+                    failed_at = Some(i);
+                    error = Some(err);
+                }
+            }
+        }
+
+        if let Some(failed) = failed_at {
+            for status in statuses.iter_mut().take(built).skip(failed + 1) {
+                *status = FeatureStatus::Blocked;
+            }
+        }
+
+        (
+            EvalReport {
+                solid,
+                statuses,
+                failed_at,
+                last_applied,
+            },
+            error,
+        )
+    }
+
+    /// Проверяет метаданные, мигрирует v1 → v2 и нормализует `rollback`.
+    fn validate_and_migrate(&mut self) -> Result<(), CadError> {
         if self.units != UNITS_MM {
             return Err(CadError::InvalidParameter(format!(
                 "units: поддерживаются только миллиметры (\"{UNITS_MM}\"), получено \"{}\"",
@@ -436,7 +811,156 @@ impl Part {
                 "features: деталь должна содержать хотя бы одну фичу".to_string(),
             ));
         }
+
+        match self.schema_version {
+            SCHEMA_VERSION_V1 => {
+                for (index, feature) in self.features.iter_mut().enumerate() {
+                    let id = (index + 1) as u32;
+                    feature.id = if feature.id == 0 { id } else { feature.id };
+                    feature.enabled = true;
+                }
+            }
+            SCHEMA_VERSION => {
+                // id уже заданы: проверить уникальность и ненулевость.
+                let mut seen = std::collections::HashSet::new();
+                for (index, feature) in self.features.iter().enumerate() {
+                    if feature.id == 0 {
+                        return Err(CadError::InvalidParameter(format!(
+                            "features[{index}].id: в схеме v2 id обязателен и больше нуля"
+                        )));
+                    }
+                    if !seen.insert(feature.id) {
+                        return Err(CadError::InvalidParameter(format!(
+                            "features[{index}].id: повторный id {}",
+                            feature.id
+                        )));
+                    }
+                }
+            }
+            other => {
+                return Err(CadError::InvalidParameter(format!(
+                    "schema_version: поддерживаются 1 и {SCHEMA_VERSION}, получено {other}"
+                )));
+            }
+        }
+
+        // next_feature_id поднимается до max(id) + 1, если в файле меньше.
+        let max_id = self
+            .features
+            .iter()
+            .map(|feature| feature.id)
+            .max()
+            .unwrap_or(0);
+        let min_next = max_id + 1;
+        if self.next_feature_id < min_next {
+            self.next_feature_id = min_next;
+        }
+
+        // rollback в диапазоне 0..=len; Some(len) → None.
+        if let Some(rollback) = self.rollback {
+            if rollback > self.features.len() {
+                return Err(CadError::InvalidParameter(format!(
+                    "rollback: {rollback} больше длины истории ({})",
+                    self.features.len()
+                )));
+            }
+            if rollback == self.features.len() {
+                self.rollback = None;
+            }
+        }
+
+        // Файл всегда читаем как актуальную схему.
+        self.schema_version = SCHEMA_VERSION;
         Ok(())
+    }
+}
+
+/// Форматирует сообщение об ошибке фичи в каноническом виде
+/// `features[i] (id=…, «имя», тип): причина`.
+fn format_error_at(position: usize, feature: &Feature, err: &CadError) -> String {
+    let name = feature
+        .name
+        .clone()
+        .unwrap_or_else(|| feature.kind.type_name().to_string());
+    format!(
+        "features[{position}] (id={}, «{}», {}): {err}",
+        feature.id,
+        name,
+        feature.kind.type_name()
+    )
+}
+
+/// Применяет одну фичу к накопленному телу (или строит первое тело).
+///
+/// Если `solid` пуст и фича — примитив не режима `add` или операция над
+/// телом, возвращается `InvalidParameter` (деталь не из чего строить).
+fn apply_kind(solid: Option<&Solid>, feature: &Feature) -> Result<Solid, CadError> {
+    let kind = &feature.kind;
+    if kind.is_body_operation() {
+        return match kind {
+            FeatureKind::FilletAll { radius } => {
+                fillet::fillet_all_edges(solid_as_body(solid)?, *radius)
+            }
+            FeatureKind::ChamferAll { distance } => {
+                fillet::chamfer_all_edges(solid_as_body(solid)?, *distance)
+            }
+            _ => unreachable!(),
+        };
+    }
+
+    let (mode, tool) = build_feature(kind)?;
+    match solid {
+        None => {
+            if mode != Mode::Add {
+                return Err(CadError::InvalidParameter(format!(
+                    "первая фича должна быть режима add (сейчас {}), иначе деталь не из чего строить",
+                    mode_name(mode)
+                )));
+            }
+            Ok(tool)
+        }
+        Some(body) => match mode {
+            Mode::Add => boolean::union(body, &tool, BOOLEAN_TOL),
+            Mode::Cut => boolean::difference(body, &tool, BOOLEAN_TOL),
+            Mode::Intersect => boolean::intersection(body, &tool, BOOLEAN_TOL),
+        },
+    }
+}
+
+/// Тело для операции над телом; если его ещё нет — понятная ошибка.
+fn solid_as_body(solid: Option<&Solid>) -> Result<&Solid, CadError> {
+    solid.ok_or_else(|| {
+        CadError::InvalidParameter(
+            "скругление (fillet_all) и фаска (chamfer_all) применяются к уже \
+             построенному телу и не могут быть первой фичей"
+                .to_string(),
+        )
+    })
+}
+
+/// Локальная проверка параметров фичи до записи в историю (add/edit).
+///
+/// Для примитивов строит инструмент (это проверяет radius/height/размеры/
+/// профиль), для операций над телом проверяет только положительность
+/// радиуса/расстояния (сама операция требует тела и проверяется при
+/// построении).
+///
+/// # Errors
+/// [`CadError::InvalidParameter`] — параметры фичи некорректны.
+pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
+    match kind {
+        FeatureKind::FilletAll { radius } => {
+            positive("radius", *radius)?;
+            Ok(())
+        }
+        FeatureKind::ChamferAll { distance } => {
+            positive("distance", *distance)?;
+            Ok(())
+        }
+        _ => {
+            let _ = build_feature(kind)?;
+            Ok(())
+        }
     }
 }
 
@@ -452,13 +976,13 @@ fn positive(name: &str, value: f64) -> Result<f64, CadError> {
 
 /// Строит примитив фичи и возвращает его режим применения.
 ///
-/// [`Feature::FilletAll`] и [`Feature::ChamferAll`] — операции над телом, а не
-/// примитивы: сюда они попадать не должны, поэтому возвращают ошибку, а не
-/// панику (первую фичу `evaluate` отсекает отдельно).
-fn build_feature(feature: &Feature) -> Result<(Mode, Solid), CadError> {
-    let (mode, solid) = match feature {
-        Feature::Box { size, at, mode } => (*mode, kernel::make_box(*size, *at)?),
-        Feature::Cylinder {
+/// [`FeatureKind::FilletAll`] и [`FeatureKind::ChamferAll`] — операции над
+/// телом, а не примитивы: сюда они попадать не должны, поэтому возвращают
+/// ошибку, а не панику.
+fn build_feature(kind: &FeatureKind) -> Result<(Mode, Solid), CadError> {
+    let (mode, solid) = match kind {
+        FeatureKind::Box { size, at, mode } => (*mode, kernel::make_box(*size, *at)?),
+        FeatureKind::Cylinder {
             radius,
             height,
             segments,
@@ -468,38 +992,38 @@ fn build_feature(feature: &Feature) -> Result<(Mode, Solid), CadError> {
             *mode,
             kernel::make_cylinder(*radius, *height, *segments, *at)?,
         ),
-        Feature::Sphere {
+        FeatureKind::Sphere {
             radius,
             segments,
             at,
             mode,
         } => (*mode, kernel::make_sphere(*radius, *segments, *at)?),
-        Feature::Cone {
+        FeatureKind::Cone {
             radius,
             height,
             segments,
             at,
             mode,
         } => (*mode, kernel::make_cone(*radius, *height, *segments, *at)?),
-        Feature::Extrude {
+        FeatureKind::Extrude {
             profile,
             height,
             at,
             mode,
         } => (*mode, build_extrude(profile, *height, *at)?),
-        Feature::SketchExtrude {
+        FeatureKind::SketchExtrude {
             sketch,
             height,
             at,
             mode,
         } => (*mode, build_sketch_extrude(sketch, *height, *at)?),
-        Feature::Revolve {
+        FeatureKind::Revolve {
             profile,
             angle_deg,
             at,
             mode,
         } => (*mode, build_revolve(profile, *angle_deg, *at)?),
-        Feature::FilletAll { .. } | Feature::ChamferAll { .. } => {
+        FeatureKind::FilletAll { .. } | FeatureKind::ChamferAll { .. } => {
             return Err(CadError::InvalidParameter(
                 "скругление (fillet_all) и фаска (chamfer_all) применяются к готовому телу и не \
                  могут быть первой фичей"
@@ -526,7 +1050,7 @@ fn build_extrude(profile: &Profile, height: f64, at: [f64; 3]) -> Result<Solid, 
 /// Допуск сшивки концов линий скетча в вершину контура, мм.
 const SKETCH_JOIN_TOL: f64 = 1.0e-6;
 
-/// Строит тело [`Feature::SketchExtrude`]: решает скетч и выдавливает его
+/// Строит тело [`FeatureKind::SketchExtrude`]: решает скетч и выдавливает его
 /// замкнутый контур вдоль `+Z`.
 ///
 /// Порядок: валидация точек/линий, решение ограничений [`Sketch::solve`],
@@ -688,7 +1212,7 @@ fn sketch_contour(sketch: &Sketch) -> Result<Vec<[f64; 2]>, CadError> {
     Ok(contour)
 }
 
-/// Строит тело [`Feature::Revolve`]: полигональное сечение в полуплоскости
+/// Строит тело [`FeatureKind::Revolve`]: полигональное сечение в полуплоскости
 /// `(r, z)` вращается вокруг вертикальной оси через `(at[0], at[1])`.
 ///
 /// Точка профиля `[x, y]` — это `(r, z) = (x, y)`, в 3D `(x, 0, y)`.

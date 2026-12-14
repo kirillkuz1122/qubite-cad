@@ -29,8 +29,11 @@ use cadrum::Solid;
 use eframe::egui;
 
 use crate::error::CadError;
+use crate::history::{self, HistoryCommand};
 use crate::io;
-use crate::part::{Feature, Mode, Part, Profile};
+use crate::part::{
+    EvalReport, Feature, FeatureKind, FeatureStatus, Mode, Part, Profile, validate_kind,
+};
 use crate::viewport::{Camera, MeshData, OffscreenRenderer};
 
 /// Заголовок окна.
@@ -128,6 +131,25 @@ enum PanelAction {
     ExportStl,
 }
 
+/// Действие таймлайна, накопленное во время отрисовки.
+#[derive(Debug, Clone, PartialEq)]
+enum TimelineAction {
+    /// Выбрать фичу.
+    Select(usize),
+    /// Подавить/включить фичу.
+    ToggleEnabled(usize),
+    /// Спросить подтверждение удаления.
+    RequestDelete(usize),
+    /// Удалить фичу (после подтверждения).
+    Delete(usize),
+    /// Построить первые `built` фич (маркер «откатить до этой»).
+    RollbackTo(usize),
+    /// Снять маркер (построить всю историю).
+    RollbackEnd,
+    /// Переименовать фичу.
+    Rename(usize, String),
+}
+
 /// Черновик редактора выбранной фичи.
 ///
 /// Поля хранятся строками, чтобы egui не терял незавершённый ввод между
@@ -169,13 +191,13 @@ impl FeatureEditor {
         let Some(feature) = feature else {
             return;
         };
-        match feature.clone() {
-            Feature::Box { size, at, mode } => {
+        match feature.kind.clone() {
+            FeatureKind::Box { size, at, mode } => {
                 self.size = std::array::from_fn(|i| format_value(size[i]));
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            Feature::Cylinder {
+            FeatureKind::Cylinder {
                 radius,
                 height,
                 at,
@@ -187,14 +209,14 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            Feature::Sphere {
+            FeatureKind::Sphere {
                 radius, at, mode, ..
             } => {
                 self.radius = format_value(radius);
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            Feature::Cone {
+            FeatureKind::Cone {
                 radius,
                 height,
                 at,
@@ -206,21 +228,21 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            Feature::Extrude {
+            FeatureKind::Extrude {
                 height, at, mode, ..
             } => {
                 self.height = format_value(height);
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            Feature::SketchExtrude {
+            FeatureKind::SketchExtrude {
                 height, at, mode, ..
             } => {
                 self.height = format_value(height);
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            Feature::Revolve {
+            FeatureKind::Revolve {
                 angle_deg,
                 at,
                 mode,
@@ -232,10 +254,10 @@ impl FeatureEditor {
                 self.at = std::array::from_fn(|i| format_value(at[i]));
                 self.mode = mode;
             }
-            Feature::FilletAll { radius } => {
+            FeatureKind::FilletAll { radius } => {
                 self.radius = format_value(radius);
             }
-            Feature::ChamferAll { distance } => {
+            FeatureKind::ChamferAll { distance } => {
                 self.radius = format_value(distance);
             }
         }
@@ -250,7 +272,8 @@ impl FeatureEditor {
     }
 
     /// Собирает новую фичу того же типа из полей черновика; `base` даёт
-    /// неизменяемые поля (`segments`) и определяет вариант `Feature`.
+    /// неизменяемые поля (`segments`, `id`, `name`, `enabled`) и определяет
+    /// вариант `FeatureKind`.
     fn parse(&self, base: &Feature) -> Result<Feature, CadError> {
         let at = [
             parse_number("at.x", &self.at[0])?,
@@ -258,8 +281,8 @@ impl FeatureEditor {
             parse_number("at.z", &self.at[2])?,
         ];
         let mode = self.mode;
-        Ok(match base.clone() {
-            Feature::Box { .. } => Feature::Box {
+        let kind = match base.kind.clone() {
+            FeatureKind::Box { .. } => FeatureKind::Box {
                 size: [
                     parse_number("size.x", &self.size[0])?,
                     parse_number("size.y", &self.size[1])?,
@@ -268,50 +291,57 @@ impl FeatureEditor {
                 at,
                 mode,
             },
-            Feature::Cylinder { segments, .. } => Feature::Cylinder {
+            FeatureKind::Cylinder { segments, .. } => FeatureKind::Cylinder {
                 radius: parse_number("radius", &self.radius)?,
                 height: parse_number("height", &self.height)?,
                 segments,
                 at,
                 mode,
             },
-            Feature::Sphere { segments, .. } => Feature::Sphere {
+            FeatureKind::Sphere { segments, .. } => FeatureKind::Sphere {
                 radius: parse_number("radius", &self.radius)?,
                 segments,
                 at,
                 mode,
             },
-            Feature::Cone { segments, .. } => Feature::Cone {
+            FeatureKind::Cone { segments, .. } => FeatureKind::Cone {
                 radius: parse_number("radius", &self.radius)?,
                 height: parse_number("height", &self.height)?,
                 segments,
                 at,
                 mode,
             },
-            Feature::Extrude { profile, .. } => Feature::Extrude {
+            FeatureKind::Extrude { profile, .. } => FeatureKind::Extrude {
                 profile,
                 height: parse_number("height", &self.height)?,
                 at,
                 mode,
             },
-            Feature::SketchExtrude { sketch, .. } => Feature::SketchExtrude {
+            FeatureKind::SketchExtrude { sketch, .. } => FeatureKind::SketchExtrude {
                 sketch,
                 height: parse_number("height", &self.height)?,
                 at,
                 mode,
             },
-            Feature::Revolve { profile, .. } => Feature::Revolve {
+            FeatureKind::Revolve { profile, .. } => FeatureKind::Revolve {
                 profile,
                 angle_deg: parse_number("angle_deg", &self.height)?,
                 at,
                 mode,
             },
-            Feature::FilletAll { .. } => Feature::FilletAll {
+            FeatureKind::FilletAll { .. } => FeatureKind::FilletAll {
                 radius: parse_number("radius", &self.radius)?,
             },
-            Feature::ChamferAll { .. } => Feature::ChamferAll {
+            FeatureKind::ChamferAll { .. } => FeatureKind::ChamferAll {
                 distance: parse_number("distance", &self.radius)?,
             },
+        };
+        Ok(Feature {
+            id: base.id,
+            name: base.name.clone(),
+            enabled: base.enabled,
+            folder: base.folder,
+            kind,
         })
     }
 }
@@ -334,6 +364,16 @@ pub struct QcApp {
     stl_path: String,
     /// Выбор фичи и черновик её параметров.
     editor: FeatureEditor,
+    /// Статусы фич последнего построения (для таймлайна).
+    statuses: Vec<FeatureStatus>,
+    /// Позиция первой ошибки построения, если была.
+    failed_at: Option<usize>,
+    /// Индекс фичи, у которой открыт inline-редактор имени.
+    rename_edit: Option<usize>,
+    /// Черновик имени при inline-переименовании.
+    rename_buffer: String,
+    /// Индекс фичи, ожидающей подтверждения удаления.
+    confirm_delete: Option<usize>,
     /// Размер, под который создан текущий `renderer`.
     view_size: (u32, u32),
     /// Нужен ли новый кадр (деталь/камера/размер изменились).
@@ -367,6 +407,11 @@ impl QcApp {
             step_path: "part.step".to_string(),
             stl_path: "part.stl".to_string(),
             editor: FeatureEditor::new(),
+            statuses: Vec::new(),
+            failed_at: None,
+            rename_edit: None,
+            rename_buffer: String::new(),
+            confirm_delete: None,
             view_size: (0, 0),
             dirty: false,
             last_render_at: None,
@@ -416,44 +461,70 @@ impl QcApp {
     /// - [`CadError::BooleanFailed`] — булева операция не дала тело;
     /// - [`CadError::Viewport`] — тесселяция не дала сетку.
     pub fn load_part_str(&mut self, json: &str) -> Result<(), CadError> {
-        match Self::build(json) {
-            Ok((part, solid, mesh, stats)) => {
-                self.camera.fit(stats.bbox);
-                self.status = Status::Ok(format!(
-                    "Загружено: {} — {} фич(и), {} граней, {} треугольников",
-                    part.name,
-                    part.features.len(),
-                    stats.faces,
-                    mesh.triangle_count()
-                ));
-                self.part = Some(part);
+        let part = match Part::from_json(json) {
+            Ok(part) => part,
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                return Err(err);
+            }
+        };
+        let report = part.evaluate_report();
+        self.part = Some(part);
+        if let Err(err) = self.apply_report(report) {
+            self.status = Status::Error(err.to_string());
+            return Err(err);
+        }
+        if let Some(stats) = self.stats {
+            self.camera.fit(stats.bbox);
+        }
+        self.status = Status::Ok(self.report_summary("Загружено"));
+        Ok(())
+    }
+
+    /// Применяет отчёт о построении: обновляет тело, сетку, статистику и
+    /// статусы фич (для таймлайна). Тело может отсутствовать (ошибка на первой
+    /// фиче или `rollback = 0`) — это не ошибка.
+    fn apply_report(&mut self, report: EvalReport) -> Result<(), CadError> {
+        let EvalReport {
+            solid,
+            statuses,
+            failed_at,
+            last_applied: _,
+        } = report;
+        self.statuses = statuses;
+        self.failed_at = failed_at;
+        match solid {
+            Some(solid) => {
+                let stats = ModelStats::from_solid(&solid);
+                let mesh = MeshData::from_solid(&solid, stats.tolerance)?;
                 self.solid = Some(solid);
                 self.mesh = Some(mesh);
                 self.stats = Some(stats);
-                self.sync_editor_selection();
-                self.dirty = true;
-                Ok(())
             }
-            Err(err) => {
-                self.status = Status::Error(err.to_string());
-                Err(err)
+            None => {
+                self.solid = None;
+                self.mesh = None;
+                self.stats = None;
             }
         }
+        self.sync_editor_selection();
+        self.dirty = true;
+        Ok(())
     }
 
-    /// Разбирает JSON и строит три результата разом, чтобы при ошибке не
-    /// оставить `self` в полуобновлённом состоянии.
-    fn build(json: &str) -> Result<(Part, Solid, MeshData, ModelStats), CadError> {
-        let part = Part::from_json(json)?;
-        Self::build_part(part)
-    }
-
-    /// Строит тело, статистику и вьюпорт-сетку из уже разобранной детали.
-    fn build_part(part: Part) -> Result<(Part, Solid, MeshData, ModelStats), CadError> {
-        let solid = part.evaluate()?;
-        let stats = ModelStats::from_solid(&solid);
-        let mesh = MeshData::from_solid(&solid, stats.tolerance)?;
-        Ok((part, solid, mesh, stats))
+    /// Короткая сводка для строки статуса.
+    fn report_summary(&self, verb: &str) -> String {
+        let name = self.part.as_ref().map(|p| p.name.as_str()).unwrap_or("");
+        let features = self.part.as_ref().map_or(0, |p| p.features.len());
+        let faces = self.stats.map_or(0, |s| s.faces);
+        let triangles = self.mesh.as_ref().map_or(0, |m| m.triangle_count());
+        let mut text = format!(
+            "{verb}: {name} — {features} фич(и), {faces} граней, {triangles} треугольников"
+        );
+        if let Some(failed) = self.failed_at {
+            text.push_str(&format!("; ошибка в фиче {}", failed + 1));
+        }
+        text
     }
 
     /// Подтягивает черновик редактора к текущей детали: сохраняет выбранный
@@ -471,31 +542,23 @@ impl QcApp {
         self.editor.select(selected, feature.as_ref());
     }
 
-    /// Пересобирает деталь целиком и, только если всё построилось, заменяет
-    /// текущие тело/сетку/статистику. При ошибке статус становится
-    /// [`Status::Error`], а показанное тело и камера остаются прежними.
+    /// Пересобирает деталь: тело строится до первой ошибки/маркера, статусы
+    /// фич обновляются. Геометрическая ошибка не откатывает модель — она
+    /// попадает в статус и в таймлайн, а на экране остаётся тело-префикс.
     fn commit_part(&mut self, part: Part) -> Result<(), CadError> {
-        let (part, solid, mesh, stats) = match Self::build_part(part) {
-            Ok(built) => built,
-            Err(err) => {
-                self.status = Status::Error(err.to_string());
-                return Err(err);
-            }
-        };
-        self.status = Status::Ok(format!(
-            "Применено: {} — {} фич(и), {} граней, {} треугольников",
-            part.name,
-            part.features.len(),
-            stats.faces,
-            mesh.triangle_count()
-        ));
+        let report = part.evaluate_report();
         self.part = Some(part);
-        self.solid = Some(solid);
-        self.mesh = Some(mesh);
-        self.stats = Some(stats);
-        self.sync_editor_selection();
+        self.apply_report(report)?;
+        if let Some(failed) = self.failed_at {
+            if let Some(FeatureStatus::Error { message }) = self.statuses.get(failed).cloned() {
+                self.status = Status::Error(message);
+            } else {
+                self.status = Status::Ok(self.report_summary("Применено"));
+            }
+        } else {
+            self.status = Status::Ok(self.report_summary("Применено"));
+        }
         // Камера не сбрасывается: правка параметров не должна менять ракурс.
-        self.dirty = true;
         Ok(())
     }
 
@@ -570,7 +633,10 @@ impl QcApp {
                 part.features.len()
             )));
         };
-        if let Err(err) = set_param(feature, key, value) {
+        if let Err(err) = feature.set_param(key, value) {
+            return self.fail(err);
+        }
+        if let Err(err) = validate_kind(&feature.kind) {
             return self.fail(err);
         }
         self.commit_part(part)
@@ -598,7 +664,7 @@ impl QcApp {
                 part.features.len()
             )));
         };
-        set_mode(feature, mode);
+        feature.set_mode(mode);
         self.commit_part(part)
     }
 
@@ -653,6 +719,9 @@ impl QcApp {
             Ok(feature) => feature,
             Err(err) => return self.fail(err),
         };
+        if let Err(err) = validate_kind(&edited.kind) {
+            return self.fail(err);
+        }
         part.features[index] = edited;
         self.commit_part(part)
     }
@@ -665,6 +734,68 @@ impl QcApp {
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
             .cloned();
         self.editor.select(selected, feature.as_ref());
+    }
+
+    /// Применяет действие таймлайна (выбор, подавить/включить, удалить,
+    /// переименовать, откат) к модели и пересобирает отчёт.
+    fn apply_timeline_action(&mut self, action: TimelineAction) {
+        let Some(part) = self.part.clone() else {
+            return;
+        };
+        let len = part.features.len();
+        match action {
+            TimelineAction::Select(index) => {
+                let _ = self.select_feature(Some(index));
+            }
+            TimelineAction::ToggleEnabled(index) => {
+                if let Some(feature) = part.features.get(index) {
+                    let enabled = !feature.enabled;
+                    self.apply_history(HistoryCommand::SetEnabled {
+                        position: index,
+                        enabled,
+                    });
+                }
+            }
+            TimelineAction::RequestDelete(index) => {
+                self.confirm_delete = Some(index);
+            }
+            TimelineAction::Delete(index) => {
+                self.confirm_delete = None;
+                self.apply_history(HistoryCommand::Delete { position: index });
+            }
+            TimelineAction::RollbackTo(built) => {
+                self.apply_history(HistoryCommand::SetRollback { built });
+            }
+            TimelineAction::RollbackEnd => {
+                self.apply_history(HistoryCommand::SetRollback { built: len });
+            }
+            TimelineAction::Rename(index, name) => {
+                let name = if name.trim().is_empty() {
+                    None
+                } else {
+                    Some(name)
+                };
+                self.apply_history(HistoryCommand::Rename {
+                    position: index,
+                    name,
+                });
+            }
+        }
+    }
+
+    /// Применяет команду истории к текущей детали и пересобирает отчёт.
+    fn apply_history(&mut self, command: HistoryCommand) {
+        let Some(mut part) = self.part.clone() else {
+            return;
+        };
+        match history::apply(&mut part, command) {
+            Ok(_change) => {
+                let _ = self.commit_part(part);
+            }
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+            }
+        }
     }
 
     /// Сохраняет текущую деталь в JSON (через [`Part::to_json`]).
@@ -938,46 +1069,184 @@ impl QcApp {
         ui.heading("Qubite CAD");
         ui.separator();
 
-        // ---- список фич: выбор подсвечивает строку ----
-        let mut clicked_feature = None;
-        match self.part.as_ref() {
+        // ---- таймлайн истории: строки со статусами, маркер, правки ----
+        let part_snapshot = self.part.clone();
+        match part_snapshot {
             Some(part) => {
+                let statuses = self.statuses.clone();
+                let built = part.built_count();
                 ui.label(
-                    egui::RichText::new(format!("{} · {} фич", part.name, part.features.len()))
-                        .strong(),
+                    egui::RichText::new(format!(
+                        "{} · {} фич · построено {}",
+                        part.name,
+                        part.features.len(),
+                        built
+                    ))
+                    .strong(),
                 );
+                let mut pending: Option<TimelineAction> = None;
+                let timeline_height = (ui.ctx().content_rect().height() * 0.45).clamp(160.0, 360.0);
                 egui::ScrollArea::vertical()
-                    .id_salt("qc-features")
-                    .max_height(170.0)
+                    .id_salt("qc-timeline")
+                    .max_height(timeline_height)
                     .show(ui, |ui| {
                         for (index, feature) in part.features.iter().enumerate() {
                             let selected = self.editor.selected == Some(index);
-                            let text = format!(
-                                "{:02}  {}  {}",
-                                index + 1,
-                                feature_kind(feature),
-                                feature_params(feature)
-                            );
-                            if ui
-                                .selectable_label(selected, egui::RichText::new(text).monospace())
-                                .clicked()
-                            {
-                                clicked_feature = Some(index);
+                            let status = statuses.get(index);
+                            if self.rename_edit == Some(index) {
+                                ui.horizontal(|ui| {
+                                    ui.monospace(format!("{:>2}", index + 1));
+                                    let response = ui.add(
+                                        egui::TextEdit::singleline(&mut self.rename_buffer)
+                                            .id_salt(("qc-rename", index))
+                                            .desired_width(140.0)
+                                            .hint_text("имя фичи"),
+                                    );
+                                    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if escape {
+                                        self.rename_edit = None;
+                                    } else if enter || response.lost_focus() {
+                                        pending = Some(TimelineAction::Rename(
+                                            index,
+                                            self.rename_buffer.clone(),
+                                        ));
+                                        self.rename_edit = None;
+                                    }
+                                });
+                            } else {
+                                let icon = feature_icon(&feature.kind);
+                                let name = feature.display_name();
+                                let mode = feature.kind.mode().map(mode_label).unwrap_or("—");
+                                let chip = status_chip(status);
+                                let text =
+                                    format!("{icon} {:>2}  {name}  [{mode}] {chip}", index + 1);
+                                let mut rich = egui::RichText::new(text).monospace();
+                                if !feature.enabled
+                                    || matches!(
+                                        status,
+                                        Some(FeatureStatus::AfterRollback)
+                                            | Some(FeatureStatus::Blocked)
+                                            | Some(FeatureStatus::Error { .. })
+                                    )
+                                {
+                                    rich = rich.weak();
+                                }
+                                ui.horizontal(|ui| {
+                                    let response = ui
+                                        .selectable_label(selected, rich)
+                                        .on_hover_text(feature_params(feature));
+                                    if response.clicked() {
+                                        pending = Some(TimelineAction::Select(index));
+                                    }
+                                    if response.double_clicked() {
+                                        self.rename_edit = Some(index);
+                                        self.rename_buffer =
+                                            feature.name.clone().unwrap_or_default();
+                                    }
+                                    let toggle = if feature.enabled { "⊘" } else { "◉" };
+                                    if ui
+                                        .small_button(toggle)
+                                        .on_hover_text(if feature.enabled {
+                                            "Подавить фичу"
+                                        } else {
+                                            "Включить фичу"
+                                        })
+                                        .clicked()
+                                    {
+                                        pending = Some(TimelineAction::ToggleEnabled(index));
+                                    }
+                                    if ui
+                                        .small_button("✎")
+                                        .on_hover_text("Переименовать")
+                                        .clicked()
+                                    {
+                                        self.rename_edit = Some(index);
+                                        self.rename_buffer =
+                                            feature.name.clone().unwrap_or_default();
+                                    }
+                                    if ui.small_button("✕").on_hover_text("Удалить").clicked()
+                                    {
+                                        pending = Some(TimelineAction::RequestDelete(index));
+                                    }
+                                });
+                                if selected {
+                                    let marker_text = if part.rollback == Some(index + 1) {
+                                        "── конец истории: снять маркер ──"
+                                    } else {
+                                        "↰ откатить до этой фичи"
+                                    };
+                                    if ui.small_button(marker_text).clicked() {
+                                        pending = if part.rollback == Some(index + 1) {
+                                            Some(TimelineAction::RollbackEnd)
+                                        } else {
+                                            Some(TimelineAction::RollbackTo(index + 1))
+                                        };
+                                    }
+                                }
+                            }
+
+                            if part.rollback == Some(index + 1) {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(200, 170, 90),
+                                    format!(
+                                        "──────── конец истории ({}/{}) ────────",
+                                        index + 1,
+                                        part.features.len()
+                                    ),
+                                );
                             }
                         }
+
+                        if part.rollback.is_some()
+                            && ui
+                                .button("── Конец истории: снять маркер (построить всё) ──")
+                                .clicked()
+                        {
+                            pending = Some(TimelineAction::RollbackEnd);
+                        }
+
+                        // Полоса ошибок под таймлайном.
+                        if let Some(failed) = self.failed_at
+                            && let Some(FeatureStatus::Error { message }) =
+                                statuses.get(failed).cloned()
+                        {
+                            let label = egui::Label::new(
+                                egui::RichText::new(format!("⚠ {message}"))
+                                    .color(egui::Color32::from_rgb(230, 110, 100)),
+                            )
+                            .sense(egui::Sense::click());
+                            if ui
+                                .add(label)
+                                .on_hover_text("Выбрать сломанную фичу")
+                                .clicked()
+                            {
+                                pending = Some(TimelineAction::Select(failed));
+                            }
+                        }
+
+                        // Подтверждение удаления.
+                        if let Some(index) = self.confirm_delete
+                            && let Some(feature) = part.features.get(index)
+                        {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Удалить «{}»?", feature.display_name()));
+                                if ui.button("Да").clicked() {
+                                    pending = Some(TimelineAction::Delete(index));
+                                }
+                                if ui.button("Нет").clicked() {
+                                    self.confirm_delete = None;
+                                }
+                            });
+                        }
                     });
+                if let Some(pending) = pending {
+                    self.apply_timeline_action(pending);
+                }
             }
             None => {
                 ui.weak("Деталь не загружена — откройте part.json в меню «Файл».");
             }
-        }
-        if let Some(index) = clicked_feature {
-            let feature = self
-                .part
-                .as_ref()
-                .and_then(|part| part.features.get(index))
-                .cloned();
-            self.editor.select(Some(index), feature.as_ref());
         }
 
         // ---- редактор параметров выбранной фичи ----
@@ -1316,208 +1585,6 @@ fn parse_number(field: &str, raw: &str) -> Result<f64, CadError> {
     Ok(value)
 }
 
-/// Меняет числовой параметр фичи по имени ключа. Ключи описаны в
-/// [`QcApp::set_feature_param`]; `.` и `_` эквивалентны, регистр не важен.
-fn set_param(feature: &mut Feature, key: &str, value: f64) -> Result<(), CadError> {
-    if !value.is_finite() {
-        return Err(CadError::InvalidParameter(format!(
-            "{key}: ожидается конечное число, получено {value}"
-        )));
-    }
-    let key = key.trim().to_ascii_lowercase().replace('.', "_");
-    let matched = match feature {
-        Feature::Box { size, at, .. } => match key.as_str() {
-            "size_x" | "size0" | "x" => {
-                size[0] = value;
-                true
-            }
-            "size_y" | "size1" | "y" => {
-                size[1] = value;
-                true
-            }
-            "size_z" | "size2" | "z" => {
-                size[2] = value;
-                true
-            }
-            "at_x" | "at0" => {
-                at[0] = value;
-                true
-            }
-            "at_y" | "at1" => {
-                at[1] = value;
-                true
-            }
-            "at_z" | "at2" => {
-                at[2] = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::Cylinder {
-            radius, height, at, ..
-        } => match key.as_str() {
-            "radius" | "r" => {
-                *radius = value;
-                true
-            }
-            "height" | "h" => {
-                *height = value;
-                true
-            }
-            "at_x" | "at0" => {
-                at[0] = value;
-                true
-            }
-            "at_y" | "at1" => {
-                at[1] = value;
-                true
-            }
-            "at_z" | "at2" => {
-                at[2] = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::Sphere { radius, at, .. } => match key.as_str() {
-            "radius" | "r" => {
-                *radius = value;
-                true
-            }
-            "at_x" | "at0" => {
-                at[0] = value;
-                true
-            }
-            "at_y" | "at1" => {
-                at[1] = value;
-                true
-            }
-            "at_z" | "at2" => {
-                at[2] = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::Cone {
-            radius, height, at, ..
-        } => match key.as_str() {
-            "radius" | "r" => {
-                *radius = value;
-                true
-            }
-            "height" | "h" => {
-                *height = value;
-                true
-            }
-            "at_x" | "at0" => {
-                at[0] = value;
-                true
-            }
-            "at_y" | "at1" => {
-                at[1] = value;
-                true
-            }
-            "at_z" | "at2" => {
-                at[2] = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::Extrude { height, at, .. } => match key.as_str() {
-            "height" | "h" => {
-                *height = value;
-                true
-            }
-            "at_x" | "at0" => {
-                at[0] = value;
-                true
-            }
-            "at_y" | "at1" => {
-                at[1] = value;
-                true
-            }
-            "at_z" | "at2" => {
-                at[2] = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::SketchExtrude { height, at, .. } => match key.as_str() {
-            "height" | "h" => {
-                *height = value;
-                true
-            }
-            "at_x" | "at0" => {
-                at[0] = value;
-                true
-            }
-            "at_y" | "at1" => {
-                at[1] = value;
-                true
-            }
-            "at_z" | "at2" => {
-                at[2] = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::Revolve { angle_deg, at, .. } => match key.as_str() {
-            "angle" | "angle_deg" | "a" => {
-                *angle_deg = value;
-                true
-            }
-            "at_x" | "at0" => {
-                at[0] = value;
-                true
-            }
-            "at_y" | "at1" => {
-                at[1] = value;
-                true
-            }
-            "at_z" | "at2" => {
-                at[2] = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::FilletAll { radius } => match key.as_str() {
-            "radius" | "r" => {
-                *radius = value;
-                true
-            }
-            _ => false,
-        },
-        Feature::ChamferAll { distance } => match key.as_str() {
-            "distance" | "d" => {
-                *distance = value;
-                true
-            }
-            _ => false,
-        },
-    };
-    if matched {
-        Ok(())
-    } else {
-        Err(CadError::InvalidParameter(format!(
-            "у фичи {} нет параметра «{key}» (size_x/size_y/size_z, radius, height, at_x/at_y/at_z)",
-            feature_kind(feature)
-        )))
-    }
-}
-
-/// Меняет режим применения у любого варианта фичи.
-fn set_mode(feature: &mut Feature, mode: Mode) {
-    match feature {
-        Feature::Box { mode: current, .. }
-        | Feature::Cylinder { mode: current, .. }
-        | Feature::Sphere { mode: current, .. }
-        | Feature::Extrude { mode: current, .. }
-        | Feature::SketchExtrude { mode: current, .. }
-        | Feature::Revolve { mode: current, .. }
-        | Feature::Cone { mode: current, .. } => *current = mode,
-        Feature::FilletAll { .. } | Feature::ChamferAll { .. } => {}
-    }
-}
-
 /// Строка редактора «подпись — текстовое поле».
 fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(label);
@@ -1541,7 +1608,7 @@ fn feature_editor_ui(
 
     ui.horizontal_wrapped(|ui| {
         ui.monospace(format!("{:02}", index + 1));
-        ui.label(egui::RichText::new(feature_kind(feature)).strong());
+        ui.label(egui::RichText::new(feature.kind.display_name()).strong());
         ui.weak(format!("[{}]", mode_label(editor.mode)));
     });
 
@@ -1549,32 +1616,32 @@ fn feature_editor_ui(
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
-            match feature {
-                Feature::Box { .. } => {
+            match &feature.kind {
+                FeatureKind::Box { .. } => {
                     number_row(ui, "size x", &mut editor.size[0]);
                     number_row(ui, "size y", &mut editor.size[1]);
                     number_row(ui, "size z", &mut editor.size[2]);
                 }
-                Feature::Cylinder { .. } | Feature::Cone { .. } => {
+                FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } => {
                     number_row(ui, "radius", &mut editor.radius);
                     number_row(ui, "height", &mut editor.height);
                 }
-                Feature::Sphere { .. } => {
+                FeatureKind::Sphere { .. } => {
                     number_row(ui, "radius", &mut editor.radius);
                 }
-                Feature::Extrude { .. } => {
+                FeatureKind::Extrude { .. } => {
                     number_row(ui, "height", &mut editor.height);
                 }
-                Feature::SketchExtrude { .. } => {
+                FeatureKind::SketchExtrude { .. } => {
                     number_row(ui, "height", &mut editor.height);
                 }
-                Feature::Revolve { .. } => {
+                FeatureKind::Revolve { .. } => {
                     number_row(ui, "angle, °", &mut editor.height);
                 }
-                Feature::FilletAll { .. } => {
+                FeatureKind::FilletAll { .. } => {
                     number_row(ui, "radius", &mut editor.radius);
                 }
-                Feature::ChamferAll { .. } => {
+                FeatureKind::ChamferAll { .. } => {
                     number_row(ui, "distance", &mut editor.radius);
                 }
             }
@@ -1605,17 +1672,29 @@ fn feature_editor_ui(
 }
 
 /// Имя типа фичи для списка.
-fn feature_kind(feature: &Feature) -> &'static str {
-    match feature {
-        Feature::Box { .. } => "Box",
-        Feature::Cylinder { .. } => "Cylinder",
-        Feature::Sphere { .. } => "Sphere",
-        Feature::Cone { .. } => "Cone",
-        Feature::Extrude { .. } => "Extrude",
-        Feature::SketchExtrude { .. } => "SketchExtrude",
-        Feature::Revolve { .. } => "Revolve",
-        Feature::FilletAll { .. } => "Fillet",
-        Feature::ChamferAll { .. } => "Chamfer",
+fn feature_icon(kind: &FeatureKind) -> &'static str {
+    match kind {
+        FeatureKind::Box { .. } => "▦",
+        FeatureKind::Cylinder { .. } => "◯",
+        FeatureKind::Sphere { .. } => "●",
+        FeatureKind::Cone { .. } => "△",
+        FeatureKind::Extrude { .. } => "⬆",
+        FeatureKind::SketchExtrude { .. } => "✎",
+        FeatureKind::Revolve { .. } => "↻",
+        FeatureKind::FilletAll { .. } => "◜",
+        FeatureKind::ChamferAll { .. } => "◸",
+    }
+}
+
+/// Короткий статус фичи для строки таймлайна.
+fn status_chip(status: Option<&FeatureStatus>) -> &'static str {
+    match status {
+        Some(FeatureStatus::Ok) => "ok",
+        Some(FeatureStatus::Disabled) => "off",
+        Some(FeatureStatus::Error { .. }) => "!",
+        Some(FeatureStatus::Blocked) => "blocked",
+        Some(FeatureStatus::AfterRollback) => "…",
+        None => "",
     }
 }
 
@@ -1631,25 +1710,25 @@ fn profile_kind(profile: &Profile) -> &'static str {
 /// Параметры фичи и режим применения одной строкой.
 fn feature_params(feature: &Feature) -> String {
     // Операции над телом не имеют режима: режим показывается только у примитивов.
-    let (params, mode) = match feature {
-        Feature::Box { size, mode, .. } => (
+    let (params, mode) = match &feature.kind {
+        FeatureKind::Box { size, mode, .. } => (
             format!("{:.2}×{:.2}×{:.2}", size[0], size[1], size[2]),
             Some(*mode),
         ),
-        Feature::Cylinder {
+        FeatureKind::Cylinder {
             radius,
             height,
             mode,
             ..
         } => (format!("r={radius:.2}, h={height:.2}"), Some(*mode)),
-        Feature::Sphere { radius, mode, .. } => (format!("r={radius:.2}"), Some(*mode)),
-        Feature::Cone {
+        FeatureKind::Sphere { radius, mode, .. } => (format!("r={radius:.2}"), Some(*mode)),
+        FeatureKind::Cone {
             radius,
             height,
             mode,
             ..
         } => (format!("r={radius:.2}, h={height:.2}"), Some(*mode)),
-        Feature::Extrude {
+        FeatureKind::Extrude {
             profile,
             height,
             mode,
@@ -1658,7 +1737,7 @@ fn feature_params(feature: &Feature) -> String {
             format!("{}, h={height:.2}", profile_kind(profile)),
             Some(*mode),
         ),
-        Feature::SketchExtrude {
+        FeatureKind::SketchExtrude {
             sketch,
             height,
             mode,
@@ -1667,7 +1746,7 @@ fn feature_params(feature: &Feature) -> String {
             format!("скетч ({} точек), h={height:.2}", sketch.points.len()),
             Some(*mode),
         ),
-        Feature::Revolve {
+        FeatureKind::Revolve {
             profile,
             angle_deg,
             mode,
@@ -1676,8 +1755,8 @@ fn feature_params(feature: &Feature) -> String {
             format!("{}, angle={angle_deg:.2}°", profile_kind(profile)),
             Some(*mode),
         ),
-        Feature::FilletAll { radius } => (format!("r={radius:.2}"), None),
-        Feature::ChamferAll { distance } => (format!("d={distance:.2}"), None),
+        FeatureKind::FilletAll { radius } => (format!("r={radius:.2}"), None),
+        FeatureKind::ChamferAll { distance } => (format!("d={distance:.2}"), None),
     };
     let Some(mode) = mode else {
         return params;
@@ -1766,14 +1845,43 @@ mod tests {
 
     #[test]
     fn feature_params_include_mode() {
-        let feature = Feature::Box {
-            size: [10.0, 20.0, 30.0],
-            at: [0.0; 3],
-            mode: Mode::Cut,
-        };
+        let feature = Feature::with_kind(
+            FeatureKind::Box {
+                size: [10.0, 20.0, 30.0],
+                at: [0.0; 3],
+                mode: Mode::Cut,
+            },
+            1,
+        );
         let text = feature_params(&feature);
         assert!(text.contains("10.00×20.00×30.00"), "{text}");
         assert!(text.contains("[cut]"), "{text}");
+    }
+
+    /// Таймлайн не паникует на детали из 4 фич с ошибкой посередине
+    /// (fillet с огромным радиусом), показывает тело-префикс и полосу ошибок.
+    #[test]
+    fn ui_pass_timeline_with_error_does_not_panic() {
+        let mut app = QcApp::new(None);
+        app.load_part_str(
+            r#"{
+                "schema_version": 2,
+                "name": "bracket",
+                "units": "mm",
+                "next_feature_id": 4,
+                "features": [
+                    { "id": 1, "name": "plate", "type": "box", "size": [40.0, 20.0, 10.0], "at": [0.0, 0.0, 0.0], "mode": "add" },
+                    { "id": 2, "name": "wall", "type": "box", "size": [10.0, 20.0, 20.0], "at": [0.0, 0.0, 5.0], "mode": "add" },
+                    { "id": 3, "name": "bad_fillet", "type": "fillet_all", "radius": 100.0 },
+                    { "id": 4, "name": "hole", "type": "cylinder", "radius": 3.0, "height": 40.0, "at": [0.0, 0.0, -15.0], "mode": "cut" }
+                ]
+            }"#,
+        )
+        .expect("деталь должна загружаться даже с ошибкой посередине");
+        assert!(app.solid().is_some(), "тело-префикс должно построиться");
+        assert!(!app.statuses.is_empty(), "статусы фич должны быть");
+        app.select_feature(Some(2)).expect("выбор сломанной фичи");
+        app.ui_pass();
     }
 
     /// Полный UI-проход без окна: `Context::run_ui` даёт корневой `Ui`, поэтому

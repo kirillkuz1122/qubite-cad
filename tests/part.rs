@@ -121,10 +121,12 @@ fn json_roundtrip_preserves_part() {
     let decoded = Part::from_json(&encoded).expect("re-serialized JSON must parse");
     assert_eq!(part, decoded);
 
-    // Исходный и перечитанный JSON описывают одну и ту же геометрию.
-    let original: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+    // Сохранение переводит v1 в v2: появляются schema_version 2 и id.
     let restored: serde_json::Value = serde_json::from_str(&encoded).expect("valid JSON");
-    assert_eq!(original, restored);
+    assert_eq!(restored["schema_version"].as_u64(), Some(2));
+    assert_eq!(restored["features"][0]["id"].as_u64(), Some(1));
+    assert_eq!(restored["features"][1]["id"].as_u64(), Some(2));
+    assert_eq!(restored["features"][2]["id"].as_u64(), Some(3));
 
     let a = part.evaluate().expect("original must build");
     let b = decoded.evaluate().expect("decoded must build");
@@ -169,10 +171,16 @@ fn first_feature_must_be_add() {
 
 #[test]
 fn schema_and_units_are_validated() {
-    let bad_schema = r#"{ "schema_version": 2, "name": "x", "units": "mm",
+    let schema_v2 = r#"{ "schema_version": 2, "name": "x", "units": "mm",
+        "features": [ { "id": 1, "type": "box", "size": [1.0, 1.0, 1.0] } ] }"#;
+    let part = Part::from_json(schema_v2).expect("схема 2 должна приниматься");
+    assert_eq!(part.schema_version, 2);
+    assert_eq!(part.features[0].id, 1);
+
+    let schema_v3 = r#"{ "schema_version": 3, "name": "x", "units": "mm",
         "features": [ { "type": "box", "size": [1.0, 1.0, 1.0] } ] }"#;
     assert!(matches!(
-        Part::from_json(bad_schema).expect_err("schema 2 must be rejected"),
+        Part::from_json(schema_v3).expect_err("схема 3 должна отвергаться"),
         CadError::InvalidParameter(_)
     ));
 
@@ -476,10 +484,9 @@ fn extrude_part_json_roundtrip() {
     let decoded = Part::from_json(&encoded).expect("re-serialized JSON must parse");
     assert_eq!(part, decoded);
 
-    // Исходный и перечитанный JSON описывают одну и ту же геометрию.
-    let original: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+    // Сохранение переводит v1 в v2.
     let restored: serde_json::Value = serde_json::from_str(&encoded).expect("valid JSON");
-    assert_eq!(original, restored);
+    assert_eq!(restored["schema_version"].as_u64(), Some(2));
 
     // Теги операций над телом сохраняются в snake_case.
     assert!(encoded.contains("\"type\":\"extrude\""), "{encoded}");
@@ -493,9 +500,11 @@ fn extrude_part_json_roundtrip() {
 #[test]
 fn evaluate_manual_part_without_features() {
     let part = Part {
-        schema_version: 1,
+        schema_version: 2,
         name: "ручная".to_string(),
         units: "mm".to_string(),
+        rollback: None,
+        next_feature_id: 1,
         features: Vec::new(),
     };
     assert!(matches!(

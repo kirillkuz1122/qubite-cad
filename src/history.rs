@@ -1,0 +1,335 @@
+//! Команды над историей построения детали.
+//!
+//! Все изменения `Part.features` (кроме прямой загрузки JSON) должны идти
+//! через [`apply`]: он проверяет аргументы, атомарно меняет модель (при
+//! ошибке аргументов `Part` не меняется) и возвращает [`Change`] со свежим
+//! [`EvalReport`]. Геометрическая ошибка не откатывает команду — она лежит в
+//! отчёте, это допустимое состояние истории.
+
+use crate::error::CadError;
+use crate::part::{
+    EvalReport, Feature, FeatureKind, MAX_FEATURE_NAME_LEN, Mode, Part, validate_kind,
+};
+
+/// Команда изменения истории.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryCommand {
+    /// Вставить новую фичу перед позицией `at` (`0..=len`).
+    Add {
+        /// Тип и параметры фичи.
+        kind: FeatureKind,
+        /// Позиция вставки `0..=len`.
+        at: usize,
+    },
+    /// Изменить параметры/режим фичи; тип не меняется.
+    Update {
+        /// Позиция фичи.
+        position: usize,
+        /// Новое тело фичи (тот же тип).
+        kind: FeatureKind,
+    },
+    /// Удалить фичу (последнюю нельзя).
+    Delete {
+        /// Позиция фичи.
+        position: usize,
+    },
+    /// Переставить фичу: `from` → `to` (индекс после извлечения).
+    Move {
+        /// Откуда.
+        from: usize,
+        /// Куда (индекс в списке без извлечённого элемента).
+        to: usize,
+    },
+    /// Переименовать фичу; `None`/пустая строка сбрасывает подпись.
+    Rename {
+        /// Позиция фичи.
+        position: usize,
+        /// Новая подпись.
+        name: Option<String>,
+    },
+    /// Подавить/включить фичу.
+    SetEnabled {
+        /// Позиция фичи.
+        position: usize,
+        /// `false` — подавить.
+        enabled: bool,
+    },
+    /// Дублировать фичу в позицию `position + 1` с новым `id`.
+    Duplicate {
+        /// Позиция оригинала.
+        position: usize,
+    },
+    /// Поставить маркер `rollback` на `built` (`== len` снимает маркер).
+    SetRollback {
+        /// Сколько первых фич строить.
+        built: usize,
+    },
+}
+
+/// Результат применения команды: свежий отчёт и фича в фокусе.
+#[derive(Debug)]
+pub struct Change {
+    /// Отчёт о построении после команды.
+    pub report: EvalReport,
+    /// `id` фичи, которую логично выделить после команды.
+    pub focus_id: Option<u32>,
+}
+
+/// Применяет команду к детали. При ошибке аргументов `part` не меняется.
+///
+/// # Errors
+/// [`CadError::InvalidParameter`] — некорректная позиция/id/имя/тип или
+/// попытка удалить последнюю фичу.
+pub fn apply(part: &mut Part, command: HistoryCommand) -> Result<Change, CadError> {
+    let focus_id = execute(part, command)?;
+    normalize_rollback(part);
+    let report = part.evaluate_report();
+    Ok(Change { report, focus_id })
+}
+
+/// Выполняет мутацию и возвращает `id` фичи в фокусе.
+fn execute(part: &mut Part, command: HistoryCommand) -> Result<Option<u32>, CadError> {
+    match command {
+        HistoryCommand::Add { kind, at } => {
+            let len = part.features.len();
+            if at > len {
+                return Err(CadError::InvalidParameter(format!(
+                    "add: позиция {at} вне диапазона 0..={len}"
+                )));
+            }
+            validate_kind(&kind)?;
+            let id = next_id(part);
+            part.features.insert(at, Feature::with_kind(kind, id));
+            if let Some(rollback) = part.rollback
+                && at <= rollback
+            {
+                part.rollback = Some(rollback + 1);
+            }
+            Ok(Some(id))
+        }
+        HistoryCommand::Update { position, kind } => {
+            let feature = feature_at_mut(part, position)?;
+            if feature.kind.type_name() != kind.type_name() {
+                return Err(CadError::InvalidParameter(format!(
+                    "update: смена типа фичи запрещена ({} → {})",
+                    feature.kind.type_name(),
+                    kind.type_name()
+                )));
+            }
+            validate_kind(&kind)?;
+            feature.kind = kind;
+            Ok(Some(feature.id))
+        }
+        HistoryCommand::Delete { position } => {
+            let len = part.features.len();
+            if len <= 1 {
+                return Err(CadError::InvalidParameter(
+                    "delete: нельзя удалить последнюю фичу — пустую геометрию задайте через rollback 0"
+                        .to_string(),
+                ));
+            }
+            if position >= len {
+                return Err(CadError::InvalidParameter(format!(
+                    "delete: позиция {position} вне диапазона 0..{len}"
+                )));
+            }
+            part.features.remove(position);
+            if let Some(rollback) = part.rollback
+                && position < rollback
+            {
+                part.rollback = Some(rollback - 1);
+            }
+            // После удаления выбрать соседа.
+            let focus = if position < part.features.len() {
+                Some(part.features[position].id)
+            } else {
+                part.features.last().map(|feature| feature.id)
+            };
+            Ok(focus)
+        }
+        HistoryCommand::Move { from, to } => {
+            let len = part.features.len();
+            if from >= len {
+                return Err(CadError::InvalidParameter(format!(
+                    "move: позиция {from} вне диапазона 0..{len}"
+                )));
+            }
+            if to > len {
+                return Err(CadError::InvalidParameter(format!(
+                    "move: цель {to} вне диапазона 0..={len}"
+                )));
+            }
+            let feature = part.features.remove(from);
+            let id = feature.id;
+            // `to` — индекс после извлечения (0..=len-1), `len` — в конец.
+            let insert_at = to.min(part.features.len());
+            part.features.insert(insert_at, feature);
+            // Маркер: как delete(from) + add(insert_at).
+            if let Some(rollback) = part.rollback {
+                let after_delete = if from < rollback {
+                    rollback - 1
+                } else {
+                    rollback
+                };
+                let after_add = if insert_at <= after_delete {
+                    after_delete + 1
+                } else {
+                    after_delete
+                };
+                part.rollback = Some(after_add);
+            }
+            Ok(Some(id))
+        }
+        HistoryCommand::Rename { position, name } => {
+            let cleaned = clean_name(name)?;
+            let feature = feature_at_mut(part, position)?;
+            feature.name = cleaned;
+            Ok(Some(feature.id))
+        }
+        HistoryCommand::SetEnabled { position, enabled } => {
+            let feature = feature_at_mut(part, position)?;
+            feature.enabled = enabled;
+            Ok(Some(feature.id))
+        }
+        HistoryCommand::Duplicate { position } => {
+            let original = part
+                .features
+                .get(position)
+                .cloned()
+                .ok_or_else(|| out_of_range(position, part.features.len()))?;
+            let id = next_id(part);
+            let mut copy = original;
+            copy.id = id;
+            copy.name = copy.name.map(|name| format!("{name} (копия)"));
+            let at = position + 1;
+            part.features.insert(at, copy);
+            if let Some(rollback) = part.rollback
+                && at <= rollback
+            {
+                part.rollback = Some(rollback + 1);
+            }
+            Ok(Some(id))
+        }
+        HistoryCommand::SetRollback { built } => {
+            let len = part.features.len();
+            if built > len {
+                return Err(CadError::InvalidParameter(format!(
+                    "rollback: {built} больше длины истории ({len})"
+                )));
+            }
+            part.rollback = if built == len { None } else { Some(built) };
+            Ok(None)
+        }
+    }
+}
+
+/// Следующий свободный `id` (монотонно; `next_feature_id` не уменьшается).
+fn next_id(part: &mut Part) -> u32 {
+    let max_id = part
+        .features
+        .iter()
+        .map(|feature| feature.id)
+        .max()
+        .unwrap_or(0);
+    let id = part.next_feature_id.max(max_id + 1).max(1);
+    part.next_feature_id = id + 1;
+    id
+}
+
+/// Фича по позиции с ошибкой в едином формате.
+fn feature_at_mut(part: &mut Part, position: usize) -> Result<&mut Feature, CadError> {
+    let len = part.features.len();
+    part.features
+        .get_mut(position)
+        .ok_or_else(|| out_of_range(position, len))
+}
+
+fn out_of_range(position: usize, len: usize) -> CadError {
+    CadError::InvalidParameter(format!("позиция {position} вне диапазона 0..{len}"))
+}
+
+/// Нормализует имя: пустая строка → `None`, длина ограничена
+/// [`MAX_FEATURE_NAME_LEN`] символов.
+fn clean_name(name: Option<String>) -> Result<Option<String>, CadError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_FEATURE_NAME_LEN {
+        return Err(CadError::InvalidParameter(format!(
+            "name: длина не больше {MAX_FEATURE_NAME_LEN} символов"
+        )));
+    }
+    Ok(Some(trimmed))
+}
+
+/// `Some(len)` → `None` после любой мутации.
+fn normalize_rollback(part: &mut Part) {
+    if let Some(rollback) = part.rollback
+        && rollback >= part.features.len()
+    {
+        part.rollback = None;
+    }
+}
+
+/// Вспомогательная функция для тестов/CLI: режим по умолчанию для типа.
+pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
+    let at = [0.0; 3];
+    let kind = match type_name {
+        "box" => FeatureKind::Box {
+            size: [20.0, 20.0, 20.0],
+            at,
+            mode: Mode::Add,
+        },
+        "cylinder" => FeatureKind::Cylinder {
+            radius: 10.0,
+            height: 20.0,
+            segments: crate::part::DEFAULT_SEGMENTS,
+            at,
+            mode: Mode::Add,
+        },
+        "sphere" => FeatureKind::Sphere {
+            radius: 10.0,
+            segments: crate::part::DEFAULT_SEGMENTS,
+            at,
+            mode: Mode::Add,
+        },
+        "cone" => FeatureKind::Cone {
+            radius: 10.0,
+            height: 20.0,
+            segments: crate::part::DEFAULT_SEGMENTS,
+            at,
+            mode: Mode::Add,
+        },
+        "extrude" => FeatureKind::Extrude {
+            profile: crate::part::Profile::Circle { radius: 10.0 },
+            height: 20.0,
+            at,
+            mode: Mode::Add,
+        },
+        "revolve" => FeatureKind::Revolve {
+            profile: crate::part::Profile::Polygon {
+                points: vec![[2.0, 0.0], [5.0, 0.0], [5.0, 10.0], [2.0, 10.0]],
+            },
+            angle_deg: 360.0,
+            at,
+            mode: Mode::Add,
+        },
+        "fillet_all" => FeatureKind::FilletAll { radius: 1.0 },
+        "chamfer_all" => FeatureKind::ChamferAll { distance: 1.0 },
+        "sketch_extrude" => {
+            return Err(CadError::InvalidParameter(
+                "sketch_extrude: задайте фичу через --feature-json".to_string(),
+            ));
+        }
+        other => {
+            return Err(CadError::InvalidParameter(format!(
+                "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, fillet_all, chamfer_all)"
+            )));
+        }
+    };
+    Ok(kind)
+}

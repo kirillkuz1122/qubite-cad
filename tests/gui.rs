@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use qubite_cad::gui::{QcApp, Status};
-use qubite_cad::part::{Feature, Part};
+use qubite_cad::part::{FeatureKind, Part};
 
 /// Куб 10×10×10 с центром в начале координат.
 const CUBE_JSON: &str = r#"{
@@ -151,12 +151,12 @@ fn set_feature_param_rebuilds_mesh_and_stats() {
         "сетка не изменилась: {max_x_before} → {max_x_after}"
     );
 
-    match app.part().expect("деталь на месте").features[0] {
-        Feature::Box { size, .. } => {
+    match &app.part().expect("деталь на месте").features[0].kind {
+        FeatureKind::Box { size, .. } => {
             assert!((size[0] - 20.0).abs() < 1e-12, "{:?}", size);
             assert!((size[1] - 10.0).abs() < 1e-12, "{:?}", size);
         }
-        ref other => panic!("ожидался Box, получено {other:?}"),
+        other => panic!("ожидался Box, получено {other:?}"),
     }
     assert_eq!(app.selected_feature(), Some(0), "выбрана первая фича");
 }
@@ -176,12 +176,12 @@ fn save_part_writes_valid_json() {
     let text = std::fs::read_to_string(&path).expect("part.json не создан");
     let part = Part::from_json(&text).expect("сохранённый JSON должен разбираться");
     assert_eq!(part.name, "куб");
-    match part.features[0] {
-        Feature::Box { size, .. } => {
+    match &part.features[0].kind {
+        FeatureKind::Box { size, .. } => {
             assert!((size[0] - 10.0).abs() < 1e-12, "{:?}", size);
             assert!((size[2] - 30.0).abs() < 1e-12, "{:?}", size);
         }
-        ref other => panic!("ожидался Box, получено {other:?}"),
+        other => panic!("ожидался Box, получено {other:?}"),
     }
     part.evaluate()
         .expect("сохранённая деталь должна строиться");
@@ -215,11 +215,11 @@ fn invalid_radius_sets_error_and_keeps_body() {
         (app.volume().expect("старый объём") - volume_before).abs() < 1e-9,
         "объём не должен меняться"
     );
-    match app.part().expect("деталь на месте").features[0] {
-        Feature::Cylinder { radius, .. } => {
+    match &app.part().expect("деталь на месте").features[0].kind {
+        FeatureKind::Cylinder { radius, .. } => {
             assert!((radius - 10.0).abs() < 1e-12, "{radius}");
         }
-        ref other => panic!("ожидался Cylinder, получено {other:?}"),
+        other => panic!("ожидался Cylinder, получено {other:?}"),
     }
 }
 
@@ -284,11 +284,11 @@ fn sketch_extrude_and_revolve_load_and_edit_through_gui() {
     app.set_feature_param(0, "height", 20.0)
         .expect("height должен применяться");
     assert!((app.volume().expect("объём после правки") - 32000.0).abs() < 1e-6);
-    match app.part().expect("деталь").features[0] {
-        Feature::SketchExtrude { height, .. } => {
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::SketchExtrude { height, .. } => {
             assert!((height - 20.0).abs() < 1e-12, "{height}");
         }
-        ref other => panic!("ожидался SketchExtrude, получено {other:?}"),
+        other => panic!("ожидался SketchExtrude, получено {other:?}"),
     }
     app.select_feature(Some(0)).expect("выбор фичи");
     app.ui_pass();
@@ -303,11 +303,11 @@ fn sketch_extrude_and_revolve_load_and_edit_through_gui() {
     app.set_feature_param(0, "angle", 180.0)
         .expect("angle должен применяться");
     assert!((app.volume().expect("полуоборот") - pipe / 2.0).abs() < pipe * 1e-6);
-    match app.part().expect("деталь").features[0] {
-        Feature::Revolve { angle_deg, .. } => {
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Revolve { angle_deg, .. } => {
             assert!((angle_deg - 180.0).abs() < 1e-12, "{angle_deg}");
         }
-        ref other => panic!("ожидался Revolve, получено {other:?}"),
+        other => panic!("ожидался Revolve, получено {other:?}"),
     }
     app.select_feature(Some(0)).expect("выбор фичи");
     app.ui_pass();
