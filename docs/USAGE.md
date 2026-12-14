@@ -42,10 +42,11 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc build <part.json> -o <файл> [-f stp\|stl]` | собрать деталь и записать тело |
 | `qc build --stdin -o <файл> [--stdin-name ИМЯ]` | то же, JSON из stdin (генераторы, пайпы) |
 | `qc build <part.json> --check` | собрать, но файл не писать (проверка геометрии) |
-| `qc export -i <вход> -o <выход> -f stl\|stp` | пере-экспорт: `part.json` или `.stp` → `.stl`/`.stp` |
+| `qc export -i <вход> -o <выход> -f stl\|stp\|3mf` | пере-экспорт: `part.json` или `.stp` → `.stl`/`.stp`/`.3mf` |
 | `qc info <part.json> [--json]` | габариты, объём, площадь, масса, состав фич — без записи файла |
 | `qc validate <part.json> [--json] [--strict] [--geometry]` | проверить JSON и (с `--geometry`) геометрию |
 | `qc demo [DIR]` / `qc demo --list` | сгенерировать три встроенных примера / показать их имена |
+| `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
 
 Правила, которые чаще всего нужны на практике:
 
@@ -67,6 +68,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `2` | модель неверна: JSON, схема, параметры, пустое тело | читать сообщение, править JSON |
 | `3` | сбой ядра: булева операция выродилась | править геометрию (см. §7) |
 | `4` | ошибка CLI: неизвестный флаг, нет `-o` | `qc <команда> --help` |
+| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка) | смотреть `errors` в выводе, править модель/стол |
 | `130` | прервано Ctrl+C | — |
 
 `qc validate --json` возвращает объект с `ok`, `verdict` (`ok`/`warning`/`fail`) и списком `problems`

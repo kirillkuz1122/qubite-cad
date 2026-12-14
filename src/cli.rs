@@ -4,14 +4,16 @@
 //! Команды:
 //! - `demo` — куб со сквозным отверстием → `demo.stp`/`demo.stl`;
 //! - `build` — `Part` из JSON → STEP (и опционально STL);
-//! - `export` — то же, но формат задаётся явно;
+//! - `export` — то же, но формат задаётся явно (`step|stl|3mf`);
 //! - `info` — метаданные детали и, если геометрия строится, габариты и грани;
-//! - `validate` — только разбор JSON и построение тела, без файлов.
+//! - `validate` — только разбор JSON и построение тела, без файлов;
+//! - `check-print` — проверка сетки перед печатью (манифолд, габариты, объём).
 //!
 //! Без подкоманды выполняется `demo` с параметрами по умолчанию.
 //!
 //! Коды возврата: 0 — успех, 2 — ошибка модели/JSON, 3 — ошибка ядра
-//! (булевы операции, валидация STEP), 4 — ошибка ввода-вывода, 1 — прочее.
+//! (булевы операции, валидация STEP), 4 — ошибка ввода-вывода, 5 — провал
+//! проверки `check-print`, 1 — прочее.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,10 +25,14 @@ use serde_json::{Value, json};
 
 use qubite_cad::Solid;
 use qubite_cad::boolean::difference;
+use qubite_cad::check::{check_mesh, mesh_bounds};
 use qubite_cad::error::CadError;
-use qubite_cad::io::{export_step, export_stl};
+use qubite_cad::io::{
+    TriMesh, export_step, export_stl, export_stl_ascii, export_stl_named, tessellate_mesh,
+};
 use qubite_cad::kernel::{make_box, make_cylinder};
 use qubite_cad::part::Part;
+use qubite_cad::threemf::export_3mf_parts;
 
 /// Допуск булевой операции демо (валидируется, но OpenCASCADE его не использует).
 const BOOLEAN_TOL: f64 = 1.0e-6;
@@ -40,16 +46,18 @@ const EXIT_MODEL: u8 = 2;
 const EXIT_KERNEL: u8 = 3;
 /// Ошибка файлового ввода-вывода.
 const EXIT_IO: u8 = 4;
+/// Проверка перед печатью не пройдена (`qc check-print`, вердикт `fail`).
+const EXIT_PRINT_CHECK: u8 = 5;
 /// Прочие ошибки.
 const EXIT_OTHER: u8 = 1;
 
-/// Qubite CAD: параметрические детали из JSON в STEP/STL.
+/// Qubite CAD: параметрические детали из JSON в STEP/STL/3MF.
 #[derive(Debug, Parser)]
 #[command(
     name = "qc",
     bin_name = "qc",
     version,
-    about = "Qubite CAD: параметрические детали из JSON в STEP/STL",
+    about = "Qubite CAD: параметрические детали из JSON в STEP/STL/3MF",
     long_about = None,
 )]
 pub struct Cli {
@@ -79,6 +87,8 @@ pub enum Command {
     Info(InfoArgs),
     /// Проверить деталь: разбор JSON и построение тела без записи файлов.
     Validate(ValidateArgs),
+    /// Проверить сетку перед печатью: манифолд, габариты, объём, треугольники.
+    CheckPrint(CheckPrintArgs),
 }
 
 /// Параметры демо.
@@ -140,16 +150,32 @@ pub struct ExportArgs {
     pub part: PathBuf,
 
     /// Формат выходного файла.
-    #[arg(long, value_enum, value_name = "step|stl")]
+    #[arg(short = 'f', long, value_enum, value_name = "step|stl|3mf")]
     pub format: Format,
 
     /// Куда писать результат.
     #[arg(short, long, value_name = "OUT")]
     pub out: PathBuf,
 
-    /// Допуск триангуляции STL, мм.
-    #[arg(long, default_value_t = DEFAULT_STL_TOLERANCE)]
+    /// Допуск триангуляции STL/3MF, мм.
+    #[arg(long, alias = "tolerance", default_value_t = DEFAULT_STL_TOLERANCE)]
     pub stl_tolerance: f64,
+
+    /// Число копий в 3MF (раскладка сеткой по X/Y).
+    #[arg(long, default_value_t = 1)]
+    pub parts: usize,
+
+    /// Зазор между копиями в 3MF, мм.
+    #[arg(long, default_value_t = 5.0)]
+    pub spacing: f64,
+
+    /// Поставить копии на стол (min_z = 0).
+    #[arg(long)]
+    pub place_on_bed: bool,
+
+    /// Писать STL в текстовом (ASCII) виде.
+    #[arg(long = "stl-ascii", alias = "ascii")]
+    pub stl_ascii: bool,
 }
 
 /// Параметры справки о детали.
@@ -168,6 +194,30 @@ pub struct ValidateArgs {
     pub part: PathBuf,
 }
 
+/// Параметры проверки перед печатью.
+#[derive(Debug, Args)]
+pub struct CheckPrintArgs {
+    /// JSON-описание детали.
+    #[arg(value_name = "PART.json")]
+    pub part: PathBuf,
+
+    /// Допуск тесселяции, мм.
+    #[arg(long, alias = "stl-tolerance", default_value_t = DEFAULT_STL_TOLERANCE)]
+    pub tolerance: f64,
+
+    /// Порог тонкой стенки, мм (P1; пока только информативно).
+    #[arg(long, value_name = "MM")]
+    pub min_wall: Option<f64>,
+
+    /// Размер стола XxYxZ, мм.
+    #[arg(long, value_name = "XxYxZ", default_value = "250x210x210")]
+    pub bed: String,
+
+    /// Порог числа треугольников (предупреждение при превышении).
+    #[arg(long, default_value_t = 2_000_000)]
+    pub max_triangles: usize,
+}
+
 /// Формат экспорта.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -175,6 +225,9 @@ pub enum Format {
     Step,
     /// Бинарный STL.
     Stl,
+    /// 3MF (OPC/ZIP, ядро 2015/02).
+    #[value(name = "3mf")]
+    ThreeMf,
 }
 
 impl Format {
@@ -183,6 +236,7 @@ impl Format {
         match self {
             Format::Step => "step",
             Format::Stl => "stl",
+            Format::ThreeMf => "3mf",
         }
     }
 }
@@ -191,7 +245,7 @@ impl Format {
 pub fn run_from_env() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             report_error(&cli, &err);
             ExitCode::from(exit_code(&err))
@@ -200,14 +254,36 @@ pub fn run_from_env() -> ExitCode {
 }
 
 /// Выполняет выбранную команду; без команды — демо по умолчанию.
-fn dispatch(cli: &Cli) -> Result<(), CadError> {
+///
+/// Возвращает код возврата: обычно `0`, у `check-print` — `5` при вердикте
+/// `fail`.
+fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
     match &cli.command {
-        Some(Command::Demo(args)) => cmd_demo(cli, args),
-        Some(Command::Build(args)) => cmd_build(cli, args),
-        Some(Command::Export(args)) => cmd_export(cli, args),
-        Some(Command::Info(args)) => cmd_info(cli, args),
-        Some(Command::Validate(args)) => cmd_validate(cli, args),
-        None => cmd_demo(cli, &DemoArgs::default()),
+        Some(Command::Demo(args)) => {
+            cmd_demo(cli, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Build(args)) => {
+            cmd_build(cli, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Export(args)) => {
+            cmd_export(cli, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Info(args)) => {
+            cmd_info(cli, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Validate(args)) => {
+            cmd_validate(cli, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::CheckPrint(args)) => cmd_check_print(cli, args),
+        None => {
+            cmd_demo(cli, &DemoArgs::default())?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -343,9 +419,35 @@ fn cmd_export(cli: &Cli, args: &ExportArgs) -> Result<(), CadError> {
     let part = read_part(&args.part)?;
     let solid = part.evaluate()?;
 
+    let mut objects = 1usize;
+    let mut place_on_bed = false;
+
     match args.format {
-        Format::Step => export_step(&solid, &args.out)?,
-        Format::Stl => export_stl(&solid, &args.out, args.stl_tolerance)?,
+        Format::Step => {
+            reject_parts(args, "STEP")?;
+            export_step(&solid, &args.out)?;
+        }
+        Format::Stl => {
+            reject_parts(args, "STL")?;
+            if args.stl_ascii {
+                export_stl_ascii(&solid, &part.name, &args.out, args.stl_tolerance)?;
+            } else {
+                export_stl_named(&solid, &part.name, &args.out, args.stl_tolerance)?;
+            }
+        }
+        Format::ThreeMf => {
+            let stats = export_3mf_parts(
+                &solid,
+                &part.name,
+                &args.out,
+                args.stl_tolerance,
+                args.parts,
+                args.spacing,
+                args.place_on_bed,
+            )?;
+            objects = stats.objects;
+            place_on_bed = args.place_on_bed;
+        }
     }
     let bytes = file_len(&args.out)?;
 
@@ -356,12 +458,17 @@ fn cmd_export(cli: &Cli, args: &ExportArgs) -> Result<(), CadError> {
             "name": part.name,
             "features": part.features.len(),
             "format": args.format.as_str(),
+            "objects": objects,
+            "place_on_bed": place_on_bed,
             "output": file_json(&args.out, bytes),
         });
         merge_geometry(&mut value, &solid);
         print_json(&value)?;
     } else if !cli.quiet {
         println!("{}", part_line(&part, &solid));
+        if objects > 1 {
+            println!("Объектов: {objects}");
+        }
         println!(
             "{}: {} — {} байт",
             args.format.as_str().to_uppercase(),
@@ -370,6 +477,16 @@ fn cmd_export(cli: &Cli, args: &ExportArgs) -> Result<(), CadError> {
         );
     }
 
+    Ok(())
+}
+
+/// `--parts` имеет смысл только для 3MF: остальные форматы — один объект.
+fn reject_parts(args: &ExportArgs, format: &str) -> Result<(), CadError> {
+    if args.parts > 1 {
+        return Err(CadError::InvalidParameter(format!(
+            "{format} — один объект, несколько копий поддерживает только 3MF (--parts)"
+        )));
+    }
     Ok(())
 }
 
@@ -438,6 +555,178 @@ fn cmd_validate(cli: &Cli, args: &ValidateArgs) -> Result<(), CadError> {
     }
 
     Ok(())
+}
+
+/// `qc check-print`: проверка сетки перед печатью без записи файлов.
+///
+/// Собирает тело, тесселирует тем же допуском, что экспорт, и проверяет
+/// манифолд, габариты и объём. Вердикт `fail` (манифолд/не влезает в стол/
+/// пустая сетка) даёт код возврата 5; ошибка модели — 2.
+fn cmd_check_print(cli: &Cli, args: &CheckPrintArgs) -> Result<ExitCode, CadError> {
+    let part = read_part(&args.part)?;
+    let solid = part.evaluate()?;
+
+    let mesh = match tessellate_mesh(&solid, args.tolerance) {
+        Ok(mesh) => mesh,
+        // Пустая/битая тесселяция — это провал проверки (exit 5), не сбой ядра.
+        Err(CadError::BooleanFailed) => TriMesh::default(),
+        Err(err) => return Err(err),
+    };
+    let report = check_mesh(&mesh.positions, &mesh.indices, Some(solid.volume()));
+
+    let (min, max) = if mesh.positions.is_empty() {
+        ([0.0; 3], [0.0; 3])
+    } else {
+        mesh_bounds(&mesh.positions)
+    };
+    let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    let size_in = [size[0] / 25.4, size[1] / 25.4, size[2] / 25.4];
+    let bed = parse_bed(&args.bed)?;
+    let fits_bed = size[0] <= bed[0] + 1e-6 && size[1] <= bed[1] + 1e-6 && size[2] <= bed[2] + 1e-6;
+    let on_bed = min[2] >= -1e-6;
+    let below_bed_mm = (-min[2]).max(0.0);
+
+    let mut errors = report.problems();
+    let mut warnings = Vec::new();
+    if !fits_bed {
+        errors.push(format!(
+            "не помещается в стол {}×{}×{} мм: габарит {:.1}×{:.1}×{:.1} мм",
+            bed[0], bed[1], bed[2], size[0], size[1], size[2]
+        ));
+    }
+    if !on_bed {
+        warnings.push(format!(
+            "min_z = {:.3}: деталь под столом (ниже на {:.3} мм)",
+            min[2], below_bed_mm
+        ));
+    }
+    if report.triangles > args.max_triangles {
+        warnings.push(format!(
+            "треугольников {} больше порога {} — подготовка в слайсере будет медленной",
+            report.triangles, args.max_triangles
+        ));
+    }
+    if let Some(min_wall) = args.min_wall {
+        warnings.push(format!(
+            "--min-wall {min_wall} мм: проверка толщины стенки — P1, не реализована"
+        ));
+    }
+
+    let verdict = if !errors.is_empty() {
+        "fail"
+    } else if !warnings.is_empty() {
+        "warning"
+    } else {
+        "ok"
+    };
+    let ok = verdict != "fail";
+
+    if cli.json {
+        let mut checks = json!({
+            "mesh": report,
+            "size": {
+                "min_mm": [min[0], min[1], min[2]],
+                "max_mm": [max[0], max[1], max[2]],
+                "size_mm": [size[0], size[1], size[2]],
+                "size_in": [size_in[0], size_in[1], size_in[2]],
+                "bed_mm": [bed[0], bed[1], bed[2]],
+                "fits_bed": fits_bed,
+                "on_bed": on_bed,
+                "below_bed_mm": below_bed_mm,
+            },
+        });
+        if let Some(min_wall) = args.min_wall {
+            checks["walls"] = json!({
+                "threshold_mm": min_wall,
+                "implemented": false,
+                "note": "P1: проверка толщины стенки не реализована",
+            });
+        }
+        print_json(&json!({
+            "command": "check-print",
+            "name": part.name,
+            "verdict": verdict,
+            "ok": ok,
+            "units": "mm",
+            "checks": checks,
+            "warnings": warnings,
+            "errors": errors,
+        }))?;
+    } else if !cli.quiet {
+        let title = match verdict {
+            "ok" => "OK",
+            "warning" => "OK (с замечаниями)",
+            _ => "FAIL",
+        };
+        println!("{}: {title}", part.name);
+        if report.ok {
+            println!(
+                "  сетка: {} треугольников, манифолд, объём {:.3} мм³ сходится ({:.2} %)",
+                report.triangles,
+                report.mesh_volume_mm3,
+                report.volume_error_percent.unwrap_or(0.0)
+            );
+        } else {
+            println!(
+                "  сетка: {} треугольников, ПРОБЛЕМЫ (см. ниже)",
+                report.triangles
+            );
+        }
+        println!(
+            "  габарит: {:.2} × {:.2} × {:.2} мм ({:.2} × {:.2} × {:.2}″), в стол {}×{}×{} {}",
+            size[0],
+            size[1],
+            size[2],
+            size_in[0],
+            size_in[1],
+            size_in[2],
+            bed[0],
+            bed[1],
+            bed[2],
+            if fits_bed {
+                "помещается"
+            } else {
+                "НЕ помещается"
+            }
+        );
+        for warning in &warnings {
+            println!("  предупреждение: {warning}");
+        }
+        for error in &errors {
+            println!("  ошибка: {error}");
+        }
+    }
+
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_PRINT_CHECK)
+    })
+}
+
+/// Разбирает размер стола `250x210x210` в миллиметры.
+fn parse_bed(text: &str) -> Result<[f64; 3], CadError> {
+    let parts: Vec<&str> = text.split(['x', 'X', '*']).map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(CadError::InvalidParameter(format!(
+            "--bed: ожидается XxYxZ (например 250x210x210), получено \"{text}\""
+        )));
+    }
+    let mut bed = [0.0; 3];
+    for (index, part) in parts.iter().enumerate() {
+        let value: f64 = part.parse().map_err(|_| {
+            CadError::InvalidParameter(format!(
+                "--bed: не число \"{part}\" в \"{text}\" (ожидается XxYxZ)"
+            ))
+        })?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(CadError::InvalidParameter(format!(
+                "--bed: размеры стола должны быть положительными, получено {value}"
+            )));
+        }
+        bed[index] = value;
+    }
+    Ok(bed)
 }
 
 /// Читает и разбирает JSON-описание детали.
