@@ -19,6 +19,7 @@ pub mod atomic;
 pub mod boolean;
 pub mod cache;
 pub mod check;
+pub mod document;
 pub mod drawing;
 pub mod error;
 pub mod expr;
