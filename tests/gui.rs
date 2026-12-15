@@ -5,11 +5,13 @@
 #![cfg(feature = "gui")]
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use qubite_cad::gui::{
-    EXAMPLE_PARTS, PALETTE_COMMANDS, PaletteCommand, QcApp, Shortcut, SketchEditor, SketchEntity,
-    SketchTool, SnapKind, Status, UNDO_LIMIT, ViewPreset, bolt_hole_feature, palette_filter,
-    resolve_shortcut,
+    AUTOSAVE_INTERVAL_SECS, EXAMPLE_PARTS, PALETTE_COMMANDS, PaletteCommand, QcApp, Shortcut,
+    SketchEditor, SketchEntity, SketchTool, SnapKind, Status, UNDO_LIMIT, ViewPreset,
+    autosave_cache_dir, autosave_path_for, bolt_hole_feature, load_autosave, needs_autosave,
+    palette_filter, resolve_shortcut, should_restore, write_autosave,
 };
 use qubite_cad::part::{FeatureKind, Mode, Part, Profile};
 
@@ -40,6 +42,16 @@ fn scratch_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("failed to create scratch dir");
     dir
+}
+
+/// Явно задаёт mtime файла (для детерминированных проверок автосохранения).
+fn set_mtime(path: &Path, time: SystemTime) {
+    let file = std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("открыть файл для установки mtime");
+    file.set_times(std::fs::FileTimes::new().set_modified(time))
+        .expect("установить mtime");
 }
 
 #[test]
@@ -934,4 +946,148 @@ fn gui_add_bolt_hole_pushes_undo_and_rebuilds() {
         "неизвестный крепёж не добавляется"
     );
     assert_eq!(app.part().expect("деталь").features.len(), 1);
+}
+
+#[test]
+fn autosave_path_for_uses_sibling_and_cache_for_untitled() {
+    let dir = scratch_dir("autosave-path");
+    let part = dir.join("flange.json");
+    assert_eq!(autosave_path_for(&part), dir.join("flange.autosave.json"));
+    let nested = dir.join("subdir").join("plate.json");
+    assert_eq!(
+        autosave_path_for(&nested),
+        dir.join("subdir").join("plate.autosave.json")
+    );
+
+    let untitled = autosave_path_for(Path::new(""));
+    assert_eq!(
+        untitled.file_name(),
+        Some(std::ffi::OsStr::new("untitled.autosave.json"))
+    );
+    assert!(
+        untitled.ends_with(Path::new("qubite-cad/autosave/untitled.autosave.json")),
+        "{}",
+        untitled.display()
+    );
+    assert_eq!(untitled.parent(), Some(autosave_cache_dir().as_path()));
+    println!("интервал автосохранения: {AUTOSAVE_INTERVAL_SECS} с");
+}
+
+#[test]
+fn should_restore_compares_mtimes_and_handles_missing() {
+    let dir = scratch_dir("autosave-restore");
+    let part = dir.join("part.json");
+    let autosave = autosave_path_for(&part);
+    std::fs::write(&part, CUBE_JSON).expect("записать part.json");
+    let base = SystemTime::now() - Duration::from_secs(120);
+    set_mtime(&part, base);
+
+    // Автосохранения нет — восстанавливать нечего.
+    assert!(!should_restore(&part, &autosave, SystemTime::now()));
+
+    std::fs::write(&autosave, CUBE_JSON).expect("записать autosave");
+    set_mtime(&autosave, base + Duration::from_secs(30));
+    assert!(
+        should_restore(&part, &autosave, SystemTime::now()),
+        "автосохранение новее файла"
+    );
+
+    set_mtime(&autosave, base - Duration::from_secs(30));
+    assert!(
+        !should_restore(&part, &autosave, SystemTime::now()),
+        "старое автосохранение не предлагается"
+    );
+
+    // Файла детали ещё нет, а автосохранение есть — восстановить можно.
+    std::fs::remove_file(&part).expect("удалить part.json");
+    set_mtime(&autosave, base + Duration::from_secs(30));
+    assert!(should_restore(&part, &autosave, SystemTime::now()));
+
+    // Слишком «будущее» автосохранение игнорируется.
+    let now = SystemTime::now();
+    set_mtime(&autosave, now + Duration::from_secs(3600));
+    assert!(!should_restore(&part, &autosave, now));
+
+    // Пустой путь (несохранённая деталь) — достаточно существования слота.
+    let missing = dir.join("missing.autosave.json");
+    assert!(!should_restore(Path::new(""), &missing, now));
+    set_mtime(&autosave, base);
+    assert!(should_restore(Path::new(""), &autosave, now));
+}
+
+#[test]
+fn needs_autosave_checks_interval_and_changes() {
+    assert!(!needs_autosave(10.0, 10.0, 60.0), "изменений не было");
+    assert!(!needs_autosave(100.0, 50.0, 60.0), "интервал не прошёл");
+    assert!(needs_autosave(110.0, 50.0, 60.0), "прошло 60 с");
+    assert!(needs_autosave(60.0, 0.0, 30.0), "минимальный интервал");
+    assert!(!needs_autosave(49.9, 0.0, 60.0));
+    assert!(
+        !needs_autosave(40.0, 50.0, 60.0),
+        "изменение старше автосохранения — новых правок нет"
+    );
+    assert!(!needs_autosave(100.0, 0.0, 0.0));
+    assert!(!needs_autosave(f64::NAN, 0.0, 60.0));
+    assert!(!needs_autosave(100.0, 0.0, f64::INFINITY));
+}
+
+#[test]
+fn autosave_roundtrip_and_restore_scenario() {
+    let dir = scratch_dir("autosave-scenario");
+    let part_path = dir.join("part.json");
+    let autosave_path = autosave_path_for(&part_path);
+
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON).expect("куб загружается");
+    app.set_feature_param(0, "size_x", 25.0).expect("правка");
+    app.save_part(&part_path).expect("сохранение part.json");
+
+    // Правка после сохранения + запись автосохранения.
+    app.set_feature_param(0, "size_x", 40.0)
+        .expect("вторая правка");
+    let edited = app.part().expect("деталь").clone();
+    write_autosave(&edited, &autosave_path).expect("запись автосохранения");
+
+    let restored = load_autosave(&autosave_path).expect("чтение автосохранения");
+    match &restored.features[0].kind {
+        FeatureKind::Box { size, .. } => assert!((size[0] - 40.0).abs() < 1e-12, "{size:?}"),
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["part.autosave.json".to_string(), "part.json".to_string()],
+        "атомарная запись не оставляет временных файлов"
+    );
+
+    let base = SystemTime::now() - Duration::from_secs(300);
+    set_mtime(&part_path, base);
+    set_mtime(&autosave_path, base + Duration::from_secs(60));
+    let now = SystemTime::now();
+    assert!(
+        should_restore(&part_path, &autosave_path, now),
+        "autosave новее part.json"
+    );
+
+    // Открытие файла с более свежим автосохранением поднимает баннер.
+    let mut reopened = QcApp::new(Some(part_path.clone()));
+    assert!(reopened.has_restore_banner());
+    assert_eq!(reopened.part().map(|part| part.name.as_str()), Some("куб"));
+    reopened.ui_pass();
+
+    // Файл перезаписан позже автосохранения — восстановление не предлагается.
+    set_mtime(&part_path, base + Duration::from_secs(120));
+    assert!(!should_restore(&part_path, &autosave_path, now));
+
+    // Успешное сохранение удаляет файл автосохранения.
+    app.save_part(&part_path).expect("пересохранение");
+    assert!(
+        !autosave_path.exists(),
+        "после сохранения autosave должен удалиться"
+    );
+    assert!(!should_restore(&part_path, &autosave_path, now));
 }

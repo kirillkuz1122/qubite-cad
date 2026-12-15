@@ -24,8 +24,9 @@
 //! [`egui::TextureHandle`], созданную при первом кадре и обновляемую через
 //! [`egui::TextureHandle::set`], а не пересоздаваемую каждый кадр.
 
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cadrum::Solid;
 use eframe::egui;
@@ -66,6 +67,167 @@ const DEFAULT_TESSELLATION: f64 = 0.05;
 
 /// Предел глубины стека отмены (число снимков).
 pub const UNDO_LIMIT: usize = 64;
+
+/// Интервал автосохранения детали, с.
+pub const AUTOSAVE_INTERVAL_SECS: f64 = 60.0;
+
+/// Каталог автосохранений несохранённых деталей:
+/// `$XDG_CACHE_HOME/qubite-cad/autosave` или `~/.cache/qubite-cad/autosave`.
+pub fn autosave_cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("qubite-cad").join("autosave")
+}
+
+/// Путь файла автосохранения для детали из `part_path`.
+///
+/// Для сохранённого файла — сосед `<stem>.autosave.json` (рядом с `part.json`).
+/// Для пустого пути (деталь ещё не сохранялась в файл) — фиксированный слот
+/// `untitled.autosave.json` в [`autosave_cache_dir`].
+pub fn autosave_path_for(part_path: &Path) -> PathBuf {
+    if part_path.as_os_str().is_empty() {
+        return autosave_cache_dir().join("untitled.autosave.json");
+    }
+    let stem = part_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("part");
+    let dir = part_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join(format!("{stem}.autosave.json"))
+}
+
+/// Нужно ли предлагать восстановление из автосохранения.
+///
+/// `true`, если `autosave_path` существует и либо новее файла детали
+/// `part_path` (сравнение mtime), либо самого файла детали ещё нет. Пустой
+/// `part_path` означает несохранённую деталь из кэша. Автосохранение с mtime
+/// из будущего (часы сбиты больше чем на минуту) игнорируется.
+pub fn should_restore(part_path: &Path, autosave_path: &Path, now: SystemTime) -> bool {
+    let Ok(autosave_meta) = fs::metadata(autosave_path) else {
+        return false;
+    };
+    if !autosave_meta.is_file() {
+        return false;
+    }
+    let Ok(autosave_mtime) = autosave_meta.modified() else {
+        return false;
+    };
+    if autosave_mtime > now + Duration::from_secs(60) {
+        return false;
+    }
+    if part_path.as_os_str().is_empty() {
+        return true;
+    }
+    match fs::metadata(part_path) {
+        Ok(part_meta) if part_meta.is_file() => match part_meta.modified() {
+            Ok(part_mtime) => autosave_mtime > part_mtime,
+            Err(_) => true,
+        },
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Пора ли писать автосохранение.
+///
+/// Первый аргумент — время последнего изменения (или текущее время проверки),
+/// второй — время прошлого автосохранения. Нужны изменения после прошлого
+/// автосохранения (`last_change_time > last_autosave_time`) и прошедший
+/// интервал не меньше `interval` секунд (значения в секундах от одного начала
+/// отсчёта).
+pub fn needs_autosave(last_change_time: f64, last_autosave_time: f64, interval: f64) -> bool {
+    if !last_change_time.is_finite()
+        || !last_autosave_time.is_finite()
+        || !interval.is_finite()
+        || interval <= 0.0
+    {
+        return false;
+    }
+    last_change_time > last_autosave_time && last_change_time - last_autosave_time >= interval
+}
+
+/// Атомарно пишет деталь в файл автосохранения (JSON, `tmp + fsync + rename`).
+///
+/// # Errors
+/// [`CadError::Json`] — деталь не сериализуется; [`CadError::Io`] — ошибка
+/// создания каталога или записи файла.
+pub fn write_autosave(part: &Part, path: &Path) -> Result<(), CadError> {
+    let json = part.to_json()?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Читает деталь из файла автосохранения.
+///
+/// # Errors
+/// Ошибки чтения/разбора JSON, как у [`Part::from_file`].
+pub fn load_autosave(path: &Path) -> Result<Part, CadError> {
+    Part::from_file(path)
+}
+
+/// Удаляет файл автосохранения; возвращает `true`, если файл действительно
+/// был удалён.
+pub fn remove_autosave(autosave_path: &Path) -> bool {
+    match fs::remove_file(autosave_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => false,
+    }
+}
+
+/// Человекочитаемое время автосохранения (UTC): `YYYY-MM-DD HH:MM UTC`.
+fn format_autosave_time(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let rem = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+/// Гражданская дата по числу дней от 1970-01-01 (алгоритм Говарда Хиннанта).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = (shifted - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
 
 /// Встроенные примеры деталей (`examples/parts/<name>.json`) для стартового
 /// экрана.
@@ -1578,6 +1740,10 @@ enum PanelAction {
     SketchDone,
     /// Выйти из эскиза без создания фичи.
     SketchCancel,
+    /// Восстановить деталь из найденного автосохранения.
+    RestoreAutosave,
+    /// Удалить найденное автосохранение.
+    DiscardAutosave,
     Quit,
 }
 
@@ -2016,9 +2182,33 @@ impl Default for HoleWizard {
     }
 }
 
+/// Предложение восстановления из автосохранения (баннер сверху окна).
+#[derive(Debug, Clone)]
+struct PendingRestore {
+    /// Найденный файл автосохранения.
+    autosave_path: PathBuf,
+    /// Основной файл детали; `None` — деталь ещё не сохранялась.
+    target_path: Option<PathBuf>,
+    /// Время записи автосохранения для показа в баннере.
+    modified: SystemTime,
+}
+
 /// Приложение eframe: 3D-вьюпорт + боковая панель детали.
 pub struct QcApp {
     part: Option<Part>,
+    /// Текущий файл детали; `None` — деталь ещё не сохранялась в файл.
+    part_path: Option<PathBuf>,
+    /// Начало отсчёта времени автосохранения.
+    clock_origin: Instant,
+    /// Время последнего изменения детали, с.
+    last_change_time: f64,
+    /// Время последнего автосохранения, с.
+    last_autosave_time: f64,
+    /// Счётчик правок и номер последней автосохранённой правки.
+    change_seq: u64,
+    autosaved_seq: u64,
+    /// Баннер «Найдено автосохранение…».
+    pending_restore: Option<PendingRestore>,
     /// Последний отчёт о построении: тело хранится здесь же.
     last_report: Option<EvalReport>,
     mesh: Option<MeshData>,
@@ -2094,6 +2284,13 @@ impl QcApp {
     pub fn new(initial: Option<PathBuf>) -> Self {
         let mut app = Self {
             part: None,
+            part_path: None,
+            clock_origin: Instant::now(),
+            last_change_time: 0.0,
+            last_autosave_time: 0.0,
+            change_seq: 0,
+            autosaved_seq: 0,
+            pending_restore: None,
             last_report: None,
             mesh: None,
             camera: Camera::new(),
@@ -2143,23 +2340,34 @@ impl QcApp {
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
+        } else {
+            app.check_untitled_autosave();
         }
         app
     }
 
-    /// Загружает деталь из файла: читает JSON, строит тело и сетку, вписывает
-    /// камеру. При ошибке статус становится [`Status::Error`], а уже
-    /// показанная деталь остаётся на экране.
-    pub fn load_part(&mut self, path: &Path) -> Result<(), CadError> {
-        let part = match Part::from_file(path) {
-            Ok(part) => part,
-            Err(err) => {
-                self.status = Status::Error(err.to_string());
-                return Err(err);
-            }
-        };
-        self.load_part_with(part)?;
+    /// Время приложения в секундах от [`Self::clock_origin`].
+    fn now_secs(&self) -> f64 {
+        self.clock_origin.elapsed().as_secs_f64()
+    }
 
+    /// Отмечает изменение детали (для автосохранения и dirty-статуса).
+    fn mark_changed(&mut self) {
+        self.change_seq = self.change_seq.saturating_add(1);
+        self.last_change_time = self.now_secs();
+    }
+
+    /// Сбрасывает базу автосохранения после загрузки/создания детали.
+    fn reset_edit_baseline(&mut self) {
+        self.change_seq = 0;
+        self.autosaved_seq = 0;
+        let now = self.now_secs();
+        self.last_change_time = now;
+        self.last_autosave_time = now;
+    }
+
+    /// Заполняет пути экспорта/сохранения по пути `part.json`.
+    fn set_paths_for(&mut self, path: &Path) {
         self.path_input = path.display().to_string();
         self.save_path = path.display().to_string();
         let stem = path
@@ -2174,6 +2382,57 @@ impl QcApp {
         self.stl_path = dir.join(format!("{stem}.stl")).display().to_string();
         self.threemf_path = dir.join(format!("{stem}.3mf")).display().to_string();
         self.slice_output = dir.join(format!("{stem}.gcode")).display().to_string();
+    }
+
+    /// Проверяет автосохранение рядом с открытым файлом и ставит баннер.
+    fn check_restore_for(&mut self, part_path: &Path) {
+        let autosave_path = autosave_path_for(part_path);
+        if !should_restore(part_path, &autosave_path, SystemTime::now()) {
+            return;
+        }
+        if let Ok(meta) = fs::metadata(&autosave_path)
+            && let Ok(modified) = meta.modified()
+        {
+            self.pending_restore = Some(PendingRestore {
+                autosave_path,
+                target_path: Some(part_path.to_path_buf()),
+                modified,
+            });
+        }
+    }
+
+    /// Проверяет автосохранение несохранённой детали в кэше (при старте).
+    fn check_untitled_autosave(&mut self) {
+        let autosave_path = autosave_path_for(Path::new(""));
+        if !should_restore(Path::new(""), &autosave_path, SystemTime::now()) {
+            return;
+        }
+        if let Ok(meta) = fs::metadata(&autosave_path)
+            && let Ok(modified) = meta.modified()
+        {
+            self.pending_restore = Some(PendingRestore {
+                autosave_path,
+                target_path: None,
+                modified,
+            });
+        }
+    }
+
+    /// Загружает деталь из файла: читает JSON, строит тело и сетку, вписывает
+    /// камеру. При ошибке статус становится [`Status::Error`], а уже
+    /// показанная деталь остаётся на экране.
+    pub fn load_part(&mut self, path: &Path) -> Result<(), CadError> {
+        let part = match Part::from_file(path) {
+            Ok(part) => part,
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                return Err(err);
+            }
+        };
+        self.load_part_with(part)?;
+        self.set_paths_for(path);
+        self.part_path = Some(path.to_path_buf());
+        self.check_restore_for(path);
         Ok(())
     }
 
@@ -2191,7 +2450,9 @@ impl QcApp {
                 return Err(err);
             }
         };
-        self.load_part_with(part)
+        self.load_part_with(part)?;
+        self.part_path = None;
+        Ok(())
     }
 
     /// Принимает уже разобранную деталь (из файла с `base_dir` или из строки).
@@ -2208,6 +2469,8 @@ impl QcApp {
         }
         // Открытие новой детали начинает историю отмены заново.
         self.undo_stack.clear();
+        self.pending_restore = None;
+        self.reset_edit_baseline();
         self.status = Status::Ok(self.report_summary("Загружено"));
         Ok(())
     }
@@ -2297,6 +2560,7 @@ impl QcApp {
             self.undo_stack.push(snapshot);
         }
         self.refresh_commit_status();
+        self.mark_changed();
         // Камера не сбрасывается: правка параметров не должна менять ракурс.
         Ok(())
     }
@@ -2642,12 +2906,14 @@ impl QcApp {
         let threemf_path = parent.join(format!("{name}.3mf")).display().to_string();
         let gcode_path = parent.join(format!("{name}.gcode")).display().to_string();
         self.load_part_with(part)?;
+        self.part_path = None;
         self.path_input = json_path.display().to_string();
         self.save_path = json_path.display().to_string();
         self.step_path = step_path;
         self.stl_path = stl_path;
         self.threemf_path = threemf_path;
         self.slice_output = gcode_path;
+        self.mark_changed();
         self.status = Status::Ok(self.report_summary("Импортировано"));
         Ok(())
     }
@@ -2726,6 +2992,7 @@ impl QcApp {
                 if let Some(snapshot) = snapshot {
                     self.undo_stack.push(snapshot);
                 }
+                self.mark_changed();
                 Ok(())
             }
             Err(err) => {
@@ -2775,7 +3042,10 @@ impl QcApp {
         atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
-        })
+        })?;
+        // Успешное сохранение делает автосохранение ненужным.
+        let _ = remove_autosave(&autosave_path_for(path));
+        Ok(())
     }
 
     /// Перечитывает деталь из файла в поле пути. При ошибке старое тело
@@ -2844,6 +3114,8 @@ impl QcApp {
                 mode: Mode::Add,
             }],
         );
+        self.part_path = None;
+        self.pending_restore = None;
         self.path_input = "part.json".to_string();
         self.save_path = "part.json".to_string();
         self.step_path = "part.step".to_string();
@@ -2862,6 +3134,8 @@ impl QcApp {
             self.camera.fit(stats.bbox);
         }
         self.undo_stack.clear();
+        self.reset_edit_baseline();
+        self.mark_changed();
         self.status = Status::Ok(self.report_summary("Новая деталь"));
         Ok(())
     }
@@ -2993,6 +3267,7 @@ impl QcApp {
         self.sketch = None;
         self.undo_stack.clear();
         self.apply_report(report)?;
+        self.mark_changed();
         let _ = self.select_feature(Some(0));
         if let Some(stats) = self.stats {
             self.camera.fit(stats.bbox);
@@ -3116,6 +3391,7 @@ impl QcApp {
             return;
         }
         self.dirty = true;
+        self.mark_changed();
         if self.failed_at.is_some() {
             self.refresh_commit_status();
         } else {
@@ -3492,6 +3768,11 @@ impl QcApp {
             .map(|renderer| renderer.adapter_info())
     }
 
+    /// Показан ли баннер о найденном автосохранении.
+    pub fn has_restore_banner(&self) -> bool {
+        self.pending_restore.is_some()
+    }
+
     /// Полный UI-проход без нативного окна (headless): два кадра egui на
     /// контексте 1024×768. Используется тестами; паниковать не должен даже
     /// без wgpu-адаптера.
@@ -3522,6 +3803,10 @@ impl QcApp {
         let mut action = PanelAction::None;
         self.poll_slice();
         self.poll_palette_open(ui.ctx());
+        self.poll_autosave();
+        if self.part.is_some() && self.change_seq != self.autosaved_seq {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
 
         // Drag&drop: перетащенные файлы открываются как деталь.
         let dropped: Vec<PathBuf> = ui.ctx().input(|input| {
@@ -3543,6 +3828,45 @@ impl QcApp {
                 action = top_action;
             }
         });
+
+        if let (Some(modified), Some(target)) = (
+            self.pending_restore.as_ref().map(|banner| banner.modified),
+            self.pending_restore
+                .as_ref()
+                .map(|banner| banner.target_path.clone()),
+        ) {
+            let where_text = target
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "несохранённая деталь".to_string());
+            let text = format!(
+                "⚠ Найдено автосохранение от {} ({where_text})",
+                format_autosave_time(modified)
+            );
+            let mut banner_action = PanelAction::None;
+            egui::Panel::top("qc-autosave-banner").show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(122, 82, 18))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 236, 179),
+                                egui::RichText::new(text).strong(),
+                            );
+                            if ui.button("Восстановить").clicked() {
+                                banner_action = PanelAction::RestoreAutosave;
+                            }
+                            if ui.button("Удалить").clicked() {
+                                banner_action = PanelAction::DiscardAutosave;
+                            }
+                        });
+                    });
+            });
+            if banner_action != PanelAction::None {
+                action = banner_action;
+            }
+        }
 
         egui::Panel::top("qc-toolbar").show(ui, |ui| {
             let toolbar_action = self.toolbar(ui);
@@ -4560,9 +4884,31 @@ impl QcApp {
                 if path.as_os_str().is_empty() {
                     self.status = Status::Error("путь сохранения part.json пуст".to_string());
                 } else {
+                    let previous_path = self.part_path.clone();
                     match self.save_part(&path) {
                         Ok(()) => {
                             let size = file_size(&path);
+                            // Автосохранение прежнего места (кэш несохранённой
+                            // детали или старый путь при «Сохранить как»)
+                            // больше не нужно.
+                            if previous_path.as_deref() != Some(path.as_path()) {
+                                match previous_path.as_deref() {
+                                    Some(previous) => {
+                                        let _ = remove_autosave(&autosave_path_for(previous));
+                                    }
+                                    None => {
+                                        let _ = remove_autosave(&autosave_path_for(Path::new("")));
+                                    }
+                                }
+                            }
+                            self.part_path = Some(path.clone());
+                            self.autosaved_seq = self.change_seq;
+                            self.last_autosave_time = self.now_secs();
+                            if self.pending_restore.as_ref().is_some_and(|banner| {
+                                banner.target_path.as_deref() == Some(path.as_path())
+                            }) {
+                                self.pending_restore = None;
+                            }
                             // «Сохранить как» делает сохранённый файл текущим:
                             // Reload после этого перечитывает именно его.
                             self.path_input = path.display().to_string();
@@ -4730,6 +5076,8 @@ impl QcApp {
                 let _ = self.finish_sketch();
             }
             PanelAction::SketchCancel => self.cancel_sketch(),
+            PanelAction::RestoreAutosave => self.restore_pending_autosave(),
+            PanelAction::DiscardAutosave => self.discard_pending_autosave(),
             PanelAction::Quit => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -4831,6 +5179,85 @@ impl QcApp {
                 }
             }
         }
+    }
+
+    /// Проверяет, не пора ли записать автосохранение текущей детали.
+    fn poll_autosave(&mut self) {
+        if self.part.is_none() || self.change_seq == self.autosaved_seq {
+            return;
+        }
+        let now = self.now_secs();
+        let check_time = now.max(self.last_change_time);
+        if !needs_autosave(check_time, self.last_autosave_time, AUTOSAVE_INTERVAL_SECS) {
+            return;
+        }
+        let path = match &self.part_path {
+            Some(part_path) => autosave_path_for(part_path),
+            None => autosave_path_for(Path::new("")),
+        };
+        let result = match self.part.as_ref() {
+            Some(part) => write_autosave(part, &path),
+            None => return,
+        };
+        self.last_autosave_time = now;
+        match result {
+            Ok(()) => {
+                self.autosaved_seq = self.change_seq;
+            }
+            Err(err) => {
+                self.status = Status::Error(format!("автосохранение не удалось: {err}"));
+            }
+        }
+    }
+
+    /// Восстанавливает деталь из найденного автосохранения: путь остаётся
+    /// основным файлом, деталь помечается изменённой.
+    fn restore_pending_autosave(&mut self) {
+        let Some(banner) = self.pending_restore.take() else {
+            return;
+        };
+        let part = match load_autosave(&banner.autosave_path) {
+            Ok(part) => part,
+            Err(err) => {
+                self.status =
+                    Status::Error(format!("не удалось восстановить автосохранение: {err}"));
+                self.pending_restore = Some(banner);
+                return;
+            }
+        };
+        if let Err(err) = self.load_part_with(part) {
+            self.status = Status::Error(err.to_string());
+            return;
+        }
+        if let Some(target) = &banner.target_path {
+            self.set_paths_for(target);
+            self.part_path = Some(target.clone());
+        } else {
+            self.part_path = None;
+        }
+        self.mark_changed();
+        let note = banner
+            .target_path
+            .as_ref()
+            .map(|path| format!("; Ctrl+S сохранит в {}", path.display()))
+            .unwrap_or_default();
+        self.status = Status::Ok(format!(
+            "Восстановлено из автосохранения от {}{note}",
+            format_autosave_time(banner.modified)
+        ));
+    }
+
+    /// Удаляет найденное автосохранение и закрывает баннер.
+    fn discard_pending_autosave(&mut self) {
+        let Some(banner) = self.pending_restore.take() else {
+            return;
+        };
+        let removed = remove_autosave(&banner.autosave_path);
+        self.status = Status::Ok(if removed {
+            "Автосохранение удалено".to_string()
+        } else {
+            "Автосохранение уже отсутствует".to_string()
+        });
     }
 
     /// Запускает нарезку в фоновом потоке; результат приходит в канал.
