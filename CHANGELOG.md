@@ -17,6 +17,10 @@
 ### Changed
 - `qc batch --csv`: колонки `material,mass_g,cost_rub` добавлены в конец заголовка, прежние колонки не менялись; поле `mass_pla_g` теперь равно массе по материалу детали (для PLA совпадает).
 - Документация: `docs/USAGE.md` (команды `set-material`, `measure --material`, материал в `batch`/`csv`/`report`), `README.md`, сверка списка команд в `tests/docs.rs` (24 подкоманды); тесты в `tests/material.rs`.
+## [Не выпущено]
+
+### Added
+- **DFM в `qc check-print`:** флаг `--dfm` (а также `--min-wall MM`, который его включает) добавляет анализ технологичности для 3D-печати: площадь нависаний `n.z < -cos(angle)` и доля от площади граней над столом (`--overhang-angle`, по умолчанию 45°; грани на столе игнорируются), перебор 6 осей печати (±X/±Y/±Z) с рекомендацией лучшей ориентации (`best_axis`, `best_overhang_percent`, `current_overhang_percent`, `candidates`), оценку тонких стенок по 8 срезам на каждую ось (`min_thickness_mm`, `segments_below_min`, порог `--min-wall`, по умолчанию 0.8 мм). В текстовом выводе — блок «Технологичность (DFM)», в `--json` — объект `dfm` со схемой и списком `limitations` (мелкие отверстия < 2 мм не анализируются). Предупреждения DFM — вердикт `warning`, код `0`; с `--strict` — `fail`, код `5`. Ядро — `analyze_dfm` в `src/check.rs`, CLI — `src/commands/check_print.rs`, тесты `tests/dfm.rs`, раздел §2.2.2 в `docs/USAGE.md`.
 
 ## [0.12.0] — 2026-12-15
 
