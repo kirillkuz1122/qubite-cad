@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use qubite_cad::expr::ParamValue;
 use qubite_cad::gui::{
     AUTOSAVE_INTERVAL_SECS, EXAMPLE_PARTS, PALETTE_COMMANDS, PaletteCommand, QcApp, Shortcut,
     SketchEditor, SketchEntity, SketchTool, SnapKind, Status, UNDO_LIMIT, ViewPreset,
@@ -272,7 +273,7 @@ fn gui_numeric_edit_clears_expression_source_before_save() {
 }
 
 #[test]
-fn gui_apply_feature_edit_clears_expression_source() {
+fn gui_apply_feature_edit_preserves_expression_source() {
     let mut app = QcApp::new(None);
     app.load_part_str(PARAM_BOX_JSON)
         .expect("деталь с выражением загружается");
@@ -284,10 +285,20 @@ fn gui_apply_feature_edit_clears_expression_source() {
     let value: serde_json::Value = serde_json::from_str(&json).expect("валидный JSON");
     assert_eq!(
         value["features"][0]["size"][1],
-        serde_json::json!(40.0),
-        "редактор сохраняет разрешённое число, а не выражение: {json}"
+        serde_json::json!("width/2"),
+        "редактор сохраняет строку-выражение: {json}"
     );
-    assert!(value["features"][0]["size"][1].is_number());
+    assert_eq!(
+        app.part().expect("деталь").feature_expression_source(1),
+        Some(&serde_json::json!({
+            "id": 1,
+            "type": "box",
+            "size": [80.0, "width/2", 20.0],
+            "at": [0.0, 0.0, 0.0],
+            "mode": "add"
+        })),
+        "источник выражения сохранён"
+    );
 }
 
 #[test]
@@ -1446,4 +1457,334 @@ fn section_clips_displayed_mesh_and_ui_pass_survives() {
     assert!(!app.section_enabled());
     let restored = app.displayed_mesh().expect("полная сетка");
     assert_eq!(restored.positions.len(), full.positions.len());
+}
+
+// ==================== Параметры и выражения в GUI ====================
+
+#[test]
+fn gui_add_parameter_and_expression_rebuilds_part() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON).expect("куб загружается");
+    assert!((app.volume().expect("объём") - 1000.0).abs() < 1e-6);
+
+    app.set_parameter("width", "20")
+        .expect("параметр width добавляется");
+    assert_eq!(
+        app.part().expect("деталь").parameters.get("width"),
+        Some(&ParamValue::Number(20.0))
+    );
+    assert!((app.volume().expect("объём") - 1000.0).abs() < 1e-6);
+
+    app.set_feature_expression(0, "size_x", "width")
+        .expect("выражение size_x сохраняется");
+    assert!(
+        (app.volume().expect("объём с выражением") - 2000.0).abs() < 1e-6,
+        "объём: {:?}",
+        app.volume()
+    );
+    let json = app.part().expect("деталь").to_json().expect("to_json");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("валидный JSON");
+    assert_eq!(value["features"][0]["size"][0], "width");
+
+    app.set_parameter("width", "30")
+        .expect("изменение параметра пересчитывает фичу");
+    assert!(
+        (app.volume().expect("объём после правки") - 3000.0).abs() < 1e-6,
+        "объём: {:?}",
+        app.volume()
+    );
+    let json = app.part().expect("деталь").to_json().expect("to_json");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("валидный JSON");
+    assert_eq!(value["features"][0]["size"][0], "width");
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Box { size, .. } => assert!((size[0] - 30.0).abs() < 1e-9, "{size:?}"),
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+}
+
+#[test]
+fn gui_change_parameter_recomputes_expressions_and_preserves_them() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    assert!((app.volume().expect("объём") - 64000.0).abs() < 1e-6);
+
+    app.set_parameter("width", "120")
+        .expect("параметр меняется");
+    assert!(
+        matches!(app.status(), Status::Ok(_)),
+        "статус: {:?}",
+        app.status()
+    );
+    assert!(
+        (app.volume().expect("объём после правки") - 96000.0).abs() < 1e-6,
+        "объём: {:?}",
+        app.volume()
+    );
+    let json = app.part().expect("деталь").to_json().expect("to_json");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("валидный JSON");
+    assert_eq!(value["parameters"]["width"], serde_json::json!(120.0));
+    assert_eq!(
+        value["features"][0]["size"][1],
+        serde_json::json!("width/2"),
+        "выражение фичи не теряется: {json}"
+    );
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Box { size, .. } => {
+            assert!((size[1] - 60.0).abs() < 1e-9, "width/2 от 120: {size:?}");
+        }
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+    assert!(
+        app.part()
+            .expect("деталь")
+            .feature_expression_source(1)
+            .is_some()
+    );
+}
+
+#[test]
+fn gui_parameter_errors_keep_model_intact() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    let before = app.part().expect("деталь").clone();
+    let volume_before = app.volume().expect("объём");
+
+    let err = app
+        .set_parameter("bad", "widht / 2")
+        .expect_err("неизвестный параметр в выражении должен отвергаться");
+    assert!(err.to_string().contains("E030"), "{err}");
+    match app.status() {
+        Status::Error(message) => assert!(message.contains("E030"), "{message}"),
+        other => panic!("ожидалась ошибка, статус {other:?}"),
+    }
+    assert_eq!(app.part().expect("деталь"), &before);
+    assert!(!app.part().expect("деталь").parameters.contains_key("bad"));
+    assert!((app.volume().expect("объём") - volume_before).abs() < 1e-9);
+
+    let err = app
+        .set_parameter("2bad", "1")
+        .expect_err("недопустимое имя параметра");
+    assert!(err.to_string().contains("E034"), "{err}");
+    assert_eq!(app.part().expect("деталь"), &before);
+
+    let err = app
+        .set_parameter("bad", "1 +")
+        .expect_err("синтаксическая ошибка выражения");
+    assert!(err.to_string().contains("E036"), "{err}");
+    assert_eq!(app.part().expect("деталь"), &before);
+
+    app.set_parameter("half", "width / 2")
+        .expect("зависимый параметр добавляется");
+    let with_half = app.part().expect("деталь").clone();
+    let err = app
+        .set_parameter("width", "half * 2")
+        .expect_err("цикл параметров должен отвергаться");
+    assert!(err.to_string().contains("E031"), "{err}");
+    assert_eq!(app.part().expect("деталь"), &with_half);
+}
+
+#[test]
+fn gui_remove_parameter_checks_references() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    let before = app.part().expect("деталь").clone();
+    let volume_before = app.volume().expect("объём");
+
+    let err = app
+        .remove_parameter("width")
+        .expect_err("используемый параметр не удаляется");
+    assert!(err.to_string().contains("E030"), "{err}");
+    assert_eq!(app.part().expect("деталь"), &before);
+    assert!(app.part().expect("деталь").parameters.contains_key("width"));
+    assert!((app.volume().expect("объём") - volume_before).abs() < 1e-9);
+
+    app.set_parameter("spare", "7")
+        .expect("неиспользуемый параметр добавляется");
+    app.set_parameter("half", "width / 2")
+        .expect("производный параметр добавляется");
+    app.remove_parameter("half")
+        .expect("half никто не использует — удаляется");
+    assert!(!app.part().expect("деталь").parameters.contains_key("half"));
+    app.remove_parameter("spare").expect("spare удаляется");
+    assert_eq!(app.part().expect("деталь").parameters.len(), 1);
+    assert!((app.volume().expect("объём") - volume_before).abs() < 1e-9);
+
+    assert!(
+        app.remove_parameter("nope").is_err(),
+        "несуществующий параметр — ошибка"
+    );
+    app.set_parameter("half", "width / 2")
+        .expect("снова зависимый параметр");
+    let before_remove = app.part().expect("деталь").clone();
+    assert!(
+        app.remove_parameter("width").is_err(),
+        "width используется в half и фиче"
+    );
+    assert_eq!(app.part().expect("деталь"), &before_remove);
+}
+
+#[test]
+fn gui_feature_expression_roundtrip_save_reload() {
+    let dir = scratch_dir("expr-roundtrip");
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    app.set_feature_expression(0, "size_z", "width / 8")
+        .expect("выражение size_z сохраняется");
+    assert!(
+        (app.volume().expect("объём") - 32000.0).abs() < 1e-6,
+        "объём: {:?}",
+        app.volume()
+    );
+
+    let json = app.part().expect("деталь").to_json().expect("to_json");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("валидный JSON");
+    assert_eq!(value["features"][0]["size"][1], "width/2");
+    assert_eq!(
+        value["features"][0]["size"][2],
+        serde_json::json!("width / 8")
+    );
+    let source = app
+        .part()
+        .expect("деталь")
+        .feature_expression_source(1)
+        .expect("источник выражения");
+    assert_eq!(source["size"][1], "width/2");
+    assert_eq!(source["size"][2], "width / 8");
+
+    let path = dir.join("expr.json");
+    app.save_part(&path).expect("сохранение детали");
+    let text = std::fs::read_to_string(&path).expect("чтение part.json");
+    let saved: serde_json::Value = serde_json::from_str(&text).expect("JSON файла");
+    assert_eq!(saved["features"][0]["size"][2], "width / 8");
+
+    let mut reloaded = QcApp::new(None);
+    reloaded
+        .load_part_str(&text)
+        .expect("повторная загрузка детали");
+    assert!(
+        (reloaded.volume().expect("объём после чтения") - 32000.0).abs() < 1e-6,
+        "объём: {:?}",
+        reloaded.volume()
+    );
+    let reloaded_json = reloaded.part().expect("деталь").to_json().expect("to_json");
+    let rv: serde_json::Value = serde_json::from_str(&reloaded_json).expect("валидный JSON");
+    assert_eq!(rv["features"][0]["size"][1], "width/2");
+    assert_eq!(rv["features"][0]["size"][2], "width / 8");
+    assert!(
+        reloaded
+            .part()
+            .expect("деталь")
+            .feature_expression_source(1)
+            .is_some(),
+        "после чтения источник выражения восстановлен"
+    );
+}
+
+#[test]
+fn gui_feature_expression_errors_are_reported_without_loss() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    let before = app.part().expect("деталь").clone();
+    let volume_before = app.volume().expect("объём");
+
+    let err = app
+        .set_feature_expression(0, "size_y", "widht / 2")
+        .expect_err("неизвестный параметр в поле фичи");
+    assert!(err.to_string().contains("E030"), "{err}");
+    assert!(err.to_string().contains("widht"), "{err}");
+    match app.status() {
+        Status::Error(message) => {
+            assert!(message.contains("E030"), "{message}");
+            assert!(message.contains("widht"), "{message}");
+        }
+        other => panic!("ожидалась ошибка, статус {other:?}"),
+    }
+    assert_eq!(app.part().expect("деталь"), &before);
+    assert!((app.volume().expect("объём") - volume_before).abs() < 1e-9);
+    assert_eq!(
+        app.part()
+            .expect("деталь")
+            .feature_expression_source(1)
+            .and_then(|source| source["size"][1].as_str()),
+        Some("width/2"),
+        "старое выражение не теряется"
+    );
+
+    let err = app
+        .set_feature_expression(0, "size_y", "1 +")
+        .expect_err("синтаксическая ошибка в поле фичи");
+    assert!(err.to_string().contains("E036"), "{err}");
+    assert_eq!(app.part().expect("деталь"), &before);
+
+    let err = app
+        .set_feature_expression(0, "size_y", "width / 0")
+        .expect_err("деление на ноль в поле фичи");
+    assert!(err.to_string().contains("E032"), "{err}");
+    assert_eq!(app.part().expect("деталь"), &before);
+}
+
+#[test]
+fn gui_numeric_field_edit_replaces_expression() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    app.set_feature_expression(0, "size_z", "width / 4")
+        .expect("второе выражение в фиче");
+    app.set_feature_expression(0, "size_y", "50")
+        .expect("числовая строка заменяет выражение");
+    assert!(
+        (app.volume().expect("объём") - 80.0 * 50.0 * 20.0).abs() < 1e-6,
+        "объём: {:?}",
+        app.volume()
+    );
+    let json = app.part().expect("деталь").to_json().expect("to_json");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("валидный JSON");
+    assert_eq!(value["features"][0]["size"][1], serde_json::json!(50.0));
+    assert!(value["features"][0]["size"][1].is_number());
+    assert_eq!(
+        value["features"][0]["size"][2], "width / 4",
+        "выражение в другом поле сохраняется: {json}"
+    );
+
+    // set_feature_param (числовая правка) тоже заменяет выражение и чистит источник.
+    let mut app2 = QcApp::new(None);
+    app2.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    app2.set_feature_param(0, "size_y", 60.0)
+        .expect("числовая правка применяется");
+    let json2 = app2.part().expect("деталь").to_json().expect("to_json");
+    let value2: serde_json::Value = serde_json::from_str(&json2).expect("валидный JSON");
+    assert_eq!(value2["features"][0]["size"][1], serde_json::json!(60.0));
+    assert!(value2["features"][0]["size"][1].is_number());
+    assert!(
+        app2.part()
+            .expect("деталь")
+            .feature_expression_source(1)
+            .is_none(),
+        "числовая правка очищает источник выражения"
+    );
+}
+
+#[test]
+fn gui_params_and_expression_ui_pass_does_not_panic() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    app.set_feature_expression(0, "size_z", "width / 4")
+        .expect("выражение в поле фичи");
+    app.select_feature(Some(0)).expect("выбор фичи");
+    app.open_parameters_dialog();
+    app.ui_pass();
+    app.set_parameter("width", "100")
+        .expect("правка параметра из окна");
+    app.open_parameters_dialog();
+    app.ui_pass();
+    app.select_feature(Some(0))
+        .expect("ошибка ввода не ломает выбор");
+    app.ui_pass();
 }
