@@ -1,0 +1,73 @@
+{
+  "format": "qubite-cad-document",
+  "schema_version": 1,
+  "name": "Controller mounting plate",
+  "units": "mm",
+  "root": 7,
+  "next_component_id": 19,
+  "next_instance_id": 11,
+  "components": [
+    {
+      "id": 7,
+      "name": "Mounting plate",
+      "body": {
+        "kind": "part",
+        "part": {
+          "schema_version": 2,
+          "name": "Plate with saved relations",
+          "units": "mm",
+          "next_feature_id": 75,
+          "parameters": { "drift": 0.0, "thick": 6.5 },
+          "features": [
+            {
+              "id": 52,
+              "name": "Exact cutout",
+              "type": "extrude",
+              "height": "thick",
+              "at": [0.0, 0.0, 0.0],
+              "mode": "add",
+              "profile": {
+                "type": "sketch_v1",
+                "sketch": {
+                  "points": [
+                    { "id": 11, "xy": [-20.0, -12.0] },
+                    { "id": 23, "xy": [20.0, "-12+drift"] },
+                    { "id": 37, "xy": [20.0, 12.0] },
+                    { "id": 47, "xy": [-20.0, 12.0] },
+                    { "id": 59, "xy": [7.0, 0.0] }
+                  ],
+                  "outer": {
+                    "id": 31,
+                    "curves": [
+                      { "type": "line", "id": 71, "start": 11, "end": 23 },
+                      { "type": "line", "id": 83, "start": 23, "end": 37 },
+                      { "type": "line", "id": 91, "start": 37, "end": 47 },
+                      { "type": "line", "id": 108, "start": 47, "end": 11 }
+                    ]
+                  },
+                  "holes": [
+                    {
+                      "id": 117,
+                      "curves": [
+                        { "type": "circle", "id": 171, "center": 59, "radius": 3.0 }
+                      ]
+                    }
+                  ],
+                  "relations": {
+                    "version": 1,
+                    "next_relation_id": 27,
+                    "items": [
+                      { "type": "fixed", "id": 2, "point": 11, "xy": [-20.0, -12.0] },
+                      { "type": "horizontal", "id": 11, "line": 71 },
+                      { "type": "vertical", "id": 19, "line": 83 }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

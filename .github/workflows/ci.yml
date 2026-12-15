@@ -32,7 +32,9 @@ jobs:
         run: cargo build --locked --release --verbose
 
       - name: Test
-        run: cargo test --locked --verbose
+        run: |
+          cargo test --locked --verbose
+          cargo test --locked --example web_command --verbose
 
       - name: Bench — размер release-бинарника
         run: |

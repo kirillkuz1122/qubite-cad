@@ -1415,6 +1415,10 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         .map_err(|err| cad_error_tool(&err))?;
     let uses_expressions = resolved_value != *feature_json;
     let mut feature = parse_feature(&resolved_value)?;
+    feature
+        .kind
+        .validate_saved_sketch_relations()
+        .map_err(|error| cad_error_tool(&error))?;
     if let FeatureKind::Step { path, .. } = &mut feature.kind {
         let raw_path = path.clone();
         let (abs, rel) = server.sandbox.resolve(&raw_path)?;
@@ -1626,6 +1630,14 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
             .with_path("/patch")
             .with_retryable(false)
     })?;
+    old_feature
+        .kind
+        .preserve_saved_sketch_relations_on_update(&new_feature.kind)
+        .map_err(|error| remap_patch_error(cad_error_tool(&error)))?;
+    new_feature
+        .kind
+        .validate_saved_sketch_relations()
+        .map_err(|error| remap_patch_error(cad_error_tool(&error)))?;
     if let FeatureKind::Step { path, .. } = &mut new_feature.kind {
         if patch_raw.get("path").is_some() {
             let raw_path = path.clone();

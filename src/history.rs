@@ -226,6 +226,9 @@ fn execute(part: &mut Part, command: HistoryCommand) -> Result<Option<u32>, CadE
                     kind.type_name()
                 )));
             }
+            feature
+                .kind
+                .preserve_saved_sketch_relations_on_update(&kind)?;
             validate_kind(&kind)?;
             feature.kind = kind;
             let id = feature.id;

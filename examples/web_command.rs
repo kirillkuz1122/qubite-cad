@@ -22,6 +22,7 @@ const XY_PLANE: SketchPlane = SketchPlane {
 const TOPOLOGY_EDIT_BLOCK: &str =
     "В импортированном эскизе можно менять размеры, но нельзя добавлять или удалять контур.";
 const MAX_TRIANGLES: usize = 40_000;
+const RELATION_EDIT_BLOCK: &str = "Этот эскиз содержит сохранённые связи. Для него доступен только просмотр; правка в настольной версии.";
 const EXPRESSION_EDIT_BLOCK: &str = "Эта операция содержит формулы. Их можно просмотреть, но редактирование в веб-версии пока недоступно.";
 
 #[derive(Debug, Deserialize)]
@@ -183,6 +184,7 @@ fn rect_sketch(x: f64, y: f64, circle: Option<[f64; 3]>) -> ExactSketch {
         points,
         outer,
         holes,
+        relations: None,
     }
 }
 
@@ -351,14 +353,18 @@ fn revise(doc: Option<Document>, mut kind: FeatureKind, id: Option<u32>) -> Resu
             // The numeric FeatureKind is the evaluated view. Saving the Part
             // overlays source formulas on it; do not silently flatten them or
             // accept an edit that would be reverted by normalization.
-            if part.feature_expression_source(id).is_some() {
-                return Err(EXPRESSION_EDIT_BLOCK.into());
-            }
+            let expression_source = part.feature_expression_source(id).is_some();
             let f = part
                 .features
                 .iter_mut()
                 .find(|f| f.id == id)
                 .ok_or("Операция не найдена в текущем документе.")?;
+            if f.kind.saved_sketch_relations().is_some() {
+                return Err(RELATION_EDIT_BLOCK.into());
+            }
+            if expression_source {
+                return Err(EXPRESSION_EDIT_BLOCK.into());
+            }
             if !f.enabled || (own_rectangle(&f.kind).is_none() && editable_exact(&f.kind).is_none())
             {
                 return Err(
@@ -401,6 +407,7 @@ fn describe(doc: &Document) -> Result<Value> {
         .iter()
         .map(|f| {
             let has_formula = part.feature_expression_source(f.id).is_some();
+            let has_relations = f.kind.saved_sketch_relations().is_some();
             let exact = f.enabled.then(|| editable_exact(&f.kind)).flatten();
             let rectangle = f
                 .enabled
@@ -418,10 +425,12 @@ fn describe(doc: &Document) -> Result<Value> {
                 "preserve_topology": preserve_topology,
                 "id": f.id, "name":f.name.as_deref().unwrap_or(f.kind.display_name()),
                 "kind": f.kind.type_name(),
-                "rectangle": if has_formula { None } else { rectangle },
+                "rectangle": if has_formula || has_relations { None } else { rectangle },
                 "exact": exact.is_some(),
                 "circle": exact.and_then(|(_, circle)| circle),
-                "edit_blocked": if has_formula && rectangle.is_some() {
+                "edit_blocked": if has_relations {
+                    Some(RELATION_EDIT_BLOCK)
+                } else if has_formula && rectangle.is_some() {
                     Some(EXPRESSION_EDIT_BLOCK)
                 } else {
                     None
@@ -531,6 +540,9 @@ fn handle(request: Request) -> Result<Value> {
             profile: ProfileInput::SketchV1 { sketch },
             height,
         } => {
+            if sketch.relations.is_some() {
+                return Err(RELATION_EDIT_BLOCK.into());
+            }
             if !extent_ok(height) || !bounded_sketch(&sketch) {
                 return Err("Размеры или сложность точного эскиза вне допуска.".into());
             }
@@ -576,4 +588,57 @@ fn main() {
     }
     let value = run().unwrap_or_else(|error| json!({"version":1,"error":error}));
     println!("{value}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAVED: &str = include_str!("../tests/fixtures/persisted-linear-relations.qcad.json");
+    const MAIN_FEATURE: &str = "/components/0/body/part/features/0";
+
+    #[test]
+    fn constrained_feature_can_be_opened_without_losing_metadata_but_cannot_be_edited() {
+        let doc = open_document(SAVED).unwrap();
+        let reply = describe(&doc).unwrap();
+        assert_eq!(reply["history"][0]["rectangle"], Value::Null);
+        assert_eq!(reply["history"][0]["edit_blocked"], RELATION_EDIT_BLOCK);
+        assert!(
+            reply["mesh"]["positions"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty())
+        );
+        let preserved = serde_json::from_str::<Value>(reply["document"].as_str().unwrap()).unwrap();
+        let original: Value = serde_json::from_str(SAVED).unwrap();
+        let expected = original.pointer(MAIN_FEATURE).unwrap();
+        let actual = preserved.pointer(MAIN_FEATURE).unwrap();
+        assert_eq!(actual["profile"], expected["profile"]);
+        assert_eq!(actual["height"], "thick");
+
+        let refusal = revise(Some(doc), rect_kind(40.0, 24.0, 7.0), Some(52)).unwrap_err();
+        assert_eq!(refusal, RELATION_EDIT_BLOCK);
+        let incoming = Request {
+            version: 1,
+            action: Action::Extrude {
+                profile: ProfileInput::SketchV1 {
+                    sketch: Box::new(rect_sketch(40., 24., None)),
+                },
+                height: 7.,
+            },
+            document: Some(SAVED.into()),
+            feature_id: Some(52),
+        };
+        assert_eq!(handle(incoming).unwrap_err(), RELATION_EDIT_BLOCK);
+    }
+
+    #[test]
+    fn invalid_or_unknown_saved_relations_do_not_open_in_web_worker() {
+        let mut original: Value = serde_json::from_str(SAVED).unwrap();
+        original["components"][0]["body"]["part"]["parameters"]["drift"] = json!(1.);
+        assert!(open_document(&original.to_string()).is_err());
+        let mut original: Value = serde_json::from_str(SAVED).unwrap();
+        original.pointer_mut(MAIN_FEATURE).unwrap()["profile"]["sketch"]["relations"]["version"] =
+            json!(2);
+        assert!(open_document(&original.to_string()).is_err());
+    }
 }

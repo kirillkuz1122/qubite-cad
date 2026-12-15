@@ -26,6 +26,7 @@ fn rectangle() -> ExactSketch {
                 .collect(),
         },
         holes: vec![],
+        relations: None,
     }
 }
 

@@ -6,6 +6,7 @@
 
 pub mod constraints;
 mod geometry;
+pub mod relations;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +47,12 @@ pub struct ExactSketch {
     pub outer: Contour,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<Contour>,
+    #[serde(
+        default,
+        deserialize_with = "relations::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relations: Option<relations::RelationSet>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -171,6 +178,7 @@ impl ExactSketch {
     /// Resolve anchor references, exact arcs and topology. No OCCT call is
     /// made; this also works as the editor's early feedback.
     pub fn resolve(&self) -> Result<ResolvedSketch, CadError> {
+        self.validate_relations()?;
         if let Some(plane) = self.plane {
             plane.validate()?;
         }
