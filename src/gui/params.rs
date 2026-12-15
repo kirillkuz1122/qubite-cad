@@ -85,6 +85,8 @@ pub(crate) enum PanelAction {
     AddChamferAll,
     /// Войти в режим 2D-эскиза.
     StartSketch,
+    /// Начать первую деталь с пустого эскиза и контекстных подсказок.
+    StartFirstPart,
     /// Собрать профиль эскиза и создать фичу Extrude.
     SketchDone,
     /// Выйти из эскиза без создания фичи.
@@ -235,11 +237,13 @@ pub(crate) struct FeatureEditor {
     pub(crate) selected: Option<usize>,
     /// Черновик `size` для `Box`.
     size: [String; 3],
+    /// Габариты редактируемого прямоугольного профиля выдавливания.
+    pub(super) rect_size: Option<[String; 2]>,
     /// Черновик `at` для любой фичи.
     at: [String; 3],
     /// Черновик `radius` для `Cylinder`/`Sphere`/`Cone`, а также `Hole`,
     /// `FilletEdges` и `ChamferEdges` (для фаски — расстояние).
-    radius: String,
+    pub(super) radius: String,
     /// Черновик `height` для `Cylinder`/`Cone`/`Extrude`/`SketchExtrude`
     /// и `angle_deg` для `Revolve`.
     height: String,
@@ -274,6 +278,7 @@ impl FeatureEditor {
         Self {
             selected: None,
             size: std::array::from_fn(|_| "0".to_string()),
+            rect_size: None,
             at: std::array::from_fn(|_| "0".to_string()),
             radius: "0".to_string(),
             height: "0".to_string(),
@@ -299,6 +304,7 @@ impl FeatureEditor {
         let Some(feature) = feature else {
             return;
         };
+        self.rect_size = None;
         match feature.kind.clone() {
             FeatureKind::Box { size, at, mode } => {
                 self.size = std::array::from_fn(|i| source_text(source, "size", Some(i), size[i]));
@@ -375,6 +381,7 @@ impl FeatureEditor {
                 self.mode = mode;
             }
             FeatureKind::Extrude {
+                profile,
                 height,
                 symmetric,
                 on_plane,
@@ -383,6 +390,11 @@ impl FeatureEditor {
                 ..
             } => {
                 self.height = source_text(source, "height", None, height);
+                // Не заменяем вручную созданные выражения координат числовой геометрией.
+                if source.and_then(|source| source.get("profile")).is_none() {
+                    self.rect_size = super::onboarding::rectangle_bounds(&profile)
+                        .map(|(lo, hi)| std::array::from_fn(|i| (hi[i] - lo[i]).to_string()));
+                }
                 self.symmetric = symmetric;
                 self.on_plane = on_plane.unwrap_or_else(|| "xy".to_string());
                 self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
@@ -518,7 +530,17 @@ impl FeatureEditor {
                 mode,
             },
             FeatureKind::Extrude { profile, .. } => FeatureKind::Extrude {
-                profile,
+                profile: if let Some(size) = &self.rect_size {
+                    super::onboarding::resize_rectangle(
+                        profile,
+                        [
+                            parse_number("Ширина X", &size[0])?,
+                            parse_number("Длина Y", &size[1])?,
+                        ],
+                    )?
+                } else {
+                    profile
+                },
                 height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
                 symmetric: self.symmetric,
                 on_plane: parse_optional_plane(&self.on_plane),
@@ -1182,11 +1204,22 @@ pub(crate) fn feature_editor_ui(
                     number_row(ui, "distance", &mut editor.radius);
                 }
                 FeatureKind::Hole { .. } => {
-                    number_row(ui, "radius", &mut editor.radius);
-                    number_row(ui, "depth (пусто — насквозь)", &mut editor.depth);
+                    number_row(ui, "Радиус, мм", &mut editor.radius);
+                    number_row(ui, "Глубина, мм (пусто — насквозь)", &mut editor.depth);
                 }
                 FeatureKind::Extrude { .. } => {
-                    number_row(ui, "height", &mut editor.height);
+                    if let Some(size) = editor.rect_size.as_mut() {
+                        for (label, text) in ["Ширина X, мм", "Длина Y, мм"].into_iter().zip(size)
+                        {
+                            ui.label(label);
+                            ui.add(egui::TextEdit::singleline(text).desired_width(120.0))
+                                .on_hover_text(
+                                    "Число в мм. Центр контура и координаты отверстий сохраняются.",
+                                );
+                            ui.end_row();
+                        }
+                    }
+                    number_row(ui, "Высота, мм", &mut editor.height);
                     ui.label("symmetric");
                     ui.checkbox(&mut editor.symmetric, "");
                     ui.end_row();
