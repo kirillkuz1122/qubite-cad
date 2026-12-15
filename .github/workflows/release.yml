@@ -60,6 +60,7 @@ jobs:
           cp README.md LICENSE dist/
           cp -r examples dist/
           cp docs/MCP.md dist/MCP.md
+          cp docs/USAGE.md dist/USAGE.md
           tar -C dist -czf qubite-cad-${GITHUB_REF_NAME}-linux-x86_64.tar.gz .
           sha256sum qubite-cad-${GITHUB_REF_NAME}-linux-x86_64.tar.gz > SHA256SUMS
 

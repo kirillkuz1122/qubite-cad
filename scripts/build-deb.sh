@@ -7,6 +7,7 @@
 # Раскладка:
 #   usr/bin/qubite-cad, usr/bin/qc -> qubite-cad, usr/bin/qc-gui, usr/bin/qc-mcp
 #   usr/share/qubite-cad/examples/parts/*.json
+#   usr/share/qubite-cad/examples/templates/*/template.json
 #   usr/share/doc/qubite-cad/{README.md,USAGE.md,LICENSE,copyright}
 #   DEBIAN/{control,md5sums} + debian-binary в ar-архиве
 # Результат: ${OUT_DIR:-<repo>/target}/qubite-cad_<версия>_<арх>.deb
@@ -39,6 +40,10 @@ if [[ ! -d "$ROOT/examples/parts" ]]; then
   echo "build-deb: нет каталога $ROOT/examples/parts" >&2
   exit 1
 fi
+if [[ ! -d "$ROOT/examples/templates" ]]; then
+  echo "build-deb: нет каталога $ROOT/examples/templates" >&2
+  exit 1
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/qubite-deb.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -48,6 +53,7 @@ mkdir -p \
   "$STAGE/DEBIAN" \
   "$STAGE/usr/bin" \
   "$STAGE/usr/share/qubite-cad/examples/parts" \
+  "$STAGE/usr/share/qubite-cad/examples/templates" \
   "$STAGE/usr/share/doc/qubite-cad"
 
 install -m 0755 "$BIN_DIR/qubite-cad" "$STAGE/usr/bin/qubite-cad"
@@ -57,6 +63,9 @@ ln -s qubite-cad "$STAGE/usr/bin/qc"
 
 cp "$ROOT"/examples/parts/*.json "$STAGE/usr/share/qubite-cad/examples/parts/"
 chmod 0644 "$STAGE"/usr/share/qubite-cad/examples/parts/*.json
+
+cp -R "$ROOT/examples/templates/." "$STAGE/usr/share/qubite-cad/examples/templates/"
+find "$STAGE/usr/share/qubite-cad/examples/templates" -type f -exec chmod 0644 {} +
 
 install -m 0644 "$ROOT/README.md" "$STAGE/usr/share/doc/qubite-cad/README.md"
 install -m 0644 "$ROOT/docs/USAGE.md" "$STAGE/usr/share/doc/qubite-cad/USAGE.md"
@@ -83,7 +92,7 @@ Description: Qubite CAD — параметрические детали из JSO
  Qubite CAD — локальный параметрический CAD для Linux: примитивы,
  булевы операции, история фич, экспорт STEP/STL/3MF, нарезка через OrcaSlicer.
  В пакет входят CLI qubite-cad (он же qc), GUI qc-gui, MCP-сервер qc-mcp
- и примеры деталей в /usr/share/qubite-cad/examples/parts.
+ и примеры деталей и шаблонов печати в /usr/share/qubite-cad/examples/.
 EOF
 chmod 0644 "$STAGE/DEBIAN/control"
 

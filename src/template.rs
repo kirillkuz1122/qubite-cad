@@ -1416,7 +1416,12 @@ impl TemplateDef {
 }
 
 /// Ищет каталог шаблонов: `--dir`, затем `examples/templates` в рабочем
-/// каталоге и в корне пакета.
+/// каталоге, рядом с бинарём (`<exe_dir>/examples/templates` и
+/// `<exe_dir>/../share/qubite-cad/examples/templates`) и в
+/// `/usr/share/qubite-cad/examples/templates`.
+///
+/// Абсолютный путь машины сборки (`CARGO_MANIFEST_DIR`) в продакшн-код не
+/// попадает: релизный бинарь должен работать из любого каталога и из `.deb`.
 ///
 /// # Errors
 /// [`CadError::InvalidParameter`], если каталог не найден.
@@ -1424,17 +1429,33 @@ pub fn resolve_catalog_dir(explicit: Option<&Path>) -> Result<PathBuf, CadError>
     if let Some(dir) = explicit {
         return Ok(dir.to_path_buf());
     }
-    let cwd = PathBuf::from("examples/templates");
-    if cwd.is_dir() {
-        return Ok(cwd);
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("examples/templates")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("examples").join("templates"));
+        candidates.push(
+            dir.join("..")
+                .join("share")
+                .join("qubite-cad")
+                .join("examples")
+                .join("templates"),
+        );
     }
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/templates");
-    if manifest.is_dir() {
-        return Ok(manifest);
+    candidates.push(PathBuf::from("/usr/share/qubite-cad/examples/templates"));
+
+    for candidate in &candidates {
+        if candidate.is_dir() {
+            return Ok(candidate.clone());
+        }
     }
+    let checked = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(CadError::InvalidParameter(format!(
-        "каталог шаблонов не найден: нет examples/templates (проверено также {})",
-        manifest.display()
+        "каталог шаблонов не найден: нет examples/templates (проверено: {checked})"
     )))
 }
 
