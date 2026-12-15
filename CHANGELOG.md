@@ -3,27 +3,16 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [0.13.0] — 2026-12-15
 
 ### Added
 - **GUI: защита несохранённого и недавние файлы:** в заголовке окна и статус-баре индикатор `* (не сохранено)`; при закрытии окна, открытии файла/примера или создании новой детали с несохранёнными правками — диалог «Сохранить и …» / «Не сохранять» / «Отмена» (`QcApp::request_open`, `request_new_part`, `request_close`, `confirm_unsaved`, `UnsavedDecision`); список недавних файлов до 10 в `~/.config/qubite-cad/recent.json` (`RecentFiles`, `recent_files_add/get`) с фильтром отсутствующих в меню «Файл → Недавние» и на стартовом экране; тесты в `tests/gui.rs`, `docs/USAGE.md` §1.5.
-## [Не выпущено]
-
-### Added
 - **`qc set-material`:** `qc set-material <part.json> <ID|none> [--density Г/СМ3] [--price ₽/КГ] [--clear] [--json]` задаёт, меняет или убирает материал детали в `part.json` атомарно через типизированное поле `Part` (остальные поля и выражения сохраняются); неизвестный ID — ошибка модели с подсказкой доступных материалов, `--clear`/`none` удаляют блок. Материал переживает `qc feature`/`qc rollback` и попадает в `qc report` и метаданные 3MF.
 - **`qc measure --material ID`:** переопределяет материал (плотность и справочную цену) для расчёта массы; `--density` по-прежнему сильнее.
 - **Материал в `qc batch` и `qc csv`:** `qc batch` считает массу и справочную цену по материалу каждой детали из `part.json` (по умолчанию PLA), в таблицу/JSON/CSV/Markdown добавлены `material`, `mass_g`/`mass_pla_g`, `cost_rub`; `qc csv` наследует `material` базовой детали в каждый созданный `part.json` и считает `mass_g` в отчёте по его плотности.
-
-### Changed
 - `qc batch --csv`: колонки `material,mass_g,cost_rub` добавлены в конец заголовка, прежние колонки не менялись; поле `mass_pla_g` теперь равно массе по материалу детали (для PLA совпадает).
 - Документация: `docs/USAGE.md` (команды `set-material`, `measure --material`, материал в `batch`/`csv`/`report`), `README.md`, сверка списка команд в `tests/docs.rs` (24 подкоманды); тесты в `tests/material.rs`.
-## [Не выпущено]
-
-### Added
 - **DFM в `qc check-print`:** флаг `--dfm` (а также `--min-wall MM`, который его включает) добавляет анализ технологичности для 3D-печати: площадь нависаний `n.z < -cos(angle)` и доля от площади граней над столом (`--overhang-angle`, по умолчанию 45°; грани на столе игнорируются), перебор 6 осей печати (±X/±Y/±Z) с рекомендацией лучшей ориентации (`best_axis`, `best_overhang_percent`, `current_overhang_percent`, `candidates`), оценку тонких стенок по 8 срезам на каждую ось (`min_thickness_mm`, `segments_below_min`, порог `--min-wall`, по умолчанию 0.8 мм). В текстовом выводе — блок «Технологичность (DFM)», в `--json` — объект `dfm` со схемой и списком `limitations` (мелкие отверстия < 2 мм не анализируются). Предупреждения DFM — вердикт `warning`, код `0`; с `--strict` — `fail`, код `5`. Ядро — `analyze_dfm` в `src/check.rs`, CLI — `src/commands/check_print.rs`, тесты `tests/dfm.rs`, раздел §2.2.2 в `docs/USAGE.md`.
-## [Не выпущено]
-
-### Added
 - **`qc repair <part.json> [--write] [--json] [--strict]` — диагностика и безопасная починка модели:** находит дубли `id` и `id <= 0`/отсутствующий `id`, `next_feature_id == 0` или `<= max(id)`, `rollback` больше длины истории или отрицательный, устаревшую `schema_version: 1`, битые выражения в `parameters` и числовых полях фич (синтаксис, неизвестный параметр, цикл — через публичные `expr`/`Part`, без паники), осиротевшие `step.path`, недопустимые параметры фич, пустое `name` и неизвестные поля верхнего уровня. `--write` применяет только безопасные починки (последовательные `id`, `next_feature_id = max(id) + 1`, `rollback = min(rollback, len)`, миграция v1→v2), пишет файл атомарно с резервной копией `<file>.bak` и проверяет результат через `Part::from_json`; битые выражения и отсутствующие STEP-файлы не чинятся молча и дают код `5`. `--json` печатает `{ok, problems: [{code, severity, message, path}], fixed}`; без `--write` — только отчёт. Модуль `src/commands/repair.rs`, тесты `tests/repair.rs`, раздел §2.8 в `docs/USAGE.md`, README и сверка подкоманд в `tests/docs.rs` (24 подкоманды).
 
 ## [0.12.0] — 2026-12-15
