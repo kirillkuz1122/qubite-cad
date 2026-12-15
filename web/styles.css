@@ -57,3 +57,5 @@ aside{padding:21px;border-left:1px solid var(--q-line-2);background:var(--q-pane
   .toolbar button{min-height:44px}
   .hints{display:none}
 }
+
+.actions[hidden]{display:none}

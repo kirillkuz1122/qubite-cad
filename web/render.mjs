@@ -6,12 +6,12 @@ function shader(gl, type, src) {
   return s;
 }
 
-export function createRenderer(canvas) {
+export function createRenderer(canvas,{ isoYaw=-.75 }={}) {
   const gl = canvas.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'low-power' });
   if (!gl) return null;
   let state = null, mesh = null, frame = 0, lost = false;
-  const view = { yaw: -0.75, pitch: 0.94, zoom: 1, tx: 0, ty: 0 };
-  const presets = { iso: [-0.75,0.94], front: [0,Math.PI/2], top: [0,0], side: [-Math.PI/2,Math.PI/2] };
+  const view = { yaw: isoYaw, pitch: 0.94, zoom: 1, tx: 0, ty: 0 };
+  const presets = { iso: [isoYaw,0.94], front: [0,Math.PI/2], top: [0,0], side: [-Math.PI/2,Math.PI/2] };
   function initialize() {
     const p = gl.createProgram();
     const vs = shader(gl, gl.VERTEX_SHADER, `
@@ -81,10 +81,10 @@ export function createRenderer(canvas) {
   initialize(); schedule();
   return {
     preset, zoom,
-    mesh(value) {
+    mesh(value,{ preserveView=false }={}) {
       mesh=value; delete canvas.dataset.rendered;
       if (!lost) gl.bufferData(gl.ARRAY_BUFFER,mesh.vertices,gl.STATIC_DRAW);
-      preset('iso');
+      if (preserveView) schedule(); else preset('iso');
     },
     orbit(dx,dy) { view.yaw += dx * .012; view.pitch = Math.max(-Math.PI, Math.min(Math.PI,view.pitch+dy*.012)); schedule(); },
     pan(dx,dy) { view.tx+=2*dx/canvas.clientWidth; view.ty-=2*dy/canvas.clientHeight; schedule(); },
