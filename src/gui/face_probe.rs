@@ -3,7 +3,10 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use cadrum::SurfaceKind;
 
-use super::*;
+use super::{
+    edge_probe::{EdgeDetails, EdgeProbe, MAX_TRIANGLES},
+    *,
+};
 
 pub(super) struct PartMesh {
     pub(super) stats: ModelStats,
@@ -35,10 +38,18 @@ pub(super) struct FaceProbe {
     by_triangle: Vec<u32>,
     selected: Option<(u32, FaceDetails)>,
     pub(super) presented: bool,
+    pub(super) edges: Option<EdgeProbe>,
+    edge_mode: bool,
+    edge_selected: Option<EdgeDetails>,
 }
 
 impl FaceProbe {
-    pub(super) fn new(solid: &Solid, face_ids: Vec<u64>, triangles: usize) -> Option<Self> {
+    pub(super) fn new(
+        solid: &Solid,
+        face_ids: Vec<u64>,
+        triangles: usize,
+        straight: bool,
+    ) -> Option<Self> {
         if triangles == 0 || face_ids.len() != triangles {
             return None;
         }
@@ -63,9 +74,17 @@ impl FaceProbe {
             .into_iter()
             .map(|id| ids.get(&id).copied().unwrap_or(u32::MAX))
             .collect();
+        let edges = if straight && triangles <= MAX_TRIANGLES {
+            EdgeProbe::new(&snapshot, &ids)
+        } else {
+            None
+        };
         Some(Self {
             snapshot,
             picks,
+            edges,
+            edge_mode: false,
+            edge_selected: None,
             by_triangle,
             selected: None,
             presented: false,
@@ -74,7 +93,7 @@ impl FaceProbe {
 
     pub(super) fn invalidate(&mut self) {
         self.presented = false;
-        self.selected = None;
+        self.clear_selection();
     }
 
     pub(super) fn slot_at(&self, triangle: usize) -> Option<u32> {
@@ -111,6 +130,27 @@ impl FaceProbe {
 
     pub(super) fn clear_selection(&mut self) {
         self.selected = None;
+        self.edge_selected = None;
+    }
+
+    pub(super) fn edge_mode(&self) -> bool {
+        self.edge_mode
+    }
+
+    pub(super) fn set_edge_mode(&mut self, enabled: bool) {
+        self.edge_mode = enabled && self.edges.is_some();
+        self.clear_selection();
+    }
+
+    pub(super) fn select_edge(&mut self, details: Option<EdgeDetails>) {
+        self.clear_selection();
+        if self.presented && self.edge_mode {
+            self.edge_selected = details;
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> &crate::topology::TopologySnapshot {
+        &self.snapshot
     }
 
     fn details(&self) -> Option<FaceDetails> {
@@ -137,6 +177,9 @@ impl QcApp {
 
     pub(super) fn invalidate_face_probe(&mut self) {
         if let Some(probe) = &mut self.face_probe {
+            if probe.edge_mode() {
+                self.studio.picked_point = None;
+            }
             probe.invalidate();
         }
     }
@@ -150,5 +193,19 @@ impl QcApp {
             return None;
         }
         self.face_probe.as_ref()?.details()
+    }
+
+    pub(super) fn fresh_edge_details(&self) -> Option<EdgeDetails> {
+        if !self.face_probe_enabled()
+            || self.dirty
+            || self.frame_camera != Some(self.camera)
+            || !self.studio.body_selected
+        {
+            return None;
+        }
+        let probe = self.face_probe.as_ref()?;
+        (probe.presented && probe.edge_mode)
+            .then_some(probe.edge_selected)
+            .flatten()
     }
 }

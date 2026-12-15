@@ -839,8 +839,30 @@ impl QcApp {
             studio_property(ui, "Высота Z", format!("{z:.2} мм"), c);
             studio_property(ui, "Объём", format!("{:.3} мм³", stats.volume), c);
             studio_property(ui, "Граней", stats.faces.to_string(), c);
+            if self.face_probe_enabled()
+                && let Some(probe) = self.face_probe.as_mut().filter(|p| p.edges.is_some())
+            {
+                let mut edge_mode = probe.edge_mode();
+                if ui.checkbox(&mut edge_mode, "Осмотр рёбер").changed() {
+                    probe.set_edge_mode(edge_mode);
+                    self.studio.picked_point = None;
+                }
+                if edge_mode {
+                    ui.weak("Щёлкните рядом с видимым прямым ребром.");
+                }
+            }
             if let Some([x, y, z]) = self.studio.picked_point {
-                studio_property(ui, "Точка сетки ≈", format!("{x:.2}, {y:.2}, {z:.2}"), c);
+                studio_property(
+                    ui,
+                    "Точка попадания ≈",
+                    format!("{x:.2}, {y:.2}, {z:.2}"),
+                    c,
+                );
+            }
+            if let Some(edge) = self.fresh_edge_details() {
+                ui.separator();
+                ui.label("Прямое ребро OCCT");
+                studio_property(ui, "Длина ребра", format!("{:.3} мм", edge.length), c);
             }
             if let Some(face) = self.fresh_face_details() {
                 ui.separator();
