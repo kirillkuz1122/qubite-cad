@@ -107,6 +107,7 @@ pub const EXAMPLE_PARTS: &[&str] = &[
     "rounded_plate",
     "rounded_block",
     "flange_rounded",
+    "circular-flange",
 ];
 
 /// Таблица крепежа для мастера отверстий: имя и диаметр сквозного отверстия
@@ -234,6 +235,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand::OpenExample("rounded_plate"),
     PaletteCommand::OpenExample("rounded_block"),
     PaletteCommand::OpenExample("flange_rounded"),
+    PaletteCommand::OpenExample("circular-flange"),
     PaletteCommand::About,
 ];
 
@@ -1385,6 +1387,42 @@ impl QcApp {
             ));
         }
         Ok(())
+    }
+
+    /// Повторяет выбранную фичу четырьмя вхождениями вокруг оси Z.
+    /// Пользователь может изменить ось, охват и центр в редакторе параметров.
+    pub fn add_selected_circular_pattern(&mut self) -> Result<(), CadError> {
+        let source_id = self.part.as_ref().and_then(|part| {
+            let index = self.editor.selected?;
+            if index >= part.built_count() {
+                return None;
+            }
+            let source = part.features.get(index)?;
+            (source.enabled && source.kind.can_be_circular_pattern_source()).then_some(source.id)
+        });
+        let Some(source_id) = source_id else {
+            return self.fail(CadError::InvalidParameter(
+                "выберите активный инструмент, например отверстие".to_string(),
+            ));
+        };
+        let Some(solid) = self.solid() else {
+            return self.fail(CadError::InvalidParameter(
+                "постройте деталь перед круговым массивом".to_string(),
+            ));
+        };
+        let [min, max] = solid.bounding_box();
+        let at = (min * 0.5 + max * 0.5).to_array();
+        self.append_body_feature(
+            FeatureKind::CircularPattern {
+                source_id,
+                axis: crate::part::Axis::Z,
+                at,
+                angle_deg: 360.0,
+                count: 4,
+            },
+            "Круговой массив",
+            "круговой массив",
+        )
     }
 
     /// Добавляет фичу-операцию над всем телом (`fillet_all` / `chamfer_all`)
@@ -4172,6 +4210,9 @@ impl QcApp {
                     "Скругление всех рёбер",
                     "скругление всех рёбер",
                 );
+            }
+            PanelAction::AddCircularPattern => {
+                let _ = self.add_selected_circular_pattern();
             }
             PanelAction::AddChamferAll => {
                 let _ = self.append_body_feature(

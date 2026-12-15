@@ -563,6 +563,7 @@ fn start_screen_examples_and_new_part() {
             "rounded_plate",
             "rounded_block",
             "flange_rounded",
+            "circular-flange",
         ]
     );
     // Стартовый экран рисуется без паники на headless-контексте.

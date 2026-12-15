@@ -2481,3 +2481,46 @@ fn mcp_apply_edits_supports_all_operations() {
     client.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mcp_adds_checked_circular_pattern_with_stable_source_id() {
+    let root = scratch_dir("circular-pattern");
+    let mut client = Client::spawn(&root);
+    let created = client.call("new_part", json!({ "name": "flange" }));
+    let part_id = structured(&created)["part_id"].as_str().unwrap();
+    let base = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "cylinder", "radius": 24, "height": 5 }
+        }),
+    );
+    assert_eq!(base["isError"], false, "{base}");
+    let hole = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "hole", "radius": 2.2, "at": [16,0,5] }
+        }),
+    );
+    assert_eq!(hole["isError"], false, "{hole}");
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    let source_id = structured(&listed)["features"][1]["id"].as_u64().unwrap();
+    let pattern = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "circular_pattern", "source_id": source_id, "count": 4 }
+        }),
+    );
+    assert_eq!(pattern["isError"], false, "{pattern}");
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(evaluated["isError"], false, "{evaluated}");
+    let volume = structured(&evaluated)["geometry"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+    let expected = std::f64::consts::PI * 5.0 * (24.0_f64.powi(2) - 4.0 * 2.2_f64.powi(2));
+    assert!((volume - expected).abs() < 1e-5, "{volume} != {expected}");
+    client.shutdown();
+    std::fs::remove_dir_all(&root).unwrap();
+}
