@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use qubite_cad::command_catalog::{CommandId, catalog};
 use qubite_cad::error::CadError;
 use qubite_cad::part::{eval_timing, reset_eval_timing};
 
@@ -161,6 +162,11 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Диагностика и безопасная починка part.json (id, rollback, schema, выражения, step.path).
     Repair(RepairArgs),
+    /// Показать стабильные команды моделирования и их привязки.
+    Catalog {
+        /// Необязательный ID команды, например solid.extrude.
+        id: Option<String>,
+    },
 }
 
 /// Точка входа бинаря: разбор аргументов, выполнение команды, код возврата.
@@ -205,6 +211,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::Diff(_)) => "diff",
         Some(Command::Doctor(_)) => "doctor",
         Some(Command::Repair(_)) => "repair",
+        Some(Command::Catalog { .. }) => "catalog",
     }
 }
 
@@ -244,6 +251,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Diff(args)) => commands::diff::run(cli, args),
         Some(Command::Doctor(args)) => commands::doctor::run(cli, args),
         Some(Command::Repair(args)) => commands::repair::run(cli, args),
+        Some(Command::Catalog { id }) => run_catalog(cli, id.as_deref()),
         None => commands::demo::run(cli, &DemoArgs::default()),
     };
     if cli.verbose {
@@ -259,4 +267,20 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         }
     }
     result
+}
+
+fn run_catalog(cli: &Cli, raw: Option<&str>) -> Result<ExitCode, CadError> {
+    let id = raw
+        .map(str::parse::<CommandId>)
+        .transpose()
+        .map_err(|error| CadError::InvalidParameter(error.to_string()))?;
+    let result = catalog(id);
+    if cli.json {
+        println!("{}", serde_json::to_string(&result)?);
+    } else if !cli.quiet {
+        for cmd in result.commands {
+            println!("{}\t{}", cmd.id, cmd.title);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }

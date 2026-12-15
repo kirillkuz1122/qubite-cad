@@ -80,7 +80,7 @@ jobs:
         run: cargo clippy --locked --features mcp --all-targets -- -D warnings
 
       - name: Test qc-mcp
-        run: cargo test --locked --features mcp --test mcp -- --nocapture
+        run: cargo test --locked --features mcp --test mcp --test command_catalog -- --nocapture
 
       - name: Smoke — dump-tools
         run: |
