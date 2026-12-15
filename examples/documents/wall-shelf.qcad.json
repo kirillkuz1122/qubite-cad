@@ -1,0 +1,58 @@
+{
+  "format": "qubite-cad-document",
+  "schema_version": 1,
+  "name": "Полка с двумя опорами",
+  "units": "mm",
+  "root": 1,
+  "next_component_id": 4,
+  "next_instance_id": 4,
+  "parameters": {
+    "shelf_width": 160,
+    "support_width": 18
+  },
+  "components": [
+    {
+      "id": 1,
+      "name": "Сборка полки",
+      "body": {
+        "kind": "assembly",
+        "instances": [
+          {"id": 1, "name": "Полка", "component": 2},
+          {"id": 2, "name": "Левая опора", "component": 3,
+           "pose": {"translation_mm": [-55, 0, -18], "rotation_xyzw": [0, 0, 0, 1]}},
+          {"id": 3, "name": "Правая опора", "component": 3,
+           "pose": {"translation_mm": [55, 0, -18], "rotation_xyzw": [0, 0, 0, 1]}}
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "name": "Полка",
+      "body": {
+        "kind": "part",
+        "parameter_bindings": {"width": "shelf_width"},
+        "part": {
+          "schema_version": 2, "name": "Полка", "units": "mm",
+          "parameters": {"width": 120},
+          "features": [{"id": 1, "type": "box", "size": ["width", 60, 6]}]
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Опора",
+      "body": {
+        "kind": "part",
+        "parameter_bindings": {"width": "support_width"},
+        "part": {
+          "schema_version": 2, "name": "Опора", "units": "mm",
+          "parameters": {"width": 14},
+          "features": [
+            {"id": 1, "type": "box", "size": ["width", 35, 30]},
+            {"id": 2, "type": "hole", "radius": 2, "at": [0, 8, 15]}
+          ]
+        }
+      }
+    }
+  ]
+}
