@@ -277,6 +277,12 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
+#[cfg(feature = "gui")]
+pub(crate) struct MeshProvenance {
+    pub(crate) face_ids: Vec<u64>,
+    pub(crate) small_mesh_world_vertices: Option<Vec<cadrum::DVec3>>,
+}
+
 impl MeshData {
     /// Тесселирует тело в треугольники.
     ///
@@ -293,15 +299,31 @@ impl MeshData {
     /// - [`CadError::Viewport`] — тесселяция упала, дала пустую сетку или
     ///   координаты не влезают в `f32`.
     pub fn from_solid(solid: &Solid, tolerance: f64) -> Result<Self, CadError> {
-        Self::from_solid_with_face_ids(solid, tolerance).map(|(mesh, _)| mesh)
+        Self::tessellate(solid, tolerance, |_| ()).map(|(mesh, ())| mesh)
     }
 
-    /// Keep cadrum's original triangle provenance beside this unchanged mesh.
-    /// The IDs are transient and must not be used outside this tessellation.
-    pub(crate) fn from_solid_with_face_ids(
+    /// Retain the pointer tags for the ordinary face picker and the original
+    /// f64 coordinates only for a potential twelve-triangle located prism.
+    /// Both come from the same kernel mesh as the rendered f32 vertices.
+    #[cfg(feature = "gui")]
+    pub(crate) fn from_solid_with_provenance(
         solid: &Solid,
         tolerance: f64,
-    ) -> Result<(Self, Vec<u64>), CadError> {
+    ) -> Result<(Self, MeshProvenance), CadError> {
+        Self::tessellate(solid, tolerance, |mesh| {
+            let small = mesh.indices.len() == 36 && mesh.vertices.len() <= 24;
+            MeshProvenance {
+                face_ids: mesh.face_ids,
+                small_mesh_world_vertices: small.then_some(mesh.vertices),
+            }
+        })
+    }
+
+    fn tessellate<R>(
+        solid: &Solid,
+        tolerance: f64,
+        provenance: impl FnOnce(cadrum::Mesh) -> R,
+    ) -> Result<(Self, R), CadError> {
         if !tolerance.is_finite() || tolerance <= 0.0 {
             return Err(CadError::InvalidParameter(format!(
                 "tolerance: ожидается положительное конечное число, получено {tolerance}"
@@ -356,7 +378,7 @@ impl MeshData {
         // A bad normal falls back to mesh normals without changing triangle order.
         let normals: Vec<_> = mesh
             .normals
-            .into_iter()
+            .iter()
             .map(|n| [n.x as f32, n.y as f32, n.z as f32])
             .collect();
         let normals = if normals.len() == positions.len()
@@ -375,7 +397,7 @@ impl MeshData {
                 normals,
                 indices,
             },
-            mesh.face_ids,
+            provenance(mesh),
         ))
     }
 
