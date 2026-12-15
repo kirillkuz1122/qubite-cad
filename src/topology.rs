@@ -7,6 +7,8 @@
 use std::{error::Error, fmt, sync::Arc};
 
 use cadrum::{Edge, Face, Solid};
+/// Located occurrence prototype for one restricted rectangular extrusion.
+pub mod located_prism;
 
 /// One evaluated body and the scope in which its face and edge picks are valid.
 ///
