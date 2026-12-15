@@ -504,6 +504,7 @@ fn evaluate_manual_part_without_features() {
         name: "ручная".to_string(),
         units: "mm".to_string(),
         parameters: std::collections::BTreeMap::new(),
+        material: None,
         rollback: None,
         next_feature_id: 1,
         features: Vec::new(),
@@ -921,4 +922,43 @@ fn sketch_extrude_and_revolve_json_roundtrip() {
     assert!(encoded.contains("\"type\":\"sketch_extrude\""), "{encoded}");
     assert!(encoded.contains("\"type\":\"fixed_point\""), "{encoded}");
     assert!(encoded.contains("\"type\":\"revolve\""), "{encoded}");
+}
+
+#[test]
+fn json_roundtrip_preserves_material_and_unknown_fields() {
+    let json = r#"{
+        "schema_version": 1,
+        "name": "материальная",
+        "units": "mm",
+        "material": {"id": "petg", "density_g_cm3": 1.27, "price_per_kg_rub": 1400.0, "note": "keep me"},
+        "features": [
+            { "type": "box", "size": [10.0, 10.0, 10.0], "at": [0.0, 0.0, 0.0], "mode": "add" }
+        ]
+    }"#;
+
+    let part = Part::from_json(json).expect("part JSON with material must parse");
+    let material = part.material.as_ref().expect("material должен разобраться");
+    assert_eq!(material.id.as_deref(), Some("petg"));
+    assert_eq!(material.density_g_cm3, Some(1.27));
+    assert_eq!(material.price_per_kg_rub, Some(1400.0));
+    assert_eq!(
+        material.extra.get("note").and_then(Value::as_str),
+        Some("keep me")
+    );
+
+    let encoded = part.to_json().expect("to_json failed");
+    let value: Value = serde_json::from_str(&encoded).expect("valid JSON");
+    assert_eq!(
+        value["material"],
+        json!({
+            "id": "petg",
+            "density_g_cm3": 1.27,
+            "price_per_kg_rub": 1400.0,
+            "note": "keep me"
+        })
+    );
+
+    let decoded = Part::from_json(&encoded).expect("re-serialized JSON must parse");
+    assert_eq!(decoded, part);
+    assert_eq!(decoded.material, part.material);
 }

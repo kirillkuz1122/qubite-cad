@@ -564,3 +564,75 @@ fn diff_missing_file_is_io_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn material_survives_cli_feature_rename_and_csv() {
+    let dir = temp_dir("material");
+
+    // Копия flange.json с материалом petg: любая CLI-мутация сохраняет material.
+    let flange_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/parts/flange.json");
+    let flange = fs::read_to_string(&flange_path).expect("прочитать flange.json");
+    let mut value: Value = serde_json::from_str(&flange).expect("flange.json — валидный JSON");
+    value["material"] = serde_json::json!({"id": "petg"});
+    let mat_part = write_part(&dir, "mat.json", &value.to_string());
+
+    let output = run(&[
+        "feature",
+        "rename",
+        as_arg(&mat_part),
+        "--id",
+        "1",
+        "--name",
+        "Фланец",
+    ]);
+    assert_exit(&output, 0);
+    let saved: Value =
+        serde_json::from_str(&fs::read_to_string(&mat_part).expect("прочитать mat.json"))
+            .expect("mat.json после rename — JSON");
+    assert_eq!(
+        saved["material"],
+        serde_json::json!({"id": "petg"}),
+        "material потерян после qc feature rename"
+    );
+    assert_eq!(saved["features"][0]["name"], "Фланец");
+
+    // qc csv наследует материал базовой детали в каждый выходной part.json.
+    let base = write_part(
+        &dir,
+        "base.json",
+        r#"{
+          "schema_version": 2,
+          "name": "base",
+          "units": "mm",
+          "material": {"id": "petg", "density_g_cm3": 1.27, "note": "keep"},
+          "parameters": {"width": 10},
+          "features": [
+            {"id": 1, "type": "box", "mode": "add", "size": ["width", 10, 10], "at": [0, 0, 0]}
+          ]
+        }"#,
+    );
+    let csv = dir.join("params.csv");
+    fs::write(&csv, "width,name\n10,small\n").expect("записать CSV");
+    let out_dir = dir.join("out");
+    let output = run(&["csv", as_arg(&base), as_arg(&csv), "-o", as_arg(&out_dir)]);
+    assert_exit(&output, 0);
+
+    let generated_path = out_dir.join("small.json");
+    let generated: Value =
+        serde_json::from_str(&fs::read_to_string(&generated_path).expect("прочитать small.json"))
+            .expect("small.json — JSON");
+    assert_eq!(
+        generated["material"],
+        serde_json::json!({"id": "petg", "density_g_cm3": 1.27, "note": "keep"}),
+        "material потерян в qc csv"
+    );
+
+    // Материал из сохранённой детали доходит до qc measure.
+    let output = run(&["measure", as_arg(&generated_path), "--json"]);
+    assert_exit(&output, 0);
+    let measured = stdout_json(&output);
+    assert_eq!(measured["material"]["id"], "petg");
+    assert_close(measured["density_g_cm3"].as_f64().unwrap(), 1.27, 1e-9);
+
+    let _ = fs::remove_dir_all(&dir);
+}

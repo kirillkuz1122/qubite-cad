@@ -1571,3 +1571,82 @@ fn mcp_text_and_rib_scenario() {
     client.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mcp_update_feature_check_ignores_features_after_rollback_and_freeze_bumps_revision() {
+    let root = scratch_dir("rollback-update");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call("new_part", json!({ "name": "rollback_update" }));
+    assert_eq!(created["isError"], false, "new_part: {created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [20, 20, 20], "at": [0, 0, 0] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "add box: {added}");
+
+    // Сломанная фича №2: за маркером rollback она не должна мешать правке №0.
+    let broken = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "fillet_all", "radius": 100 },
+            "check": false,
+        }),
+    );
+    assert_eq!(broken["isError"], false, "add broken fillet: {broken}");
+    let revision_before_freeze = structured(&broken)["revision"]
+        .as_u64()
+        .expect("revision после add_feature");
+
+    let frozen = client.call(
+        "freeze_feature",
+        json!({ "part_id": part_id, "through": 1 }),
+    );
+    assert_eq!(frozen["isError"], false, "freeze_feature: {frozen}");
+    let frozen_sc = structured(&frozen);
+    let revision_after_freeze = frozen_sc["revision"]
+        .as_u64()
+        .expect("revision после freeze_feature");
+    assert!(
+        revision_after_freeze > revision_before_freeze,
+        "freeze_feature должен увеличивать revision: {revision_before_freeze} -> {revision_after_freeze}"
+    );
+    assert_eq!(frozen_sc["active_features"], 1);
+
+    let updated = client.call(
+        "update_feature",
+        json!({
+            "part_id": part_id,
+            "index": 0,
+            "patch": { "size": [21, 20, 20] },
+            "check": true,
+        }),
+    );
+    assert_eq!(
+        updated["isError"], false,
+        "update_feature активной фичи не должен строить фичу за rollback: {updated}"
+    );
+    let updated_sc = structured(&updated);
+    assert_eq!(updated_sc["feature"]["size"][0], 21.0);
+    assert!(
+        (volume_of(&updated) - 8400.0).abs() < 1e-3,
+        "объём 21×20×20: {}",
+        volume_of(&updated)
+    );
+    assert!(
+        updated_sc["revision"].as_u64().unwrap_or(0) > revision_after_freeze,
+        "revision не вырос после update_feature: {updated}"
+    );
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

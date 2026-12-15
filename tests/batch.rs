@@ -438,3 +438,39 @@ fn csv_input_structure_errors_exit_2() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn batch_skips_autosave_json_and_symlink_dirs() {
+    let dir = temp_dir("autosave");
+    write_file(&dir.join("cube.json"), CUBE);
+    write_file(&dir.join("cube.autosave.json"), CUBE);
+
+    let output = run(&["batch", as_arg(&dir), "--json"]);
+    assert_exit(&output, 0);
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("JSON-массив");
+    assert_eq!(
+        rows.len(),
+        1,
+        "autosave не должна считаться деталью: {rows:?}"
+    );
+    assert_eq!(rows[0]["name"], "cube");
+    assert_eq!(rows[0]["status"], "ok");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).expect("создать подкаталог");
+        symlink(&dir, sub.join("loop")).expect("создать симлинк на родителя");
+        let output = run(&["batch", as_arg(&dir), "--json"]);
+        assert_exit(&output, 0);
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("JSON-массив");
+        assert_eq!(
+            rows.len(),
+            1,
+            "симлинк-каталог не должен обходиться: {rows:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

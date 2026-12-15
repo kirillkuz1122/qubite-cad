@@ -4,6 +4,9 @@
 //! Цены — **справочные**, ориентировочные: они зависят от поставщика и
 //! региона, поэтому в выводе всегда помечаются как оценка.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::CadError;
@@ -19,6 +22,34 @@ pub struct Material {
     pub density_g_cm3: f64,
     /// Справочная цена, ₽/кг.
     pub price_per_kg_rub: f64,
+}
+
+/// Блок `material` из `part.json`.
+///
+/// Поля необязательны: поддерживаются `id`, явные переопределения
+/// `density_g_cm3`/`price_per_kg_rub` и любые неизвестные ключи (сохраняются
+/// как есть, чтобы не терять данные при перезаписи файла).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PartMaterial {
+    /// Идентификатор материала из [`MATERIALS`] (`pla`, `petg`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Плотность, г/см³ (переопределяет таблицу).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_g_cm3: Option<f64>,
+    /// Справочная цена, ₽/кг (переопределяет таблицу).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_kg_rub: Option<f64>,
+    /// Неизвестные поля блока, сохраняются без изменений.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl PartMaterial {
+    /// JSON-значение блока `material` для `materials::resolve`.
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
 }
 
 /// Материал по умолчанию, если в `part.json` материал не задан.

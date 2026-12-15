@@ -710,6 +710,7 @@ fn make_part(base: &Part, features: Vec<Feature>, rollback: Option<usize>) -> Pa
         name: base.name.clone(),
         units: base.units.clone(),
         parameters: base.parameters.clone(),
+        material: base.material.clone(),
         rollback,
         next_feature_id: base.next_feature_id,
         features,
@@ -849,6 +850,7 @@ fn tool_new_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
         name: name.to_string(),
         units: UNITS_MM.to_string(),
         parameters: std::collections::BTreeMap::new(),
+        material: None,
         rollback: None,
         next_feature_id: 0,
         features: Vec::new(),
@@ -1039,6 +1041,7 @@ fn tool_import_step(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         name: name.clone(),
         units: UNITS_MM.to_string(),
         parameters: std::collections::BTreeMap::new(),
+        material: None,
         rollback: None,
         next_feature_id: 2,
         features: vec![Feature::with_kind(
@@ -1122,6 +1125,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         name: base_part.name.clone(),
         units: base_part.units.clone(),
         parameters: base_part.parameters.clone(),
+        material: base_part.material.clone(),
         rollback: None,
         next_feature_id: new_id + 1,
         features: candidate_features,
@@ -1142,6 +1146,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
             name: candidate.name.clone(),
             units: candidate.units.clone(),
             parameters: candidate.parameters.clone(),
+            material: candidate.material.clone(),
             rollback: None,
             next_feature_id: candidate.next_feature_id,
             features: candidate.features[..check_count].to_vec(),
@@ -1285,12 +1290,9 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
 
     let len = base_features.len();
     let rollback = normalize_rollback(rollback_cur, len);
-    let check_count = match rollback {
-        Some(active) if index >= active => active,
-        Some(active) => active + 1,
-        None => len,
-    }
-    .min(len);
+    // Обновление не меняет число фич, поэтому проверяем ровно активный
+    // префикс: фичи за маркером rollback не должны ломать правку.
+    let check_count = rollback.unwrap_or(len).min(len);
 
     let mut features = base_features;
     features[index] = new_feature.clone();
@@ -1558,8 +1560,7 @@ fn tool_freeze_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
 
     let doc = server.store.get_mut(&part_id)?;
     doc.part.rollback = rollback;
-    doc.last_error = None;
-    doc.dirty = true;
+    doc.mark_dirty();
     let revision = doc.revision;
     if let Some(solid) = solid
         && count == doc.active_count()

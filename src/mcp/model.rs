@@ -1781,6 +1781,7 @@ impl PartDoc {
             name: self.part.name.clone(),
             units: self.part.units.clone(),
             parameters: self.part.parameters.clone(),
+            material: self.part.material.clone(),
             rollback: None,
             next_feature_id: self.part.next_feature_id,
             features: self.part.features.iter().take(count).cloned().collect(),

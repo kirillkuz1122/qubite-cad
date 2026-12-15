@@ -312,3 +312,75 @@ fn qc_import_creates_part_json_and_copies_step() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn qc_import_refuses_different_step_overwrite_and_allows_identical() {
+    let _guard = step_lock();
+    let root = temp_dir("overwrite");
+    let src_a = root.join("a");
+    let src_b = root.join("b");
+    let src_c = root.join("c");
+    for dir in [&src_a, &src_b, &src_c] {
+        fs::create_dir_all(dir).expect("создать каталог исходников");
+    }
+    // a/part.stp и c/part.stp — одинаковый куб; b/part.stp — другой куб.
+    let step_a = cube_step(&src_a, "part.stp");
+    fs::copy(&step_a, src_c.join("part.stp")).expect("скопировать STEP");
+    let small = Solid::cube(DVec3::new(-5.0, -5.0, -5.0), DVec3::new(5.0, 5.0, 5.0));
+    export_step(&small, &src_b.join("part.stp")).expect("экспортировать другой STEP");
+
+    let first = Command::new(BIN)
+        .current_dir(&root)
+        .args(["import", "a/part.stp", "-o", "out/part.json"])
+        .output()
+        .expect("запустить qc import");
+    assert!(
+        first.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let dest = root.join("out").join("part.stp");
+    let original = fs::read(&dest).expect("прочитать скопированный STEP");
+
+    // Другой part.stp с тем же именем: ошибка, существующий файл не тронут.
+    let different = Command::new(BIN)
+        .current_dir(&root)
+        .args(["import", "b/part.stp", "-o", "out/part.json"])
+        .output()
+        .expect("запустить qc import");
+    assert!(
+        !different.status.success(),
+        "импорт другого STEP не должен молча перезаписывать файл: stdout {}",
+        String::from_utf8_lossy(&different.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&different.stderr);
+    assert!(stderr.contains("уже существует"), "{stderr}");
+    assert!(
+        stderr.contains("--name") || stderr.contains("каталог"),
+        "нет подсказки в ошибке: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&dest).expect("прочитать STEP после ошибки"),
+        original,
+        "существующий STEP изменён после ошибки импорта"
+    );
+
+    // Одинаковое содержимое: импорт разрешён.
+    let same = Command::new(BIN)
+        .current_dir(&root)
+        .args(["import", "c/part.stp", "-o", "out/part.json"])
+        .output()
+        .expect("запустить qc import");
+    assert!(
+        same.status.success(),
+        "импорт с тем же содержимым STEP должен проходить: stdout {}\nstderr {}",
+        String::from_utf8_lossy(&same.stdout),
+        String::from_utf8_lossy(&same.stderr)
+    );
+    assert_eq!(
+        fs::read(&dest).expect("прочитать STEP после успешного импорта"),
+        original
+    );
+    let _ = fs::remove_dir_all(&root);
+}

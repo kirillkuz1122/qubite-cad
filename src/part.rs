@@ -69,6 +69,7 @@ use crate::shell;
 use crate::sketch::{Constraint, Sketch};
 
 pub use crate::expr::ParamValue;
+pub use crate::materials::PartMaterial;
 
 /// Допуск булевых операций при вычислении детали.
 ///
@@ -1471,6 +1472,9 @@ pub struct Part {
     /// Именованные параметры: число или строка-выражение.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, ParamValue>,
+    /// Блок `material` из `part.json` (сохраняется при любом сохранении).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<PartMaterial>,
     /// Сколько первых фич строить: `0..=len`; `None` — вся история.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback: Option<usize>,
@@ -1495,6 +1499,7 @@ impl PartialEq for Part {
             && self.name == other.name
             && self.units == other.units
             && self.parameters == other.parameters
+            && self.material == other.material
             && self.rollback == other.rollback
             && self.next_feature_id == other.next_feature_id
             && self.features == other.features

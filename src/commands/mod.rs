@@ -13,7 +13,7 @@ use qubite_cad::Solid;
 use qubite_cad::atomic;
 use qubite_cad::error::CadError;
 use qubite_cad::history::{self, HistoryCommand};
-use qubite_cad::part::{EvalReport, FeatureStatus, Part};
+use qubite_cad::part::{EvalReport, FeatureStatus, Part, PartMaterial};
 
 use crate::cli::Cli;
 
@@ -65,18 +65,18 @@ fn read_part(path: &Path) -> Result<Part, CadError> {
     Part::from_file(path)
 }
 
-/// Читает деталь вместе с сырым материалом и байтами файла (для SHA-256).
+/// Читает деталь вместе с материалом и байтами файла (для SHA-256).
 ///
-/// `material` не входит в [`Part`], поэтому берётся из исходного JSON;
-/// `bytes` нужны для хеша в `qc report`.
+/// `material` берётся из типизированного поля [`Part`]; `bytes` нужны для
+/// хеша в `qc report`.
 fn read_part_with_material(path: &Path) -> Result<(Part, Option<Value>, Vec<u8>), CadError> {
     let bytes = fs::read(path).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let part = Part::from_file(path)?;
-    let raw: Value = serde_json::from_slice(&bytes)?;
-    Ok((part, raw.get("material").cloned(), bytes))
+    let material = part.material.as_ref().map(PartMaterial::to_value);
+    Ok((part, material, bytes))
 }
 
 /// Путь вывода по умолчанию: имя входного файла с расширением формата.

@@ -86,6 +86,24 @@ pub fn run(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, CadError> {
                 .unwrap_or(false));
     let copied = if already_there {
         false
+    } else if dest.exists() {
+        let existing = fs::read(&dest).map_err(|source| CadError::Io {
+            path: dest.clone(),
+            source,
+        })?;
+        let incoming = fs::read(&input_abs).map_err(|source| CadError::Io {
+            path: args.input.clone(),
+            source,
+        })?;
+        if existing != incoming {
+            return Err(CadError::InvalidParameter(format!(
+                "{} уже существует и отличается от {}: переименуйте входной файл, укажите --name или другой каталог (-o)",
+                dest.display(),
+                args.input.display()
+            )));
+        }
+        // Содержимое совпадает — оставляем существующий файл как есть.
+        false
     } else {
         fs::copy(&input_abs, &dest).map_err(|source| CadError::Io {
             path: dest.clone(),
@@ -118,6 +136,7 @@ pub fn run(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, CadError> {
         name,
         units: UNITS_MM.to_string(),
         parameters: BTreeMap::new(),
+        material: None,
         rollback: None,
         next_feature_id: 2,
         features: vec![Feature {

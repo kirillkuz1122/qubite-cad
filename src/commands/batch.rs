@@ -152,7 +152,17 @@ pub fn run(cli: &Cli, args: &BatchArgs) -> Result<ExitCode, CadError> {
     })
 }
 
+/// Имя файла автосохранения GUI (`<stem>.autosave.json`).
+fn is_autosave_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".autosave.json"))
+}
+
 /// Рекурсивно собирает `*.json` из каталога в детерминированном порядке.
+///
+/// Автосохранения GUI (`*.autosave.json`) и симлинки пропускаются, чтобы не
+/// считать копии деталями и не зациклиться на ссылках.
 fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CadError> {
     let read_dir = fs::read_dir(dir).map_err(|source| CadError::Io {
         path: dir.to_path_buf(),
@@ -169,13 +179,17 @@ fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CadError
     entries.sort();
 
     for entry in entries {
-        let metadata = fs::metadata(&entry).map_err(|source| CadError::Io {
+        let metadata = fs::symlink_metadata(&entry).map_err(|source| CadError::Io {
             path: entry.clone(),
             source,
         })?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
         if metadata.is_dir() {
             collect_json_files(&entry, out)?;
         } else if metadata.is_file()
+            && !is_autosave_file(&entry)
             && entry
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
