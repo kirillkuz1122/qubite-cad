@@ -104,3 +104,16 @@
 .cad-inspector .cad-hole-toggle input{width:auto;min-height:auto;margin:0}
 .cad-hole-fields{margin:0 0 8px;min-inline-size:0;border:1px solid var(--cad-line);border-radius:6px;padding:8px}
 .cad-hole-fields p{color:var(--cad-error);margin:0}
+
+/* Qubite can reduce motion independently of OS preference. The canvas only
+   redraws on demand; this also keeps CSS additions from introducing motion. */
+[data-reduced-motion="true"] .cad-workbench *,
+[data-reduced-motion="true"] .cad-workbench *::before,
+[data-reduced-motion="true"] .cad-workbench *::after{
+  animation:none!important;transition:none!important;scroll-behavior:auto!important;
+}
+@media (prefers-reduced-motion: reduce){
+  .cad-workbench *,.cad-workbench *::before,.cad-workbench *::after{
+    animation:none!important;transition:none!important;scroll-behavior:auto!important;
+  }
+}
