@@ -27,6 +27,7 @@ pub mod gui;
 pub mod history;
 pub mod io;
 pub mod kernel;
+pub mod materials;
 pub mod part;
 pub mod shell;
 pub mod sketch;
