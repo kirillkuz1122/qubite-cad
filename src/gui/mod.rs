@@ -576,6 +576,8 @@ pub struct QcApp {
     part: Option<Part>,
     /// Текущий файл детали; `None` — деталь ещё не сохранялась в файл.
     part_path: Option<PathBuf>,
+    /// Точный снимок при открытии/сохранении: отличаем чужие правки от своих.
+    saved_source: Option<String>,
     /// Начало отсчёта времени автосохранения.
     clock_origin: Instant,
     /// Время последнего изменения детали, с.
@@ -605,6 +607,8 @@ pub struct QcApp {
     last_frame: Option<Duration>,
     path_input: String,
     save_path: String,
+    /// Черновик диалога не должен менять назначение Ctrl+S при отмене.
+    save_as_draft: String,
     step_path: String,
     stl_path: String,
     /// Выбор фичи и черновик её параметров.
@@ -718,6 +722,7 @@ impl QcApp {
         let mut app = Self {
             part: None,
             part_path: None,
+            saved_source: None,
             clock_origin: Instant::now(),
             last_change_time: 0.0,
             last_autosave_time: 0.0,
@@ -743,6 +748,7 @@ impl QcApp {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "part.json".to_string()),
+            save_as_draft: String::new(),
             step_path: "part.step".to_string(),
             stl_path: "part.stl".to_string(),
             editor: FeatureEditor::new(),
@@ -946,8 +952,8 @@ impl QcApp {
     /// камеру. При ошибке статус становится [`Status::Error`], а уже
     /// показанная деталь остаётся на экране.
     pub fn load_part(&mut self, path: &Path) -> Result<(), CadError> {
-        let part = match Part::from_file(path) {
-            Ok(part) => part,
+        let (part, source) = match Part::from_file_with_source(path) {
+            Ok(snapshot) => snapshot,
             Err(err) => {
                 self.status = Status::Error(err.to_string());
                 return Err(err);
@@ -956,6 +962,7 @@ impl QcApp {
         self.load_part_with(part)?;
         self.set_paths_for(path);
         self.part_path = Some(path.to_path_buf());
+        self.saved_source = Some(source);
         self.check_restore_for(path);
         self.remember_recent(path);
         Ok(())
@@ -977,18 +984,27 @@ impl QcApp {
         };
         self.load_part_with(part)?;
         self.part_path = None;
+        self.saved_source = None;
+        self.path_input.clear();
+        self.save_path = "part.json".to_string();
         Ok(())
     }
 
     /// Принимает уже разобранную деталь (из файла с `base_dir` или из строки).
     fn load_part_with(&mut self, part: Part) -> Result<(), CadError> {
         let report = part.evaluate_report();
-        self.part = Some(part);
-        self.sketch = None;
+        self.open_evaluated(part, report)
+    }
+
+    fn open_evaluated(&mut self, part: Part, report: EvalReport) -> Result<(), CadError> {
+        // apply_report обновляет UI только после успешной тесселяции.
+        // До этого сохраняем старую деталь и её редактор целиком.
+        let previous = self.part.replace(part);
         if let Err(err) = self.apply_report(report) {
-            self.status = Status::Error(err.to_string());
-            return Err(err);
+            self.part = previous;
+            return self.fail(err);
         }
+        self.sketch = None;
         if let Some(stats) = self.stats {
             self.camera.fit(stats.bbox);
         }
@@ -1144,7 +1160,7 @@ impl QcApp {
     /// [`CadError::InvalidParameter`], если деталь не загружена, иначе — ошибки
     /// [`crate::io::export_step`].
     pub fn export_step(&self, path: &Path) -> Result<(), CadError> {
-        io::export_step(self.require_solid()?, path)
+        io::export_step(self.solid_for_output(path)?, path)
     }
 
     /// Экспортирует текущее тело в бинарный STL с тем же допуском, что и
@@ -1154,7 +1170,7 @@ impl QcApp {
     /// [`CadError::InvalidParameter`], если деталь не загружена, иначе — ошибки
     /// [`crate::io::export_stl`].
     pub fn export_stl(&self, path: &Path) -> Result<(), CadError> {
-        let solid = self.require_solid()?;
+        let solid = self.solid_for_output(path)?;
         let tolerance = self
             .stats
             .map(|stats| stats.tolerance)
@@ -1162,7 +1178,21 @@ impl QcApp {
         io::export_stl(solid, path, tolerance)
     }
 
+    fn solid_for_output(&self, path: &Path) -> Result<&Solid, CadError> {
+        let solid = self.require_solid()?;
+        if let Some(part) = &self.part {
+            part.check_output_path(self.part_path.as_deref(), path)?;
+        }
+        Ok(solid)
+    }
+
     fn require_solid(&self) -> Result<&Solid, CadError> {
+        if let Some(index) = self.failed_at {
+            return Err(CadError::InvalidParameter(format!(
+                "ошибка в фиче {}: видна только часть модели. Исправьте или подавите фичу либо перенесите маркер отката",
+                index + 1
+            )));
+        }
         self.solid().ok_or_else(|| {
             CadError::InvalidParameter("нет загруженной детали — загрузите part.json".to_string())
         })
@@ -1440,7 +1470,13 @@ impl QcApp {
             .unwrap_or("imported")
             .to_string();
         let kind = FeatureKind::Step {
-            path: path.display().to_string(),
+            path: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    CadError::StepImport("имя файла STEP должно быть в UTF-8".to_string())
+                })?
+                .to_string(),
             at: [0.0; 3],
             scale: None,
             mode: Mode::Add,
@@ -1453,12 +1489,24 @@ impl QcApp {
         part.base_dir =
             Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
         let json_path = parent.join(format!("{name}.part.json"));
-        let step_path = path.display().to_string();
+        let step_path = parent
+            .join(format!("{name}.export.step"))
+            .display()
+            .to_string();
         let stl_path = parent.join(format!("{name}.stl")).display().to_string();
         let threemf_path = parent.join(format!("{name}.3mf")).display().to_string();
         let gcode_path = parent.join(format!("{name}.gcode")).display().to_string();
-        self.load_part_with(part)?;
+        let report = part.evaluate_report();
+        if report.solid.is_none() {
+            let message = match report.statuses.first() {
+                Some(FeatureStatus::Error { message }) => message.clone(),
+                _ => format!("не удалось построить тело из {}", path.display()),
+            };
+            return self.fail(CadError::StepImport(message));
+        }
+        self.open_evaluated(part, report)?;
         self.part_path = None;
+        self.saved_source = None;
         self.path_input = json_path.display().to_string();
         self.save_path = json_path.display().to_string();
         self.step_path = step_path;
@@ -1570,20 +1618,19 @@ impl QcApp {
     }
 
     /// Сохраняет текущую деталь в JSON (через [`Part::to_json`]).
-    /// Родительские директории создаются автоматически. Запись атомарная:
-    /// уникальный temp рядом с целью, `fsync` и `rename`.
+    /// Родительские директории создаются автоматически. Запись атомарная,
+    /// под общей с CLI/MCP блокировкой. Чужой файл и внешние правки
+    /// не перезаписываются: для «Сохранить как» нужно новое имя.
     ///
     /// # Errors
     /// [`CadError::InvalidParameter`], если деталь не загружена;
     /// [`CadError::Json`] — значения не сериализуются;
     /// [`CadError::Io`] — ошибка записи файла.
     pub fn save_part(&mut self, path: &Path) -> Result<(), CadError> {
-        let json = {
-            let part = self.part.as_ref().ok_or_else(|| {
-                CadError::InvalidParameter("нет загруженной детали — сохранять нечего".to_string())
-            })?;
-            part.to_json()?
-        };
+        let mut candidate = self.part.clone().ok_or_else(|| {
+            CadError::InvalidParameter("нет загруженной детали — сохранять нечего".to_string())
+        })?;
+        candidate.check_output_path(None, path)?;
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -1593,13 +1640,77 @@ impl QcApp {
                 source,
             })?;
         }
-        atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
+        let _lock = atomic::PartLock::acquire(path)?;
+        let current = self
+            .part_path
+            .as_deref()
+            .is_some_and(|old| atomic::same_path(old, path));
+        if current {
+            if self.pending_restore.is_some() {
+                return Err(CadError::InvalidParameter(
+                    "найдено более новое автосохранение. Выберите «Сохранить как» с новым именем либо сначала решите, что делать с резервной копией".to_string(),
+                ));
+            }
+            let unchanged = match fs::read(path) {
+                Ok(bytes) => {
+                    self.saved_source.as_deref().map(str::as_bytes) == Some(bytes.as_slice())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(source) => {
+                    return Err(CadError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            };
+            if !unchanged {
+                return Err(CadError::InvalidParameter(format!(
+                    "файл {} изменён или удалён вне редактора. Выберите «Сохранить как» с новым именем либо перечитайте файл",
+                    path.display()
+                )));
+            }
+        } else if path.try_exists().map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })? {
+            return Err(CadError::InvalidParameter(format!(
+                "{} уже существует. Выберите другое имя в «Сохранить как»",
+                path.display()
+            )));
+        }
+        candidate.rebase_step_paths(path.parent().unwrap_or(Path::new(".")));
+        let json = candidate.to_json()?;
+        let write = if current {
+            atomic::write_bytes(path, json.as_bytes())
+        } else {
+            atomic::write_new_bytes(path, json.as_bytes())
+        };
+        write.map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        // Успешное сохранение делает автосохранение ненужным.
-        let _ = remove_autosave(&autosave_path_for(path));
+        // Удаляем только после успешной записи. Не трогаем чужой кэш
+        // несохранённой детали, если в этом окне не было автосохранений.
+        if current {
+            let _ = remove_autosave(&autosave_path_for(path));
+        } else if self.autosaved_seq > 0 {
+            let old = self.part_path.as_deref().unwrap_or(Path::new(""));
+            let backup = autosave_path_for(old);
+            if !atomic::same_path(&backup, path) {
+                let _ = remove_autosave(&backup);
+            }
+        }
+        self.pending_restore = None;
+        self.part = Some(candidate);
         self.part_path = Some(path.to_path_buf());
+        self.saved_source = Some(json);
+        if !current {
+            self.set_paths_for(path);
+            self.sync_editor_selection();
+        } else {
+            self.path_input = path.display().to_string();
+            self.save_path = path.display().to_string();
+        }
         self.unsaved = false;
         self.autosaved_seq = self.change_seq;
         self.last_autosave_time = self.now_secs();
@@ -1607,8 +1718,8 @@ impl QcApp {
         Ok(())
     }
 
-    /// Перечитывает деталь из файла в поле пути. При ошибке старое тело
-    /// остаётся на экране, статус — [`Status::Error`].
+    /// Перечитывает деталь из файла в поле пути с подтверждением
+    /// несохранённых правок. При ошибке остаётся прежняя деталь.
     ///
     /// # Errors
     /// [`CadError::InvalidParameter`], если путь пуст; иначе — ошибки
@@ -1620,7 +1731,7 @@ impl QcApp {
                 "путь к part.json пуст".to_string(),
             ));
         }
-        self.load_part(Path::new(&text))
+        self.request_open(Path::new(&text))
     }
 
     /// Вписывает деталь в кадр (то же, что клавиша F).
@@ -1673,27 +1784,17 @@ impl QcApp {
                 mode: Mode::Add,
             }],
         );
+        self.load_part_with(part)?;
         self.part_path = None;
-        self.pending_restore = None;
+        self.saved_source = None;
         self.path_input = "part.json".to_string();
         self.save_path = "part.json".to_string();
         self.step_path = "part.step".to_string();
         self.stl_path = "part.stl".to_string();
         self.threemf_path = "part.3mf".to_string();
         self.slice_output = "part.gcode".to_string();
-        let report = part.evaluate_report();
-        self.part = Some(part);
-        self.sketch = None;
         self.editor.selected = None;
-        if let Err(err) = self.apply_report(report) {
-            self.status = Status::Error(err.to_string());
-            return Err(err);
-        }
-        if let Some(stats) = self.stats {
-            self.camera.fit(stats.bbox);
-        }
-        self.undo_stack.clear();
-        self.reset_edit_baseline();
+        self.sync_editor_selection();
         self.mark_changed();
         self.status = Status::Ok(self.report_summary("Новая деталь"));
         Ok(())
@@ -2227,8 +2328,10 @@ impl QcApp {
             if let Some(decision) = self.unsaved_dialog_ui(ui.ctx()) {
                 let _ = self.confirm_unsaved(decision);
             }
-            if self.pending_unsaved.is_some() {
+            if self.pending_unsaved.is_none() {
                 ui.ctx().request_repaint();
+            } else if self.change_seq != self.autosaved_seq {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
             self.flush_close(ui.ctx());
             return;
@@ -2284,7 +2387,9 @@ impl QcApp {
                                 egui::Color32::from_rgb(255, 236, 179),
                                 egui::RichText::new(text).strong(),
                             );
-                            if ui.button("Восстановить").clicked() {
+                            if ui.add_enabled(!self.has_unsaved_changes(), egui::Button::new("Восстановить"))
+                                .on_disabled_hover_text("Есть новые правки. Сохраните копию и заново откройте исходный файл.")
+                                .clicked() {
                                 banner_action = PanelAction::RestoreAutosave;
                             }
                             if ui.button("Удалить").clicked() {
@@ -2372,7 +2477,7 @@ impl QcApp {
     fn main_menu(&mut self, ui: &mut egui::Ui) -> PanelAction {
         let mut action = PanelAction::None;
         let has_part = self.part.is_some();
-        let can_export = self.solid().is_some();
+        let can_export = self.failed_at.is_none() && self.solid().is_some();
         let can_slice = has_part
             && can_export
             && self.slice_rx.is_none()
@@ -2626,7 +2731,7 @@ impl QcApp {
     fn toolbar(&self, ui: &mut egui::Ui) -> PanelAction {
         let mut action = PanelAction::None;
         let has_part = self.part.is_some();
-        let can_export = self.solid().is_some();
+        let can_export = self.failed_at.is_none() && self.solid().is_some();
         let can_slice = has_part
             && can_export
             && self.slice_rx.is_none()
@@ -2959,14 +3064,14 @@ impl QcApp {
                     ui.set_min_width(420.0);
                     ui.label("Путь для сохранения part.json:");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.save_path)
+                        egui::TextEdit::singleline(&mut self.save_as_draft)
                             .desired_width(400.0)
                             .hint_text("part.json"),
                     );
                     let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Сохранить").clicked() || enter {
-                            action = PanelAction::Save;
+                            action = PanelAction::SaveAs;
                             close = true;
                         }
                         if ui.button("Отмена").clicked() {
@@ -3561,6 +3666,7 @@ impl QcApp {
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.set_min_width(540.0);
+                        let previous_settings = (self.plate_bed, self.plate_gap);
                         ui.horizontal(|ui| {
                             ui.label("Стол, мм:");
                             ui.label("X");
@@ -3584,6 +3690,9 @@ impl QcApp {
                                     .suffix(" мм"),
                             );
                         });
+                        if previous_settings != (self.plate_bed, self.plate_gap) {
+                            self.plate_settings_changed();
+                        }
                         ui.separator();
 
                         let rows: Vec<(String, [f64; 3], Option<Placement>)> = self
@@ -3974,40 +4083,20 @@ impl QcApp {
                 let path = PathBuf::from(self.path_input.trim());
                 let _ = self.request_open(&path);
             }
-            PanelAction::Save => {
-                let path = PathBuf::from(self.save_path.trim());
+            PanelAction::Save | PanelAction::SaveAs => {
+                let path = if action == PanelAction::SaveAs {
+                    PathBuf::from(self.save_as_draft.trim())
+                } else {
+                    self.part_path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(self.save_path.trim()))
+                };
                 if path.as_os_str().is_empty() {
                     self.status = Status::Error("путь сохранения part.json пуст".to_string());
                 } else {
-                    let previous_path = self.part_path.clone();
                     match self.save_part(&path) {
                         Ok(()) => {
                             let size = file_size(&path);
-                            // Автосохранение прежнего места (кэш несохранённой
-                            // детали или старый путь при «Сохранить как»)
-                            // больше не нужно.
-                            if previous_path.as_deref() != Some(path.as_path()) {
-                                match previous_path.as_deref() {
-                                    Some(previous) => {
-                                        let _ = remove_autosave(&autosave_path_for(previous));
-                                    }
-                                    None => {
-                                        let _ = remove_autosave(&autosave_path_for(Path::new("")));
-                                    }
-                                }
-                            }
-                            self.part_path = Some(path.clone());
-                            self.autosaved_seq = self.change_seq;
-                            self.last_autosave_time = self.now_secs();
-                            if self.pending_restore.as_ref().is_some_and(|banner| {
-                                banner.target_path.as_deref() == Some(path.as_path())
-                            }) {
-                                self.pending_restore = None;
-                            }
-                            // «Сохранить как» делает сохранённый файл текущим:
-                            // Reload после этого перечитывает именно его.
-                            self.path_input = path.display().to_string();
-                            self.save_path = path.display().to_string();
                             self.status = Status::Ok(format!(
                                 "part.json сохранён: {} — {size} байт",
                                 path.display()
@@ -4073,7 +4162,7 @@ impl QcApp {
                         .stats
                         .map_or(DEFAULT_TESSELLATION, |stats| stats.tolerance);
                     let outcome: Result<crate::threemf::ThreeMfStats, CadError> =
-                        match self.require_solid() {
+                        match self.solid_for_output(&path) {
                             Ok(solid) => crate::threemf::export_3mf(solid, &name, &path, tolerance),
                             Err(err) => Err(err),
                         };
@@ -4104,7 +4193,10 @@ impl QcApp {
                 let _ = self.request_new_part();
             }
             PanelAction::OpenDialog => self.dialog = Dialog::Open,
-            PanelAction::SaveAsDialog => self.dialog = Dialog::SaveAs,
+            PanelAction::SaveAsDialog => {
+                self.save_as_draft.clone_from(&self.save_path);
+                self.dialog = Dialog::SaveAs;
+            }
             PanelAction::ExportStepDialog => self.dialog = Dialog::ExportStep,
             PanelAction::ExportStlDialog => self.dialog = Dialog::ExportStl,
             PanelAction::Export3mfDialog => self.dialog = Dialog::Export3mf,
@@ -4160,7 +4252,7 @@ impl QcApp {
                 if path.as_os_str().is_empty() {
                     self.status = Status::Error("путь к STEP пуст".to_string());
                 } else {
-                    match self.import_step_file(&path) {
+                    match self.request_import_step(&path) {
                         Ok(()) => self.dialog = Dialog::None,
                         Err(err) => self.status = Status::Error(err.to_string()),
                     }
@@ -4347,6 +4439,7 @@ impl QcApp {
 
         let busy = self.slice_rx.is_some();
         let can_slice = self.part.is_some()
+            && self.failed_at.is_none()
             && self.solid().is_some()
             && !busy
             && !self.slice_output.trim().is_empty();
@@ -4414,10 +4507,7 @@ impl QcApp {
             self.slice_error = Some("деталь не загружена".to_string());
             return;
         };
-        if self.solid().is_none() {
-            self.slice_error = Some("нет построенного тела для нарезки".to_string());
-            return;
-        }
+
         let output_text = self.slice_output.trim().to_string();
         if output_text.is_empty() {
             self.slice_error = Some("укажите путь для G-code".to_string());
@@ -4435,10 +4525,10 @@ impl QcApp {
             ..Default::default()
         };
         // Preflight до запуска OrcaSlicer: сетка, стол и профили.
-        let preflight_result = match self.solid() {
-            Some(solid) => crate::preflight::preflight(&part, solid, &request),
-            None => {
-                self.slice_error = Some("нет построенного тела для нарезки".to_string());
+        let preflight_result = match self.solid_for_output(&output) {
+            Ok(solid) => crate::preflight::preflight(&part, solid, &request),
+            Err(err) => {
+                self.slice_error = Some(err.to_string());
                 return;
             }
         };

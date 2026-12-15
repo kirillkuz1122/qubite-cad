@@ -57,7 +57,12 @@ pub fn run(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, CadError> {
         .input
         .file_name()
         .ok_or_else(|| CadError::InvalidParameter("в пути STEP нет имени файла".to_string()))?;
-    let step_name = file_name.to_string_lossy().into_owned();
+    let step_name = file_name
+        .to_str()
+        .ok_or_else(|| {
+            CadError::InvalidParameter("имя файла STEP должно быть в UTF-8".to_string())
+        })?
+        .to_string();
     let out_path = args
         .out
         .clone()
@@ -66,52 +71,11 @@ pub fn run(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, CadError> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(out_dir).map_err(|source| CadError::Io {
-        path: out_dir.to_path_buf(),
-        source,
-    })?;
-    let out_dir_abs = fs::canonicalize(out_dir).map_err(|source| CadError::Io {
-        path: out_dir.to_path_buf(),
-        source,
-    })?;
-    let input_abs = fs::canonicalize(&args.input).map_err(|source| CadError::Io {
-        path: args.input.clone(),
-        source,
-    })?;
-    let dest = out_dir_abs.join(file_name);
-    let already_there = input_abs.parent() == Some(out_dir_abs.as_path())
-        || (dest.exists()
-            && fs::canonicalize(&dest)
-                .map(|path| path == input_abs)
-                .unwrap_or(false));
-    let copied = if already_there {
-        false
-    } else if dest.exists() {
-        let existing = fs::read(&dest).map_err(|source| CadError::Io {
-            path: dest.clone(),
-            source,
-        })?;
-        let incoming = fs::read(&input_abs).map_err(|source| CadError::Io {
-            path: args.input.clone(),
-            source,
-        })?;
-        if existing != incoming {
-            return Err(CadError::InvalidParameter(format!(
-                "{} уже существует и отличается от {}: переименуйте входной файл, укажите --name или другой каталог (-o)",
-                dest.display(),
-                args.input.display()
-            )));
-        }
-        // Содержимое совпадает — оставляем существующий файл как есть.
-        false
-    } else {
-        fs::copy(&input_abs, &dest).map_err(|source| CadError::Io {
-            path: dest.clone(),
-            source,
-        })?;
-        true
-    };
-
+    if atomic::same_path(&args.input, &out_path) || out_path.file_name() == Some(file_name) {
+        return Err(CadError::InvalidParameter(
+            "для JSON и исходного STEP нужны разные выходные файлы".to_string(),
+        ));
+    }
     let name = args
         .name
         .clone()
@@ -152,12 +116,61 @@ pub fn run(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, CadError> {
             },
         }],
         expression_sources: BTreeMap::new(),
-        base_dir: Some(out_dir_abs.clone()),
+        base_dir: args.input.parent().map(Path::to_path_buf),
     };
+    // Проверяем вход, пока в каталоге назначения ещё нет новых файлов.
     let solid = part.evaluate()?;
-
     let mut text = serde_json::to_string_pretty(&part.to_value()?)?;
     text.push('\n');
+
+    fs::create_dir_all(out_dir).map_err(|source| CadError::Io {
+        path: out_dir.to_path_buf(),
+        source,
+    })?;
+    let out_dir_abs = fs::canonicalize(out_dir).map_err(|source| CadError::Io {
+        path: out_dir.to_path_buf(),
+        source,
+    })?;
+    let input_abs = fs::canonicalize(&args.input).map_err(|source| CadError::Io {
+        path: args.input.clone(),
+        source,
+    })?;
+    let dest = out_dir_abs.join(file_name);
+    let _lock = atomic::PartLock::acquire(&out_path)?;
+    let already_there = atomic::same_path(&args.input, &dest);
+    let copied = if already_there {
+        false
+    } else if dest.exists() {
+        let existing = fs::read(&dest).map_err(|source| CadError::Io {
+            path: dest.clone(),
+            source,
+        })?;
+        let incoming = fs::read(&input_abs).map_err(|source| CadError::Io {
+            path: args.input.clone(),
+            source,
+        })?;
+        if existing != incoming {
+            return Err(CadError::InvalidParameter(format!(
+                "{} уже существует и отличается от {}: переименуйте входной файл или укажите другой каталог (-o)",
+                dest.display(),
+                args.input.display()
+            )));
+        }
+        // Содержимое совпадает — оставляем существующий файл как есть.
+        false
+    } else {
+        let copy = || -> std::io::Result<()> {
+            let tmp = atomic::TempFile::create(&dest)?;
+            fs::copy(&input_abs, tmp.path())?;
+            tmp.commit_new(&dest)
+        };
+        copy().map_err(|source| CadError::Io {
+            path: dest.clone(),
+            source,
+        })?;
+        true
+    };
+
     atomic::write_bytes(&out_path, text.as_bytes()).map_err(|source| CadError::Io {
         path: out_path.clone(),
         source,

@@ -41,6 +41,7 @@ pub(crate) enum PanelAction {
     None,
     Load,
     Save,
+    SaveAs,
     Reload,
     ResetCamera,
     Apply,

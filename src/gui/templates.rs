@@ -250,8 +250,8 @@ impl QcApp {
         dir
     }
 
-    /// Раскрывает шаблон в temp-каталог и открывает первую часть (body) как
-    /// текущую деталь. Возвращает пути всех созданных частей.
+    /// Раскрывает шаблон в temp-каталог и запрашивает открытие первой части
+    /// (после подтверждения несохранённых правок). Возвращает пути всех частей.
     ///
     /// # Errors
     /// Неизвестный шаблон, параметр вне диапазона или нестроящаяся часть —
@@ -273,7 +273,7 @@ impl QcApp {
     ) -> Result<Vec<PathBuf>, String> {
         let paths = self.expand_template_to_temp(id, params, variants)?;
         if let Some(first) = paths.first() {
-            self.load_part(first).map_err(|err| err.to_string())?;
+            self.request_open(first).map_err(|err| err.to_string())?;
         }
         Ok(paths)
     }
@@ -300,10 +300,7 @@ impl QcApp {
         variants: &BTreeMap<String, String>,
     ) -> Result<Vec<PathBuf>, String> {
         let paths = self.expand_template_to_temp(id, params, variants)?;
-        for path in &paths {
-            self.plate_add(path)?;
-        }
-        self.plate_auto_layout()?;
+        self.plate_add_template_parts(id, &paths)?;
         Ok(paths)
     }
 }

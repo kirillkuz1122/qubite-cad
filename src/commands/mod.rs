@@ -1,11 +1,9 @@
 //! Подкоманды `qc` и общие хелперы CLI.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -76,13 +74,9 @@ fn read_part(path: &Path) -> Result<Part, CadError> {
 /// `material` берётся из типизированного поля [`Part`]; `bytes` нужны для
 /// хеша в `qc report`.
 fn read_part_with_material(path: &Path) -> Result<(Part, Option<Value>, Vec<u8>), CadError> {
-    let bytes = fs::read(path).map_err(|source| CadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let part = Part::from_file(path)?;
+    let (part, text) = Part::from_file_with_source(path)?;
     let material = part.material.as_ref().map(PartMaterial::to_value);
-    Ok((part, material, bytes))
+    Ok((part, material, text.into_bytes()))
 }
 
 /// Путь вывода по умолчанию: имя входного файла с расширением формата.
@@ -319,120 +313,17 @@ fn format_seconds(seconds: f64) -> String {
 
 /// Максимальное ожидание занятия lock-файла part.json, прежде чем вернуть ошибку.
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Интервал опроса занятого lock-файла.
-const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// Возраст пустого lock-файла, после которого он считается осиротевшим.
-const LOCK_EMPTY_STALE_AGE: Duration = Duration::from_secs(60);
 
-/// Держит эксклюзивный lock-файл `part.json.lock`; удаляет его на Drop.
-struct PartLockGuard {
-    path: PathBuf,
-    pid: u32,
-}
-
-impl Drop for PartLockGuard {
-    fn drop(&mut self) {
-        if read_lock_pid(&self.path) == Some(self.pid) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// PID владельца lock-файла, если файл уже содержит число.
-fn read_lock_pid(path: &Path) -> Option<u32> {
-    let text = fs::read_to_string(path).ok()?;
-    text.trim().parse::<u32>().ok()
-}
-
-/// Жив ли процесс с данным PID (на Linux — наличие `/proc/<pid>`).
-fn pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-/// Пустой/нечитаемый lock-файл создан достаточно давно.
-fn lock_is_stale(path: &Path) -> bool {
-    fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > LOCK_EMPTY_STALE_AGE)
-}
-
-/// Захватывает эксклюзивный lock-файл для мутаций part.json.
-///
-/// `create_new(true)` гарантирует ровно одного владельца; занятый lock
-/// ожидается с опросом до [`LOCK_WAIT_TIMEOUT`]. Осиротевший lock от
-/// умершего процесса (PID отсутствует в `/proc`) удаляется и берётся заново.
-fn acquire_part_lock(path: &Path) -> Result<PartLockGuard, CadError> {
-    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    let pid = std::process::id();
-    let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{pid}");
-                let _ = file.sync_all();
-                return Ok(PartLockGuard {
-                    path: lock_path,
-                    pid,
-                });
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                match read_lock_pid(&lock_path) {
-                    Some(owner) if pid_alive(owner) => {}
-                    Some(_) => {
-                        // Владелец умер — убираем осиротевший lock и пробуем снова.
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    None => {
-                        if lock_is_stale(&lock_path) {
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
-                        }
-                    }
-                }
-                if Instant::now() >= deadline {
-                    let owner = read_lock_pid(&lock_path)
-                        .map(|owner| format!(" (pid {owner})"))
-                        .unwrap_or_default();
-                    return Err(CadError::Io {
-                        path: lock_path,
-                        source: io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            format!(
-                                "файл занят другим процессом{owner}: блокировка не получена за {} с",
-                                LOCK_WAIT_TIMEOUT.as_secs()
-                            ),
-                        ),
-                    });
-                }
-                thread::sleep(LOCK_POLL_INTERVAL);
-            }
-            Err(source) => {
-                return Err(CadError::Io {
-                    path: lock_path,
-                    source,
-                });
-            }
-        }
-    }
+/// Для операций CLI ждём занятую блокировку, GUI и MCP отвечают сразу.
+fn acquire_part_lock(path: &Path) -> Result<atomic::PartLock, CadError> {
+    Ok(atomic::PartLock::acquire_with_timeout(
+        path,
+        LOCK_WAIT_TIMEOUT,
+    )?)
 }
 
 /// Записывает part.json атомарно: уникальный temp (`create_new`) в той же
-/// директории, `fsync` и `rename`. Caller держит [`PartLockGuard`].
+/// директории, `fsync` и `rename`. Caller держит [`atomic::PartLock`].
 fn write_part_atomic(path: &Path, part: &Part) -> Result<(), CadError> {
     let json = part.to_json()?;
     atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
@@ -442,7 +333,7 @@ fn write_part_atomic(path: &Path, part: &Part) -> Result<(), CadError> {
 }
 
 /// Читает деталь, применяет команду, пишет файл атомарно и печатает отчёт.
-/// Caller обязан держать [`PartLockGuard`] на `path`.
+/// Caller обязан держать [`atomic::PartLock`] на `path`.
 fn mutate_and_report_locked(
     cli: &Cli,
     path: &Path,

@@ -38,12 +38,26 @@ pub struct BuildArgs {
 /// `qc build`: деталь из JSON → STEP (и опционально STL).
 pub fn run(cli: &Cli, args: &BuildArgs) -> Result<ExitCode, CadError> {
     let part = read_part(&args.part)?;
-    let solid = part.evaluate()?;
 
     let step_path = args
         .out
         .clone()
         .unwrap_or_else(|| default_output(&args.part, "stp"));
+    part.check_output_path(Some(&args.part), &step_path)?;
+    if let Some(stl) = &args.stl {
+        part.check_output_path(Some(&args.part), stl)?;
+        if qubite_cad::atomic::same_path(&step_path, stl) {
+            return Err(CadError::InvalidParameter(
+                "для STEP и STL нужны разные выходные файлы".to_string(),
+            ));
+        }
+        if !args.stl_tolerance.is_finite() || args.stl_tolerance <= 0.0 {
+            return Err(CadError::InvalidParameter(
+                "допуск STL должен быть положительным конечным числом".to_string(),
+            ));
+        }
+    }
+    let solid = part.evaluate()?;
     export_step(&solid, &step_path)?;
     let step_bytes = file_len(&step_path)?;
 

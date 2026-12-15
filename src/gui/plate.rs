@@ -57,8 +57,14 @@ impl QcApp {
 
     /// Задаёт размер стола плиты `(X, Y)`, мм.
     pub fn plate_set_bed(&mut self, bed: (f64, f64)) {
-        if bed.0.is_finite() && bed.1.is_finite() && bed.0 > 0.0 && bed.1 > 0.0 {
+        if bed != self.plate_bed
+            && bed.0.is_finite()
+            && bed.1.is_finite()
+            && bed.0 > 0.0
+            && bed.1 > 0.0
+        {
             self.plate_bed = bed;
+            self.plate_settings_changed();
         }
     }
 
@@ -69,8 +75,16 @@ impl QcApp {
 
     /// Задаёт зазор между деталями на плите, мм.
     pub fn plate_set_gap(&mut self, gap: f64) {
-        if gap.is_finite() && gap >= 0.0 {
+        if gap != self.plate_gap && gap.is_finite() && gap >= 0.0 {
             self.plate_gap = gap;
+            self.plate_settings_changed();
+        }
+    }
+
+    pub(super) fn plate_settings_changed(&mut self) {
+        if self.plate_len() > 0 {
+            // В том числе при ошибке: скрываем недействительные координаты.
+            let _ = self.plate_auto_layout();
         }
     }
 
@@ -93,7 +107,7 @@ impl QcApp {
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
         for item in &plate.items {
-            let placement = item.placement.unwrap_or(Placement::new(0.0, 0.0, false));
+            let placement = item.placement?;
             let (width, depth) = item.placed_size();
             min[0] = min[0].min(placement.x);
             min[1] = min[1].min(placement.y);
@@ -110,6 +124,22 @@ impl QcApp {
     /// # Errors
     /// Ошибка чтения/построения детали или тесселяции (текст для окна «Плита»).
     pub fn plate_add(&mut self, path: &Path) -> Result<(), String> {
+        let item = self.prepare_plate_item(path, &[])?;
+        let size = item.size;
+        let name = item.name.clone();
+        self.plate
+            .get_or_insert(PlateState { items: Vec::new() })
+            .items
+            .push(item);
+        self.plate_message = Some(format!(
+            "Добавлено: {name} ({:.1}×{:.1}×{:.1} мм)",
+            size[0], size[1], size[2]
+        ));
+        self.relayout_after_edit();
+        Ok(())
+    }
+
+    fn prepare_plate_item(&self, path: &Path, staged: &[PlateItem]) -> Result<PlateItem, String> {
         let part = Part::from_file(path).map_err(|err| err.to_string())?;
         let solid = part.evaluate().map_err(|err| err.to_string())?;
         let [min, max] = solid.bounding_box();
@@ -125,34 +155,56 @@ impl QcApp {
         } else {
             part.name.clone()
         };
-        let plate = self.plate.get_or_insert(PlateState { items: Vec::new() });
         let mut name = base_name.clone();
         let mut suffix = 2;
-        while plate.items.iter().any(|item| item.name == name) {
+        while self
+            .plate_items()
+            .iter()
+            .chain(staged)
+            .any(|item| item.name == name)
+        {
             name = format!("{base_name}_{suffix}");
             suffix += 1;
         }
-        plate.items.push(PlateItem {
+        Ok(PlateItem {
             path: path.to_path_buf(),
-            name: name.clone(),
+            name,
             solid,
             mesh,
             size,
             volume,
             placement: None,
-        });
-        self.plate_message = Some(format!(
-            "Добавлено: {name} ({:.1}×{:.1}×{:.1} мм)",
-            size[0], size[1], size[2]
-        ));
-        match self.layout_plate() {
-            Ok(()) => self.refresh_plate_mesh(),
-            Err(err) => {
-                self.plate_message = Some(format!("Ошибка: {err}"));
-                self.refresh_plate_mesh();
-            }
+        })
+    }
+
+    /// Добавляет все части шаблона или оставляет прежнюю раскладку.
+    pub(super) fn plate_add_template_parts(
+        &mut self,
+        id: &str,
+        paths: &[PathBuf],
+    ) -> Result<(), String> {
+        // Готовим сразу весь набор. Пока не проверены все тела и их
+        // совместная раскладка, не меняем ни плиту, ни сетку, ни камеру.
+        let mut staged = Vec::with_capacity(paths.len());
+        for path in paths {
+            staged.push(self.prepare_plate_item(path, &staged)?);
         }
+        let placements = self.plate_placements(&staged)?;
+        self.plate
+            .get_or_insert(PlateState { items: Vec::new() })
+            .items
+            .extend(staged);
+        self.set_plate_placements(&placements);
+        self.refresh_plate_mesh();
+        self.plate_message = Some(format!("Добавлен шаблон «{id}»: {} деталей", paths.len()));
         Ok(())
+    }
+
+    fn relayout_after_edit(&mut self) {
+        if let Err(err) = self.layout_plate() {
+            self.plate_message = Some(format!("Ошибка: {err}"));
+        }
+        self.refresh_plate_mesh();
     }
 
     /// Убирает деталь с плиты по индексу (0-based).
@@ -182,13 +234,7 @@ impl QcApp {
             removed.name,
             self.plate_len()
         ));
-        match self.layout_plate() {
-            Ok(()) => self.refresh_plate_mesh(),
-            Err(err) => {
-                self.plate_message = Some(format!("Ошибка: {err}"));
-                self.refresh_plate_mesh();
-            }
-        }
+        self.relayout_after_edit();
         Ok(())
     }
 
@@ -206,21 +252,28 @@ impl QcApp {
     /// Раскладывает детали плиты полками ([`pack_plate`]) на столе `plate_bed`
     /// с зазором `plate_gap`.
     fn layout_plate(&mut self) -> Result<(), String> {
-        let Some(plate) = self.plate.as_ref() else {
-            return Ok(());
-        };
-        let items: Vec<PackItem> = plate
-            .items
+        let result = self.plate_placements(&[]);
+        // При неудаче не показываем позиции от старого стола и зазора.
+        self.set_plate_placements(result.as_deref().unwrap_or_default());
+        result.map(|_| ())
+    }
+
+    fn plate_placements(&self, staged: &[PlateItem]) -> Result<Vec<Placement>, String> {
+        let items: Vec<PackItem> = self
+            .plate_items()
             .iter()
+            .chain(staged)
             .map(|item| PackItem::new(item.name.clone(), item.size[0], item.size[1], item.size[2]))
             .collect();
-        let placements = pack_plate(&items, self.plate_bed, self.plate_gap)?;
+        pack_plate(&items, self.plate_bed, self.plate_gap)
+    }
+
+    fn set_plate_placements(&mut self, placements: &[Placement]) {
         if let Some(plate) = self.plate.as_mut() {
-            for (item, placement) in plate.items.iter_mut().zip(placements) {
-                item.placement = Some(placement);
+            for (index, item) in plate.items.iter_mut().enumerate() {
+                item.placement = placements.get(index).copied();
             }
         }
-        Ok(())
     }
 
     /// Габарит для вписывания камеры: плита (если активна) или текущая деталь.
@@ -283,16 +336,25 @@ impl QcApp {
             self.plate_message = Some(format!("Ошибка: {message}"));
             return Err(message);
         }
-        let needs_layout = self
-            .plate
-            .as_ref()
-            .is_some_and(|plate| plate.items.iter().any(|item| item.placement.is_none()));
-        if needs_layout {
-            if let Err(err) = self.layout_plate() {
-                self.plate_message = Some(format!("Ошибка: {err}"));
-                return Err(err);
-            }
-            self.refresh_plate_mesh();
+        if self
+            .plate_items()
+            .iter()
+            .any(|item| atomic::same_path(&item.path, path))
+            || self
+                .part_path
+                .as_deref()
+                .is_some_and(|src| atomic::same_path(src, path))
+        {
+            let message = "файл 3MF совпадает с исходной деталью".to_string();
+            self.plate_message = Some(format!("Ошибка: {message}"));
+            return Err(message);
+        }
+        if self
+            .plate_items()
+            .iter()
+            .any(|item| item.placement.is_none())
+        {
+            self.plate_auto_layout()?;
         }
         let outcome = {
             let Some(plate) = self.plate.as_ref() else {
@@ -308,8 +370,9 @@ impl QcApp {
             let offsets: Vec<Placement> = plate
                 .items
                 .iter()
-                .map(|item| item.placement.unwrap_or(Placement::new(0.0, 0.0, false)))
-                .collect();
+                .map(|item| item.placement)
+                .collect::<Option<_>>()
+                .ok_or_else(|| "не все детали разложены".to_string())?;
             let max_height = plate
                 .items
                 .iter()
@@ -382,15 +445,17 @@ fn combined_plate_mesh(items: &[PlateItem]) -> Option<MeshData> {
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     for item in items {
-        let placement = item.placement.unwrap_or(Placement::new(0.0, 0.0, false));
+        let placement = item.placement?;
         let mesh = &item.mesh;
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
         }
-        // Минимум габарита сетки после поворота (если он есть).
+        // Как и при экспорте 3MF, ставим каждую деталь на стол по Z.
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
+        let mut min_z = f32::INFINITY;
         for p in &mesh.positions {
+            min_z = min_z.min(p[2]);
             let (rx, ry) = if placement.rotated {
                 (-p[1], p[0])
             } else {
@@ -408,7 +473,7 @@ fn combined_plate_mesh(items: &[PlateItem]) -> Option<MeshData> {
             } else {
                 (p[0], p[1])
             };
-            positions.push([rx + tx, ry + ty, p[2]]);
+            positions.push([rx + tx, ry + ty, p[2] - min_z]);
         }
         if mesh.normals.len() == mesh.positions.len() {
             for n in &mesh.normals {

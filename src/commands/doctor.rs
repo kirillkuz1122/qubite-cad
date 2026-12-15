@@ -25,7 +25,7 @@ use qubite_cad::atomic;
 use qubite_cad::error::CadError;
 use qubite_cad::slicer;
 
-use super::{EXIT_DOCTOR, lock_is_stale, pid_alive, print_json, read_lock_pid};
+use super::{EXIT_DOCTOR, print_json};
 use crate::cli::Cli;
 
 /// Минимальная поддерживаемая версия glibc (Ubuntu 22.04 / Debian 12).
@@ -221,17 +221,16 @@ pub fn apply_fixes(cwd: &Path) -> Vec<String> {
 
     let lock_path = cwd.join("part.json.lock");
     if lock_path.exists() {
-        match read_lock_pid(&lock_path) {
-            Some(pid) if pid_alive(pid) => {}
-            Some(pid) => remove_lock(
+        match atomic::PartLock::inspect(&lock_path) {
+            (Some(pid), true) => remove_lock(
                 &lock_path,
                 &format!("осиротевший part.json.lock (pid {pid} не жив)"),
                 &mut actions,
             ),
-            None if lock_is_stale(&lock_path) => {
+            (None, true) => {
                 remove_lock(&lock_path, "устаревший пустой part.json.lock", &mut actions)
             }
-            None => {}
+            (_, false) => {}
         }
     }
 
