@@ -1,0 +1,28 @@
+{
+  "schema_version": 2,
+  "name": "Located rectangular extrusion",
+  "units": "mm",
+  "features": [{
+    "id": 1,
+    "type": "extrude",
+    "height": 2,
+    "profile": {
+      "type": "sketch_v1",
+      "sketch": {
+        "points": [
+          {"id": 1, "xy": [0, 0]}, {"id": 2, "xy": [9, 0]},
+          {"id": 3, "xy": [9, 6]}, {"id": 4, "xy": [0, 6]}
+        ],
+        "outer": {
+          "id": 1,
+          "curves": [
+            {"type": "line", "id": 1, "start": 1, "end": 2},
+            {"type": "line", "id": 2, "start": 2, "end": 3},
+            {"type": "line", "id": 3, "start": 3, "end": 4},
+            {"type": "line", "id": 4, "start": 4, "end": 1}
+          ]
+        }
+      }
+    }
+  }]
+}

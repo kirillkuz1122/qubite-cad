@@ -1,0 +1,502 @@
+//! Geometry-verified, runtime-only provenance for one straight XY extrusion.
+//! This intentionally does not assign persistent names or handle generic STEP.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cadrum::{DVec3, Edge, Solid, SurfaceKind, Tessellation};
+
+use super::{EdgePick, FacePick, TopologySnapshot};
+use crate::{
+    error::CadError,
+    exact_sketch::Curve,
+    part::{FeatureKind, Mode, Part, Profile},
+};
+
+const TOL_MM: f64 = 5e-7;
+const MIN_SPAN_MM: f64 = 1e-4;
+const MAX_COORD_MM: f64 = 1e6;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LocatedPrismError {
+    #[error("located provenance supports only one bounded XY rectangular SketchV1 extrusion")]
+    Unsupported,
+    #[error("could not evaluate rectangular extrusion: {0}")]
+    Evaluate(#[source] CadError),
+    #[error("could not verify rectangular extrusion topology or tessellation")]
+    Unverifiable,
+}
+
+type Result<T> = std::result::Result<T, LocatedPrismError>;
+
+/// Geometry and scoped handles from one verified, evaluated rectangular extrusion.
+pub struct LocatedPrism {
+    snapshot: TopologySnapshot,
+    bounds: Bounds,
+    edges: BTreeMap<[u8; 2], EdgePick>,
+    faces: [FacePick; 6],
+}
+
+/// The current snapshot's tessellation and its scoped face handle per triangle.
+/// XYZ values retain f64 world coordinates. No kernel pointer tags are exposed.
+pub struct LocatedPrismMesh {
+    vertices: Vec<DVec3>,
+    indices: Vec<usize>,
+    faces: Vec<FacePick>,
+}
+
+impl LocatedPrismMesh {
+    /// Iterate real, verified triangles paired with their source handles.
+    /// The pair cannot be reordered independently by the caller.
+    pub fn triangles(&self) -> impl Iterator<Item = ([DVec3; 3], &FacePick)> + '_ {
+        self.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&self.faces)
+            .map(|(triangle, face)| (triangle.map(|i| self.vertices[i]), face))
+    }
+}
+
+impl LocatedPrism {
+    /// Evaluate a single axis-aligned rectangular SketchV1 extrusion and verify
+    /// that all located face and edge occurrences agree with its geometry.
+    /// No part data or external assets are modified.
+    pub fn from_part(part: &Part) -> Result<Self> {
+        let bounds = Bounds::from_part(part)?;
+        let solid = part.evaluate().map_err(LocatedPrismError::Evaluate)?;
+        let snapshot = TopologySnapshot::new(solid);
+        let mut edges = BTreeMap::new();
+        for (pick, edge) in snapshot.edges() {
+            let key = bounds
+                .edge_key(edge)
+                .ok_or(LocatedPrismError::Unverifiable)?;
+            if edges.insert(key, pick).is_some() {
+                return Err(LocatedPrismError::Unverifiable);
+            }
+        }
+        if edges.len() != 12 {
+            return Err(LocatedPrismError::Unverifiable);
+        }
+
+        let mut faces: [Option<FacePick>; 6] = std::array::from_fn(|_| None);
+        for (pick, face) in snapshot.faces() {
+            let mut corners = 0u8;
+            let mut boundary = BTreeSet::new();
+            for edge in face.iter_edge() {
+                let key = bounds
+                    .edge_key(edge)
+                    .ok_or(LocatedPrismError::Unverifiable)?;
+                if !edges.contains_key(&key) || !boundary.insert(key) {
+                    return Err(LocatedPrismError::Unverifiable);
+                }
+                corners |= (1 << key[0]) | (1 << key[1]);
+            }
+            let side = Bounds::side(corners).ok_or(LocatedPrismError::Unverifiable)?;
+            let axis = side / 2;
+            let plane = face.surface().filter(|s| s.kind == SurfaceKind::Plane);
+            if boundary.len() != 4
+                || corners.count_ones() != 4
+                || plane.is_none_or(|s| {
+                    !s.origin.is_finite()
+                        || !s.axis_z.is_finite()
+                        || (s.origin[axis] - bounds.at_side(side)).abs() > TOL_MM
+                        || s.axis_z[axis].abs() < 1.0 - 1e-10
+                })
+                || faces[side].replace(pick).is_some()
+            {
+                return Err(LocatedPrismError::Unverifiable);
+            }
+        }
+        let faces = faces
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|f| f.try_into().ok())
+            .ok_or(LocatedPrismError::Unverifiable)?;
+        Ok(Self {
+            snapshot,
+            bounds,
+            edges,
+            faces,
+        })
+    }
+
+    /// The one evaluation scope to use when resolving the returned handles.
+    pub fn snapshot(&self) -> &TopologySnapshot {
+        &self.snapshot
+    }
+
+    /// Match both endpoints of one verified edge to its located occurrence.
+    /// Reversing the endpoints does not change the result. A diagonal, point
+    /// on the line interior, non-finite value or uncertain corner is refused.
+    pub fn edge_at_endpoints(&self, a: DVec3, b: DVec3) -> Option<EdgePick> {
+        let key = self.bounds.edge_ends(a, b)?;
+        self.edges.get(&key).cloned()
+    }
+
+    /// Produce the real snapshot mesh with a checked located face handle on
+    /// every triangle. Reject anything but a two-triangle tiling of each
+    /// verified rectangle, including duplicate or ambiguous triangles.
+    pub fn mesh_with_faces(&self) -> Result<LocatedPrismMesh> {
+        let mesh = Solid::mesh([self.snapshot.solid()], Tessellation::default())
+            .map_err(|_| LocatedPrismError::Unverifiable)?;
+        let faces = self.bind_triangles(&mesh.vertices, &mesh.indices)?;
+        Ok(LocatedPrismMesh {
+            vertices: mesh.vertices,
+            indices: mesh.indices,
+            faces,
+        })
+    }
+
+    fn bind_triangles(&self, vertices: &[DVec3], indices: &[usize]) -> Result<Vec<FacePick>> {
+        if indices.len() != 36 || vertices.len() > 24 {
+            return Err(LocatedPrismError::Unverifiable);
+        }
+        let mut first = [None; 6];
+        let mut complete = [false; 6];
+        let mut faces = Vec::with_capacity(12);
+        for triangle in indices.as_chunks::<3>().0 {
+            let mut corners = 0u8;
+            for &index in triangle {
+                let corner = vertices
+                    .get(index)
+                    .and_then(|vertex| self.bounds.corner(*vertex))
+                    .ok_or(LocatedPrismError::Unverifiable)?;
+                corners |= 1 << corner;
+            }
+            let side = Bounds::side(corners)
+                .filter(|_| corners.count_ones() == 3)
+                .ok_or(LocatedPrismError::Unverifiable)?;
+            if complete[side] {
+                return Err(LocatedPrismError::Unverifiable);
+            }
+            if let Some(other) = first[side] {
+                if (corners | other) != FACE_CORNERS[side] || !diagonal(corners & other) {
+                    return Err(LocatedPrismError::Unverifiable);
+                }
+                complete[side] = true;
+            } else {
+                first[side] = Some(corners);
+            }
+            faces.push(self.faces[side].clone());
+        }
+        if !complete.into_iter().all(|side| side) {
+            return Err(LocatedPrismError::Unverifiable);
+        }
+        Ok(faces)
+    }
+}
+
+// Corner number encodes low/high X, Y, Z as bits 0, 1, 2. Each side
+// mask contains four such corners. These are geometric, not OCCT ordinals.
+const FACE_CORNERS: [u8; 6] = [0x55, 0xAA, 0x33, 0xCC, 0x0F, 0xF0];
+
+fn diagonal(mut corners: u8) -> bool {
+    if corners.count_ones() != 2 {
+        return false;
+    }
+    let a = corners.trailing_zeros();
+    corners &= corners - 1;
+    (a ^ corners.trailing_zeros()).count_ones() == 2
+}
+
+struct Bounds {
+    lo: DVec3,
+    hi: DVec3,
+}
+
+impl Bounds {
+    fn from_part(part: &Part) -> Result<Self> {
+        let mut active = part.features[..part.built_count()]
+            .iter()
+            .filter(|f| f.enabled);
+        let Some(feature) = active.next() else {
+            return Err(LocatedPrismError::Unsupported);
+        };
+        let FeatureKind::Extrude {
+            profile: Profile::SketchV1 { sketch },
+            height,
+            symmetric: false,
+            on_plane,
+            at,
+            mode: Mode::Add,
+        } = &feature.kind
+        else {
+            return Err(LocatedPrismError::Unsupported);
+        };
+        if active.next().is_some()
+            || sketch.points.len() != 4
+            || sketch.outer.curves.len() != 4
+            || !sketch.holes.is_empty()
+            || !height.is_finite()
+            || *height < MIN_SPAN_MM
+        {
+            return Err(LocatedPrismError::Unsupported);
+        }
+        let plane_origin = if let Some(plane) = sketch.plane {
+            if on_plane.is_some()
+                || plane.normal != [0.0, 0.0, 1.0]
+                || plane.x_axis != [1.0, 0.0, 0.0]
+            {
+                return Err(LocatedPrismError::Unsupported);
+            }
+            DVec3::from_array(plane.origin)
+        } else {
+            if on_plane
+                .as_deref()
+                .is_some_and(|p| !p.trim().eq_ignore_ascii_case("xy"))
+            {
+                return Err(LocatedPrismError::Unsupported);
+            }
+            DVec3::ZERO
+        };
+        let shift = DVec3::from_array(*at) + plane_origin;
+        let mut lo = DVec3::splat(f64::INFINITY).with_z(0.0);
+        let mut hi = DVec3::splat(f64::NEG_INFINITY).with_z(*height);
+        let mut coords = BTreeMap::new();
+        for point in &sketch.points {
+            let xy = DVec3::new(point.xy[0], point.xy[1], 0.0);
+            if !xy.is_finite() || coords.insert(point.id, xy).is_some() {
+                return Err(LocatedPrismError::Unsupported);
+            }
+            lo = lo.min(xy);
+            hi = hi.max(xy);
+        }
+
+        if (hi - lo).min_element() < MIN_SPAN_MM {
+            return Err(LocatedPrismError::Unsupported);
+        }
+        let mut seen = BTreeSet::new();
+        for p in coords.values() {
+            if !(p.x == lo.x || p.x == hi.x)
+                || !(p.y == lo.y || p.y == hi.y)
+                || !seen.insert((p.x == hi.x, p.y == hi.y))
+            {
+                return Err(LocatedPrismError::Unsupported);
+            }
+        }
+        for curve in &sketch.outer.curves {
+            let Curve::Line { start, end, .. } = curve else {
+                return Err(LocatedPrismError::Unsupported);
+            };
+            let (Some(a), Some(b)) = (coords.get(start), coords.get(end)) else {
+                return Err(LocatedPrismError::Unsupported);
+            };
+            if (a.x == b.x) == (a.y == b.y) {
+                return Err(LocatedPrismError::Unsupported);
+            }
+        }
+
+        let lo = lo + shift;
+        let hi = hi + shift;
+        if !lo.is_finite() || !hi.is_finite() || lo.abs().max(hi.abs()).max_element() > MAX_COORD_MM
+        {
+            return Err(LocatedPrismError::Unsupported);
+        }
+        Ok(Self { lo, hi })
+    }
+
+    fn corner(&self, point: DVec3) -> Option<u8> {
+        if !point.is_finite() {
+            return None;
+        }
+        let mut corner = 0;
+        for axis in 0..3 {
+            let near_lo = (point[axis] - self.lo[axis]).abs() <= TOL_MM;
+            let near_hi = (point[axis] - self.hi[axis]).abs() <= TOL_MM;
+            match (near_lo, near_hi) {
+                (true, false) => {}
+                (false, true) => corner |= 1 << axis,
+                _ => return None,
+            }
+        }
+        Some(corner)
+    }
+
+    fn side(corners: u8) -> Option<usize> {
+        let mut sides = FACE_CORNERS
+            .iter()
+            .enumerate()
+            .filter(|&(_, side)| corners & !side == 0)
+            .map(|(i, _)| i);
+        let side = sides.next()?;
+        sides.next().is_none().then_some(side)
+    }
+
+    fn at_side(&self, side: usize) -> f64 {
+        if side.is_multiple_of(2) {
+            self.lo[side / 2]
+        } else {
+            self.hi[side / 2]
+        }
+    }
+
+    fn edge_ends(&self, start: DVec3, end: DVec3) -> Option<[u8; 2]> {
+        let (a, b) = (self.corner(start)?, self.corner(end)?);
+        ((a ^ b).count_ones() == 1).then_some([a.min(b), a.max(b)])
+    }
+
+    fn edge_key(&self, edge: &Edge) -> Option<[u8; 2]> {
+        self.edge_ends(edge.start_point(), edge.end_point())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::StalePick;
+
+    const FIXTURE: &str = include_str!("../../tests/fixtures/located-rectangular-extrusion.json");
+
+    #[test]
+    fn real_mesh_locates_both_caps_and_top_bottom_edges_despite_colliding_raw_ids() {
+        let part = Part::from_json(FIXTURE).unwrap();
+        let prism = LocatedPrism::from_part(&part).unwrap();
+        let raw = Solid::mesh([prism.snapshot().solid()], Tessellation::default()).unwrap();
+        let caps: Vec<_> = raw
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&raw.face_ids)
+            .filter(|(t, _)| {
+                t.iter().all(|i| raw.vertices[*i].z == 0.0)
+                    || t.iter().all(|i| raw.vertices[*i].z == 2.0)
+            })
+            .map(|(_, raw_id)| *raw_id)
+            .collect();
+        assert_eq!(caps.len(), 4);
+        assert!(caps.iter().all(|id| *id == caps[0]));
+
+        let mesh = prism.mesh_with_faces().unwrap();
+        let mut sides = [0; 6];
+        for (tri, pick) in mesh.triangles() {
+            let face = prism.snapshot().resolve_face(pick).unwrap();
+            let normal = face.surface().unwrap().axis_z.abs();
+            let axis = normal.max_position();
+            let at = face.center()[axis];
+            assert!(tri.iter().all(|point| (point[axis] - at).abs() <= TOL_MM));
+            let side = axis * 2 + usize::from(at == prism.bounds.hi[axis]);
+            sides[side] += 1;
+        }
+        assert_eq!(sides, [2; 6]);
+
+        let start = DVec3::ZERO;
+        let end = DVec3::X * 9.0;
+        let lift = DVec3::Z * 2.0;
+        let low = prism.edge_at_endpoints(start, end).unwrap();
+        let high = prism.edge_at_endpoints(end + lift, start + lift).unwrap();
+        let low_edge = prism.snapshot().resolve_edge(&low).unwrap();
+        let high_edge = prism.snapshot().resolve_edge(&high).unwrap();
+        assert_eq!(low_edge.id(), high_edge.id());
+        assert_eq!(low_edge.start_point().z, 0.0);
+        assert_eq!(high_edge.start_point().z, 2.0);
+        assert!(prism.edge_at_endpoints(start, end + lift).is_none());
+        assert!(prism.edge_at_endpoints(start + DVec3::X, end).is_none());
+
+        let rebuilt = LocatedPrism::from_part(&part).unwrap();
+        assert!(matches!(
+            rebuilt.snapshot().resolve_edge(&low),
+            Err(StalePick)
+        ));
+        assert!(matches!(
+            rebuilt.snapshot().resolve_face(&mesh.faces[0]),
+            Err(StalePick)
+        ));
+    }
+
+    #[test]
+    fn translated_prism_mapping_is_geometric_and_refuses_duplicate_or_unknown_triangles() {
+        let mut part = Part::from_json(FIXTURE).unwrap();
+        let FeatureKind::Extrude { at, .. } = &mut part.features[0].kind else {
+            unreachable!()
+        };
+        *at = [12.0, -7.0, 5.0];
+        let prism = LocatedPrism::from_part(&part).unwrap();
+        let mesh = prism.mesh_with_faces().unwrap();
+        let reversed: Vec<_> = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let bound = prism.bind_triangles(&mesh.vertices, &reversed).unwrap();
+        for (old, new) in mesh.faces.iter().rev().zip(&bound) {
+            let old = prism.snapshot().resolve_face(old).unwrap();
+            let new = prism.snapshot().resolve_face(new).unwrap();
+            assert!(std::ptr::eq(old, new));
+        }
+        let edge = prism
+            .edge_at_endpoints(DVec3::new(12.0, -7.0, 7.0), DVec3::new(21.0, -7.0, 7.0))
+            .unwrap();
+        assert_eq!(
+            prism
+                .snapshot()
+                .resolve_edge(&edge)
+                .unwrap()
+                .start_point()
+                .z,
+            7.0
+        );
+
+        let mut duplicate = mesh.indices.clone();
+        let first = [duplicate[0], duplicate[1], duplicate[2]];
+        let same_face = mesh
+            .faces
+            .iter()
+            .skip(1)
+            .position(|f| {
+                std::ptr::eq(
+                    prism.snapshot().resolve_face(f).unwrap(),
+                    prism.snapshot().resolve_face(&mesh.faces[0]).unwrap(),
+                )
+            })
+            .unwrap()
+            + 1;
+        duplicate[same_face * 3..same_face * 3 + 3].copy_from_slice(&first);
+        assert!(matches!(
+            prism.bind_triangles(&mesh.vertices, &duplicate),
+            Err(LocatedPrismError::Unverifiable)
+        ));
+
+        let mut vertices = mesh.vertices.clone();
+        vertices[mesh.indices[0]].z += 0.2;
+        assert!(matches!(
+            prism.bind_triangles(&vertices, &mesh.indices),
+            Err(LocatedPrismError::Unverifiable)
+        ));
+    }
+
+    #[test]
+    fn unknown_and_coincident_input_bodies_are_never_inferred_into_prisms() {
+        let mut part = Part::from_json(FIXTURE).unwrap();
+        let mut extra = part.features[0].clone();
+        extra.id = 2;
+        part.features.push(extra);
+        assert!(matches!(
+            LocatedPrism::from_part(&part),
+            Err(LocatedPrismError::Unsupported)
+        ));
+
+        let curved = Part::from_json(include_str!(
+            "../../examples/parts/controller-cover-exact.json"
+        ))
+        .unwrap();
+        assert!(matches!(
+            LocatedPrism::from_part(&curved),
+            Err(LocatedPrismError::Unsupported)
+        ));
+
+        let mut thin = Part::from_json(FIXTURE).unwrap();
+        let FeatureKind::Extrude { height, .. } = &mut thin.features[0].kind else {
+            unreachable!()
+        };
+        *height = TOL_MM;
+        assert!(matches!(
+            LocatedPrism::from_part(&thin),
+            Err(LocatedPrismError::Unsupported)
+        ));
+    }
+}
