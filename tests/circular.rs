@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use qubite_cad::Solid;
-use qubite_cad::cadrum::Step;
 use qubite_cad::error::CadError;
 use qubite_cad::io::export_step;
 use qubite_cad::part::{Axis, FeatureKind, MAX_PATTERN_COUNT, Part, validate_kind};
@@ -77,7 +76,7 @@ fn assert_step_roundtrip(solid: &Solid, expected: f64, rel_tol: f64, tag: &str) 
     let path = scratch_dir(tag).join("part.step");
     export_step(solid, &path).expect("экспорт STEP");
     let mut file = std::fs::File::open(&path).expect("открыть STEP");
-    let solids = Solid::read_step(&mut file, Step::default()).expect("разобрать STEP");
+    let solids = qubite_cad::io::read_step(&mut file).expect("разобрать STEP");
     assert!(!solids.is_empty(), "STEP должен содержать тело");
     assert_volume(&solids[0], expected, rel_tol);
 }

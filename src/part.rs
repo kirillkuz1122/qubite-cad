@@ -738,7 +738,7 @@ pub enum FeatureKind {
     ///
     /// `path` — путь к STEP-файлу относительно каталога `part.json` (для
     /// `Part::from_json` без файла — относительно текущего каталога).
-    /// Тело читается `Solid::read_step`; несколько тел объединяются булевым
+    /// Тело читается `crate::io::read_step`; несколько тел объединяются булевым
     /// объединением. `scale` масштабирует тело относительно начала координат
     /// (по умолчанию 1), затем тело сдвигается на `at`.
     Step {
@@ -4473,7 +4473,7 @@ fn build_step(
             ))
         }
     })?;
-    let solids = Solid::read_step(&mut file, cadrum::Step::default()).map_err(|err| {
+    let solids = crate::io::read_step(&mut file).map_err(|err| {
         CadError::StepImport(format!(
             "не удалось разобрать STEP {}: {err}",
             resolved.display()
