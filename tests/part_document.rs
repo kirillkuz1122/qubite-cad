@@ -181,11 +181,28 @@ fn native_exchange_keeps_document_metadata_formulas_sketch_ids_plane_and_copy_bo
     assert_eq!(saved_feature["height"], "2*wall");
     let stable = &saved_feature["profile"]["sketch"];
     let old = &original_feature["profile"]["sketch"];
-    // JSON numeric spelling is not an identity change; compare typed sketch values.
-    let stable: qubite_cad::exact_sketch::ExactSketch =
-        serde_json::from_value(stable.clone()).unwrap();
-    let old: qubite_cad::exact_sketch::ExactSketch = serde_json::from_value(old.clone()).unwrap();
-    assert_eq!(stable, old);
+    // The raw profile intentionally contains formulas, not resolved f64s.
+    // Compare every key and value while ignoring only JSON numeric spelling.
+    fn assert_same_source(actual: &Value, expected: &Value) {
+        match (actual, expected) {
+            (Value::Object(a), Value::Object(b)) => {
+                assert_eq!(a.len(), b.len());
+                for (key, value) in b {
+                    assert_same_source(&a[key], value);
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                assert_eq!(a.len(), b.len());
+                for (a, b) in a.iter().zip(b) {
+                    assert_same_source(a, b);
+                }
+            }
+            (Value::Number(a), Value::Number(b)) => assert_eq!(a.as_f64(), b.as_f64()),
+            _ => assert_eq!(actual, expected),
+        }
+    }
+    assert_same_source(stable, old);
+    assert_eq!(stable["holes"][1]["curves"][0]["radius"], "mount_r");
     let mut reopened = QcApp::new(Some(output.clone()));
     assert_native_size(reopened.bbox_mm(), [80., 48., 8.]);
     assert!((reopened.volume().unwrap() - volume).abs() < 1e-8);
