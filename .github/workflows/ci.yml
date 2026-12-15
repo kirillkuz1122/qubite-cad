@@ -114,5 +114,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (gui)
         run: cargo clippy --locked --features gui --all-targets -- -D warnings
-      - name: Test gui
-        run: cargo test --locked --features gui --test gui
+      - name: Install software graphics for viewport tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri
+      - name: Test gui (library and application)
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          LP_NUM_THREADS: "2"
+          QUBITE_CAD_REQUIRE_WGPU_TEST: "1"
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          cargo test --locked --features gui --lib --test gui

@@ -10,12 +10,24 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const LEGACY_ID: egui::TextureId = egui::TextureId::Managed(1000);
 
 fn test_state() -> Option<RenderState> {
+    test_state_with_limits(wgpu::Limits::default())
+}
+
+fn test_state_with_limits(required_limits: wgpu::Limits) -> Option<RenderState> {
     let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     let instance = wgpu::Instance::new(descriptor);
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-    let adapter = adapters.first()?.clone();
+    let Some(adapter) = adapters.first().cloned() else {
+        assert_ne!(
+            std::env::var("QUBITE_CAD_REQUIRE_WGPU_TEST").as_deref(),
+            Ok("1"),
+            "CI requires an actual wgpu adapter for the native viewport tests"
+        );
+        return None;
+    };
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("direct-viewport-probe"),
+        required_limits,
         ..Default::default()
     }))
     .expect("request test device");
@@ -242,6 +254,78 @@ fn same_device_canvas_matches_legacy_colors_and_releases_id() {
     assert_eq!(capture(&state, &resized).len(), 397 * 240 * 4);
     drop(direct);
     assert!(state.renderer.read().texture(&id).is_none());
+}
+
+#[test]
+fn validation_scope_pops_when_setup_returns_early() {
+    let Some(state) = test_state() else {
+        eprintln!("skip: no wgpu adapter");
+        return;
+    };
+    let uncaptured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recorded = Arc::clone(&uncaptured);
+    state.device.on_uncaptured_error(Arc::new(move |_| {
+        recorded.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let invalid_target = || {
+        state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("intentional-test-invalid-target"),
+            size: wgpu::Extent3d {
+                width: 0,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    };
+    let error = validated(&state.device, || {
+        let _ = invalid_target();
+        Err::<(), _>(CadError::Viewport(
+            "test: early return before registration".to_string(),
+        ))
+    })
+    .expect_err("must fail with scoped validation error");
+    assert!(error.to_string().contains("wgpu direct target"));
+    assert_eq!(uncaptured.load(Ordering::Relaxed), 0);
+
+    // The test handler must receive a second error outside the scope.
+    // An orphaned scope would swallow it.
+    let _ = invalid_target();
+    assert_eq!(uncaptured.load(Ordering::Relaxed), 1);
+    validated(&state.device, || Ok(())).expect("subsequent scope is clean");
+}
+
+#[test]
+fn ui_falls_back_when_shared_device_cannot_fit_canvas() {
+    let limits = wgpu::Limits {
+        max_texture_dimension_2d: 256,
+        ..Default::default()
+    };
+    let Some(state) = test_state_with_limits(limits) else {
+        eprintln!("skip: no wgpu adapter");
+        return;
+    };
+    assert_eq!(state.device.limits().max_texture_dimension_2d, 256);
+
+    let mut app = super::super::QcApp::new(None);
+    app.load_part_str(include_str!("../../examples/parts/flange_rounded.json"))
+        .expect("fixture");
+    app.direct_viewport = Some(DirectViewport::new(state));
+    app.ui_pass();
+    assert!(
+        app.direct_viewport.is_none(),
+        "must stop using a device that cannot fit canvas"
+    );
+    assert!(
+        app.texture.is_some(),
+        "legacy renderer must present the same scene on fallback"
+    );
 }
 
 fn cpu_ticks() -> Option<u64> {
