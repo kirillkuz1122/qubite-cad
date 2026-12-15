@@ -3,6 +3,15 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Качество и поставка (волна 8):**
+  - `qc doctor [--json] [--fix]` — самодиагностика окружения и установки: версия `qc`, чтение/запись в текущий каталог, наличие `examples/parts`, каталог конфига и `slicer.json` (есть/нет/валиден), поиск OrcaSlicer, версия glibc (≥ 2.35), свободное место на диске (порог 500 МБ), `qc` в `PATH`; вывод `[OK]`/`[WARN]`/`[FAIL]` с итогом и подсказками, `--json` — массив `{id, status, title, detail, hint}`, код возврата `0` без `fail` и `5` при `fail`. `--fix` безопасно создаёт каталог конфига с правами 700 и удаляет осиротевший/устаревший `part.json.lock`, не трогая живой lock и пользовательские файлы.
+  - Переменная `QC_CONFIG_DIR` как короткий алиас каталога конфига (в `slicer::config_dir`, используется `qc doctor` и нарезкой).
+  - `scripts/build-deb.sh` — сборка `qubite-cad_<версия>_amd64.deb` из release-бинарей без внешних зависимостей (`ar`/`tar`): `/usr/bin/{qubite-cad,qc -> qubite-cad,qc-gui,qc-mcp}`, примеры в `/usr/share/qubite-cad/examples/parts`, документация и лицензия в `/usr/share/doc/qubite-cad`, `Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6`, `Recommends: mesa-vulkan-drivers`.
+  - Шаг сборки `.deb` и загрузка его в релиз в `.github/workflows/release.yml`; тесты `tests/doctor.rs` (JSON-схема, текст, конфиг, `--fix` и коды возврата); разделы «Диагностика: qc doctor» и «Пакет .deb» в `docs/USAGE.md`.
+
 ## [0.8.0] — 2026-12-14
 
 ### Added

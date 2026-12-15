@@ -8,7 +8,8 @@
 //! 1. явный путь (`--orca`), затем env `QC_ORCA_SLICER` (и совместимые
 //!    `QUBITE_SLICER_PATH` / `ORCASLICER_PATH`);
 //! 2. `orca_path` из `~/.config/qubite-cad/slicer.json` (файл можно задать
-//!    через `QC_SLICER_CONFIG` или каталог через `QUBITE_CAD_CONFIG_DIR`);
+//!    через `QC_SLICER_CONFIG`, каталог — через `QUBITE_CAD_CONFIG_DIR` или
+//!    `QC_CONFIG_DIR`);
 //! 3. `PATH`: `orca-slicer`, `OrcaSlicer`, `orca-slicer-cli`;
 //! 4. типовые места установки (включая AppImage в `~/Applications` и
 //!    Flatpak-экспорты).
@@ -209,25 +210,37 @@ pub struct SliceResult {
     pub duration_ms: u64,
 }
 
-/// Путь к `slicer.json`: `QC_SLICER_CONFIG`, иначе каталог конфига Qubite CAD.
+/// Каталог конфига Qubite CAD.
+///
+/// Порядок: `QUBITE_CAD_CONFIG_DIR`, затем `QC_CONFIG_DIR` (короткий алиас),
+/// затем `$XDG_CONFIG_HOME/qubite-cad`, иначе `~/.config/qubite-cad`.
+pub fn config_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("QUBITE_CAD_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = env::var_os("QC_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = env::var_os("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("qubite-cad");
+    }
+    home_dir().join(".config").join("qubite-cad")
+}
+
+/// Путь к `slicer.json`: `QC_SLICER_CONFIG`, иначе [`config_dir`].
 pub fn config_path() -> PathBuf {
     if let Some(path) = env::var_os("QC_SLICER_CONFIG")
         && !path.is_empty()
     {
         return PathBuf::from(path);
     }
-    let base = if let Some(dir) = env::var_os("QUBITE_CAD_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        PathBuf::from(dir)
-    } else if let Some(dir) = env::var_os("XDG_CONFIG_HOME")
-        && !dir.is_empty()
-    {
-        PathBuf::from(dir).join("qubite-cad")
-    } else {
-        home_dir().join(".config").join("qubite-cad")
-    };
-    base.join("slicer.json")
+    config_dir().join("slicer.json")
 }
 
 /// Читает конфиг; отсутствующий или битый файл даёт значения по умолчанию.

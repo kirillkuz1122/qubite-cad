@@ -42,6 +42,9 @@ jobs:
           strip target/release/qc-gui
           strip target/release/qc-mcp
 
+      - name: Build .deb
+        run: bash scripts/build-deb.sh
+
       - name: Inspect artifact
         run: |
           ls -lh target/release/qubite-cad target/release/qc-gui target/release/qc-mcp
@@ -67,6 +70,7 @@ jobs:
           path: |
             dist/
             qubite-cad-*-linux-x86_64.tar.gz
+            target/qubite-cad_*_amd64.deb
             SHA256SUMS
 
       - name: Create GitHub Release
@@ -75,5 +79,6 @@ jobs:
         with:
           files: |
             qubite-cad-*-linux-x86_64.tar.gz
+            target/qubite-cad_*_amd64.deb
             SHA256SUMS
           generate_release_notes: true
