@@ -61,6 +61,7 @@ mod storage;
 pub use storage::*;
 mod assembly;
 mod direct_viewport;
+mod face_probe;
 mod render;
 use render::*;
 mod operation;
@@ -685,6 +686,7 @@ pub struct QcApp {
     /// Кэш префиксов построения текущей детали (живёт между правками).
     eval_cache: EvalCache,
     mesh: Option<MeshData>,
+    face_probe: Option<face_probe::FaceProbe>,
     /// Включён ли разрез вьюпорта по плоскости `Z`.
     section_enabled: bool,
     /// Уровень плоскости разреза по `Z`, мм (оставляется часть ниже).
@@ -832,6 +834,7 @@ impl QcApp {
             last_report: None,
             eval_cache: EvalCache::new(),
             mesh: None,
+            face_probe: None,
             section_enabled: false,
             section_z: 0.0,
             section_mesh: None,
@@ -1168,21 +1171,30 @@ impl QcApp {
         Ok(())
     }
 
-    fn report_mesh(report: &EvalReport) -> Result<Option<(ModelStats, MeshData)>, CadError> {
-        let Some(solid) = report.solid.as_ref() else {
-            return Ok(None);
-        };
-        let stats = ModelStats::from_solid(solid);
-        let mesh = MeshData::from_solid(solid, stats.tolerance)?;
-        Ok(Some((stats, mesh)))
+    fn report_mesh(report: &EvalReport) -> Result<Option<face_probe::PartMesh>, CadError> {
+        report
+            .solid
+            .as_ref()
+            .map(face_probe::PartMesh::new)
+            .transpose()
     }
 
-    fn apply_report_parts(&mut self, report: EvalReport, meshed: Option<(ModelStats, MeshData)>) {
+    fn apply_report_parts(&mut self, report: EvalReport, meshed: Option<face_probe::PartMesh>) {
         self.statuses = report.statuses.clone();
         self.failed_at = report.failed_at;
-        self.last_report = Some(report);
+        self.face_probe = None;
         match meshed {
-            Some((stats, mesh)) => {
+            Some(face_probe::PartMesh {
+                stats,
+                mesh,
+                face_ids,
+            }) => {
+                if report.failed_at.is_none()
+                    && let Some(solid) = &report.solid
+                {
+                    self.face_probe =
+                        face_probe::FaceProbe::new(solid, face_ids, mesh.triangle_count());
+                }
                 self.mesh = Some(mesh);
                 self.stats = Some(stats);
             }
@@ -1191,6 +1203,7 @@ impl QcApp {
                 self.stats = None;
             }
         }
+        self.last_report = Some(report);
         if self.section_enabled
             && let Some(stats) = self.stats
         {
@@ -2292,6 +2305,9 @@ impl QcApp {
     /// Строит всё окно: меню, тулбар, статус-бар, панель слева, вьюпорт или
     /// стартовый экран по центру и диалоговые окна.
     fn draw(&mut self, ui: &mut egui::Ui) {
+        if !self.face_probe_enabled() || self.dirty || self.frame_camera != Some(self.camera) {
+            self.invalidate_face_probe();
+        }
         let mut action = PanelAction::None;
         self.studio.sync_theme(ui.ctx());
         let c = self.studio.colors();

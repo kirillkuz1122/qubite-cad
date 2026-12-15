@@ -293,6 +293,15 @@ impl MeshData {
     /// - [`CadError::Viewport`] — тесселяция упала, дала пустую сетку или
     ///   координаты не влезают в `f32`.
     pub fn from_solid(solid: &Solid, tolerance: f64) -> Result<Self, CadError> {
+        Self::from_solid_with_face_ids(solid, tolerance).map(|(mesh, _)| mesh)
+    }
+
+    /// Keep cadrum's original triangle provenance beside this unchanged mesh.
+    /// The IDs are transient and must not be used outside this tessellation.
+    pub(crate) fn from_solid_with_face_ids(
+        solid: &Solid,
+        tolerance: f64,
+    ) -> Result<(Self, Vec<u64>), CadError> {
         if !tolerance.is_finite() || tolerance <= 0.0 {
             return Err(CadError::InvalidParameter(format!(
                 "tolerance: ожидается положительное конечное число, получено {tolerance}"
@@ -344,30 +353,30 @@ impl MeshData {
             indices.push(index);
         }
 
-        // Нормали OCC точные; если их нет или они выродились — считаем сами.
-        let normals = if mesh.normals.len() == positions.len() {
-            let mut normals = Vec::with_capacity(positions.len());
-            for normal in &mesh.normals {
-                let normal = [normal.x as f32, normal.y as f32, normal.z as f32];
-                if !finite3(normal) || normal.iter().map(|c| c * c).sum::<f32>() < 1e-20 {
-                    return Ok(Self {
-                        normals: normals_by_triangles(&positions, &indices),
-                        positions,
-                        indices,
-                    });
-                }
-                normals.push(normal);
-            }
+        // A bad normal falls back to mesh normals without changing triangle order.
+        let normals: Vec<_> = mesh
+            .normals
+            .into_iter()
+            .map(|n| [n.x as f32, n.y as f32, n.z as f32])
+            .collect();
+        let normals = if normals.len() == positions.len()
+            && normals
+                .iter()
+                .all(|n| finite3(*n) && n.iter().map(|c| c * c).sum::<f32>() >= 1e-20)
+        {
             normals
         } else {
             normals_by_triangles(&positions, &indices)
         };
 
-        Ok(Self {
-            positions,
-            normals,
-            indices,
-        })
+        Ok((
+            Self {
+                positions,
+                normals,
+                indices,
+            },
+            mesh.face_ids,
+        ))
     }
 
     /// Число вершин.

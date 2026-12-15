@@ -131,6 +131,7 @@ struct OperationPreview {
     report: EvalReport,
     stats: ModelStats,
     mesh: MeshData,
+    face_ids: Vec<u64>,
 }
 
 impl OperationDraft {
@@ -399,14 +400,18 @@ impl QcApp {
             .solid
             .as_ref()
             .ok_or_else(|| CadError::InvalidParameter("Результат не содержит тела.".into()))?;
-        let stats = ModelStats::from_solid(solid);
-        let mesh = MeshData::from_solid(solid, stats.tolerance)?;
+        let face_probe::PartMesh {
+            stats,
+            mesh,
+            face_ids,
+        } = face_probe::PartMesh::new(solid)?;
         Ok(OperationPreview {
             part,
             index,
             report,
             stats,
             mesh,
+            face_ids,
         })
     }
 
@@ -452,7 +457,14 @@ impl QcApp {
         };
         let snapshot = self.snapshot(draft.result_label());
         self.part = Some(preview.part);
-        self.apply_report_parts(preview.report, Some((preview.stats, preview.mesh)));
+        self.apply_report_parts(
+            preview.report,
+            Some(face_probe::PartMesh {
+                stats: preview.stats,
+                mesh: preview.mesh,
+                face_ids: preview.face_ids,
+            }),
+        );
         if let Some(snapshot) = snapshot {
             self.undo_stack.push(snapshot);
         }
