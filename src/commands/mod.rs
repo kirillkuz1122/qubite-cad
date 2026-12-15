@@ -34,6 +34,7 @@ pub mod measure;
 pub mod params;
 pub mod plate;
 pub mod print;
+pub mod profile;
 pub mod repair;
 pub mod report;
 pub mod rollback;

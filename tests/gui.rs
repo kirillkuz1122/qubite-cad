@@ -2058,3 +2058,68 @@ fn app_recent_files_remember_open_and_save_and_filter_missing() {
     assert_eq!(app.recent_files(), vec![canonical(&b)]);
     assert_eq!(app.recent_files_all(), expected.as_slice());
 }
+
+#[test]
+fn app_profile_wizard_lists_profiles_and_writes_slicer_json() {
+    let dir = scratch_dir("app-profiles");
+    let profiles_dir = dir.join("profiles");
+    let vendor = profiles_dir.join("FakeVendor");
+    std::fs::create_dir_all(vendor.join("machine")).expect("каталог machine");
+    std::fs::create_dir_all(vendor.join("process")).expect("каталог process");
+    std::fs::create_dir_all(vendor.join("filament")).expect("каталог filament");
+    std::fs::write(
+        vendor.join("machine/printer.json"),
+        r#"{"type":"machine","name":"Fake Printer","nozzle_diameter":"0.4","printable_area":["0x0","220x0","220x220","0x220"],"max_print_height":"250"}"#,
+    )
+    .expect("machine");
+    std::fs::write(
+        vendor.join("process/process.json"),
+        r#"{"type":"process","name":"0.20mm Standard"}"#,
+    )
+    .expect("process");
+    std::fs::write(
+        vendor.join("filament/filament.json"),
+        r#"{"type":"filament","name":"PLA Basic"}"#,
+    )
+    .expect("filament");
+
+    let mut app = QcApp::new(None);
+    let config_path = dir.join("slicer.json");
+    app.set_slicer_config_path(config_path.clone());
+    let count = app
+        .load_profiles_from_dir(&profiles_dir)
+        .expect("профили загружаются");
+    assert_eq!(count, 3);
+
+    let message = app
+        .apply_profiles(
+            Some("Fake Printer"),
+            Some("0.20mm Standard"),
+            Some("PLA Basic"),
+        )
+        .expect("применить профили");
+    assert!(message.contains("стол 220x220x250"), "{message}");
+    assert_eq!(app.profile_status(), Some(message.as_str()));
+
+    let text = std::fs::read_to_string(&config_path).expect("slicer.json записан");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("slicer.json — JSON");
+    assert_eq!(value["bed"], "220x220x250");
+    assert!(value["printer_profile"].as_str().is_some_and(|path| {
+        path.ends_with("machine/printer.json") && Path::new(path).is_absolute()
+    }));
+    assert!(
+        value["process_profile"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("process/process.json"))
+    );
+    assert!(
+        value["filament_profile"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("filament/filament.json"))
+    );
+
+    let err = app
+        .apply_profiles(Some("Нет такого"), None, None)
+        .expect_err("неизвестный профиль — ошибка");
+    assert!(err.contains("не найден"), "{err}");
+}

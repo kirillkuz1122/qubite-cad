@@ -2856,6 +2856,21 @@ pub struct QcApp {
     slice_result: Option<String>,
     /// Текст последней ошибки нарезки.
     slice_error: Option<String>,
+    /// Найдены ли профили OrcaSlicer для панели «Печать».
+    profiles_scanned: bool,
+    /// Каталог профилей OrcaSlicer.
+    profiles_dir: Option<PathBuf>,
+    /// Профили OrcaSlicer (принтеры/процессы/филаменты).
+    profiles: Vec<slicer::ProfileEntry>,
+    /// Выбор в панели «Печать» (имя профиля).
+    profile_printer_pick: String,
+    profile_process_pick: String,
+    profile_filament_pick: String,
+    /// Итог/ошибка применения профилей в панели «Печать».
+    profile_status: Option<String>,
+    profile_error: Option<String>,
+    /// Переопределение пути `slicer.json` (для тестов).
+    slicer_config_override: Option<PathBuf>,
     /// Путь экспорта 3MF.
     threemf_path: String,
     /// Стек снимков для отмены/повтора.
@@ -2946,6 +2961,15 @@ impl QcApp {
             slice_rx: None,
             slice_result: None,
             slice_error: None,
+            profiles_scanned: false,
+            profiles_dir: None,
+            profiles: Vec::new(),
+            profile_printer_pick: String::new(),
+            profile_process_pick: String::new(),
+            profile_filament_pick: String::new(),
+            profile_status: None,
+            profile_error: None,
+            slicer_config_override: None,
             threemf_path: "part.3mf".to_string(),
             undo_stack: UndoStack::new(UNDO_LIMIT),
             dialog: Dialog::None,
@@ -2972,6 +2996,118 @@ impl QcApp {
             app.check_untitled_autosave();
         }
         app
+    }
+
+    /// Загружает профили OrcaSlicer из каталога (панель «Печать» и тесты).
+    pub fn load_profiles_from_dir(&mut self, dir: &Path) -> Result<usize, String> {
+        let entries = slicer::list_profiles(dir).map_err(|err| err.to_string())?;
+        self.profiles_dir = Some(dir.to_path_buf());
+        self.profiles = entries;
+        self.profiles_scanned = true;
+        self.profile_error = None;
+        Ok(self.profiles.len())
+    }
+
+    /// Переопределяет путь `slicer.json` (для тестов).
+    pub fn set_slicer_config_path(&mut self, path: PathBuf) {
+        self.slicer_config_override = Some(path);
+    }
+
+    /// Итог последнего применения профилей из панели «Печать».
+    pub fn profile_status(&self) -> Option<&str> {
+        self.profile_status.as_deref()
+    }
+
+    /// Подгружает профили при первом открытии панели «Печать».
+    fn ensure_profiles_loaded(&mut self) {
+        if self.profiles_scanned {
+            return;
+        }
+        self.profiles_scanned = true;
+        match slicer::find_profiles_dir() {
+            Some(dir) => {
+                if let Err(err) = self.load_profiles_from_dir(&dir) {
+                    self.profile_error = Some(format!("профили OrcaSlicer: {err}"));
+                }
+            }
+            None => {
+                self.profile_error = Some(
+                    "OrcaSlicer не найден — профили не найдены. Установите OrcaSlicer или укажите пути вручную.".to_string(),
+                );
+            }
+        }
+    }
+
+    /// Повторный поиск профилей по кнопке «Обновить».
+    fn refresh_profiles(&mut self) {
+        self.profiles_scanned = false;
+        self.profiles.clear();
+        self.profiles_dir = None;
+        self.profile_status = None;
+        self.profile_error = None;
+        self.ensure_profiles_loaded();
+    }
+
+    /// Применяет выбранные профили тем же путём, что `qc profile set`.
+    pub fn apply_profiles(
+        &mut self,
+        printer: Option<&str>,
+        process: Option<&str>,
+        filament: Option<&str>,
+    ) -> Result<String, String> {
+        let Some(dir) = self.profiles_dir.clone() else {
+            let message = "OrcaSlicer не найден: профили не найдены".to_string();
+            self.profile_error = Some(message.clone());
+            return Err(message);
+        };
+        let clean = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        let selection = slicer::ProfileSelection {
+            printer: clean(printer),
+            process: clean(process),
+            filament: clean(filament),
+        };
+        let outcome = match &self.slicer_config_override {
+            Some(path) => slicer::apply_profile_selection_to(path, &dir, &selection),
+            None => slicer::apply_profile_selection(&dir, &selection),
+        };
+        match outcome {
+            Ok(update) => {
+                if let Some(entry) = &update.printer {
+                    self.slice_printer = entry.path.display().to_string();
+                    self.profile_printer_pick = entry.name.clone();
+                }
+                if let Some(entry) = &update.process {
+                    self.slice_process = entry.path.display().to_string();
+                    self.profile_process_pick = entry.name.clone();
+                }
+                if let Some(entry) = &update.filament {
+                    self.slice_filament = entry.path.display().to_string();
+                    self.profile_filament_pick = entry.name.clone();
+                }
+                let mut message = format!("Профили записаны в {}", update.config_path.display());
+                if let Some(bed) = &update.bed {
+                    message.push_str(&format!(", стол {bed}"));
+                }
+                for warning in &update.warnings {
+                    message.push_str("; ");
+                    message.push_str(warning);
+                }
+                self.profile_status = Some(message.clone());
+                self.profile_error = None;
+                Ok(message)
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.profile_error = Some(message.clone());
+                self.profile_status = None;
+                Err(message)
+            }
+        }
     }
 
     /// Время приложения в секундах от [`Self::clock_origin`].
@@ -6532,8 +6668,118 @@ impl QcApp {
 
     /// Панель «Печать»: профили, путь G-code, кнопка нарезки и строка итога.
     fn print_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
+        fn combo(ui: &mut egui::Ui, id: &str, names: &[String], selected: &mut String) {
+            let text = if selected.trim().is_empty() {
+                "— не выбрано —".to_string()
+            } else {
+                selected.clone()
+            };
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(text)
+                .width(230.0)
+                .show_ui(ui, |ui| {
+                    for name in names {
+                        ui.selectable_value(selected, name.clone(), name);
+                    }
+                });
+        }
+
         let mut action = PanelAction::None;
         ui.label(egui::RichText::new("Печать (OrcaSlicer)").strong());
+        self.ensure_profiles_loaded();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Профили OrcaSlicer").strong());
+            if ui
+                .small_button("Обновить")
+                .on_hover_text("Найти профили OrcaSlicer заново")
+                .clicked()
+            {
+                self.refresh_profiles();
+            }
+        });
+        if let Some(dir) = &self.profiles_dir {
+            ui.weak(format!("Каталог: {}", dir.display()));
+        }
+        let printer_names: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|entry| entry.kind == slicer::ProfileKind::Printer)
+            .map(|entry| entry.name.clone())
+            .collect();
+        let process_names: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|entry| entry.kind == slicer::ProfileKind::Process)
+            .map(|entry| entry.name.clone())
+            .collect();
+        let filament_names: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|entry| entry.kind == slicer::ProfileKind::Filament)
+            .map(|entry| entry.name.clone())
+            .collect();
+        if self.profiles.is_empty() {
+            if self.profile_error.is_none() && self.profiles_dir.is_some() {
+                ui.weak("профили не найдены в каталоге");
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Принтер:");
+                combo(
+                    ui,
+                    "qc-profile-printer",
+                    &printer_names,
+                    &mut self.profile_printer_pick,
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Процесс:");
+                combo(
+                    ui,
+                    "qc-profile-process",
+                    &process_names,
+                    &mut self.profile_process_pick,
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Филамент:");
+                combo(
+                    ui,
+                    "qc-profile-filament",
+                    &filament_names,
+                    &mut self.profile_filament_pick,
+                );
+            });
+            if ui
+                .button("Применить профили в slicer.json")
+                .on_hover_text("Записать выбранные профили и стол в slicer.json")
+                .clicked()
+            {
+                let printer = self.profile_printer_pick.clone();
+                let process = self.profile_process_pick.clone();
+                let filament = self.profile_filament_pick.clone();
+                match self.apply_profiles(
+                    Some(printer.as_str()),
+                    Some(process.as_str()),
+                    Some(filament.as_str()),
+                ) {
+                    Ok(message) => self.status = Status::Ok(message),
+                    Err(message) => {
+                        self.status = Status::Error(format!("профили: {message}"));
+                    }
+                }
+            }
+        }
+        if let Some(status) = &self.profile_status {
+            ui.colored_label(egui::Color32::from_rgb(90, 200, 120), status);
+        }
+        if let Some(error) = &self.profile_error {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 110, 100),
+                format!("Профили: {error}"),
+            );
+        }
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("Принтер:");
             ui.add(

@@ -11,6 +11,7 @@
 //! - `check-print` — проверка сетки перед печатью (манифолд, габариты, объём);
 //! - `slice` — нарезка детали в G-code через OrcaSlicer CLI (с preflight);
 //! - `print` — печатный пакет одной командой: 3MF + G-code + report.json;
+//! - `profile` — список профилей OrcaSlicer и выбор их в `slicer.json`;
 //! - `gcode-info` — сводка по G-code (слои, время, пластик, цена);
 //! - `measure` — объём, площадь, центр масс, масса и габариты;
 //! - `materials` — справочная таблица материалов;
@@ -63,6 +64,7 @@ pub use crate::commands::{
     params::{ParamsArgs, ParamsCommand},
     plate::PlateArgs,
     print::PrintArgs,
+    profile::{ProfileArgs, ProfileCommand, ProfileListArgs, ProfileSetArgs},
     repair::RepairArgs,
     report::ReportArgs,
     rollback::RollbackArgs,
@@ -129,6 +131,8 @@ pub enum Command {
     Slice(SliceArgs),
     /// Печатный пакет одной командой: 3MF + нарезка + gcode-info + report.json.
     Print(PrintArgs),
+    /// Профили OrcaSlicer: список и выбор принтера/процесса/филамента в slicer.json.
+    Profile(ProfileArgs),
     /// Показать сводку по G-code: слои, время, пластик, цена.
     GcodeInfo(GcodeInfoArgs),
     /// Посмотреть каталог шаблонов печати и раскрыть шаблон в part.json.
@@ -183,6 +187,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::CheckPrint(_)) => "check-print",
         Some(Command::Slice(_)) => "slice",
         Some(Command::Print(_)) => "print",
+        Some(Command::Profile(_)) => "profile",
         Some(Command::GcodeInfo(_)) => "gcode-info",
         Some(Command::Template(_)) => "template",
         Some(Command::Plate(_)) => "plate",
@@ -220,6 +225,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::CheckPrint(args)) => commands::check_print::run(cli, args),
         Some(Command::Slice(args)) => commands::slice::run(cli, args),
         Some(Command::Print(args)) => commands::print::run(cli, args),
+        Some(Command::Profile(args)) => commands::profile::run(cli, args),
         Some(Command::GcodeInfo(args)) => commands::gcode_info::run(cli, args),
         Some(Command::Template(args)) => commands::template::run(cli, args),
         Some(Command::Plate(args)) => commands::plate::run(cli, args),
