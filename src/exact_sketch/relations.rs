@@ -45,6 +45,68 @@ pub enum Relation {
     },
 }
 
+/// Explicit native transaction. A generic feature update cannot substitute
+/// for it, and none of these intents are serialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "gui")]
+pub(crate) enum RelationEdit {
+    AddHorizontal(CurveId),
+    AddVertical(CurveId),
+    Remove(RelationId),
+}
+
+#[cfg(feature = "gui")]
+impl RelationEdit {
+    /// Apply only the metadata decision to a draft. The caller must validate
+    /// the resulting geometry (or solve a preview) before committing.
+    pub(crate) fn apply(self, sketch: &mut ExactSketch) -> Result<RelationId, CadError> {
+        if let Self::Remove(target) = self {
+            let set = sketch
+                .relations
+                .as_mut()
+                .ok_or_else(|| bad("there are no saved relations to remove"))?;
+            let index = set
+                .items
+                .iter()
+                .position(|relation| relation.id() == target)
+                .ok_or_else(|| bad(format!("saved relation #{} does not exist", target.0)))?;
+            set.items.remove(index);
+            return Ok(target);
+        }
+        let mut set = sketch.relations.clone().unwrap_or(RelationSet {
+            version: VERSION,
+            next_relation_id: 1,
+            items: Vec::new(),
+        });
+        if set.items.len() >= MAX_CONSTRAINTS {
+            return Err(bad("the saved relation set is at its limit"));
+        }
+        let id = RelationId(set.next_relation_id);
+        let relation = match self {
+            Self::AddHorizontal(line) => Relation::Horizontal { id, line },
+            Self::AddVertical(line) => Relation::Vertical { id, line },
+            Self::Remove(_) => unreachable!(),
+        };
+        if let Some(existing) = set
+            .items
+            .iter()
+            .find(|existing| existing.equation() == relation.equation())
+        {
+            return Err(bad(format!(
+                "saved relation #{} already matches",
+                existing.id().0
+            )));
+        }
+        set.next_relation_id = set
+            .next_relation_id
+            .checked_add(1)
+            .ok_or_else(|| bad("saved relation IDs are exhausted"))?;
+        set.items.push(relation);
+        sketch.relations = Some(set);
+        Ok(id)
+    }
+}
+
 impl Relation {
     pub fn id(self) -> RelationId {
         match self {

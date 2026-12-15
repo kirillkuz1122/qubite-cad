@@ -155,6 +155,60 @@ pub(crate) fn stage(part: &mut Part, command: HistoryCommand) -> Result<Option<u
     Ok(focus_id)
 }
 
+/// Stage a single explicit saved relation change. Unlike a generic update,
+/// removal permits a metadata delta but no geometry movement. Creation can
+/// move existing numeric anchors, not replace the topology or operation.
+#[cfg(feature = "gui")]
+pub(crate) fn stage_relation_edit(
+    part: &mut Part,
+    position: usize,
+    kind: FeatureKind,
+    edit: crate::exact_sketch::relations::RelationEdit,
+) -> Result<(), CadError> {
+    use crate::exact_sketch::relations::RelationEdit;
+    use crate::part::Profile;
+
+    let feature = feature_at_mut(part, position)?;
+    let mut expected = feature.kind.clone();
+    let FeatureKind::Extrude {
+        profile: Profile::SketchV1 { sketch: wanted },
+        ..
+    } = &mut expected
+    else {
+        return Err(CadError::InvalidParameter(
+            "relation edit requires a saved exact extrusion".into(),
+        ));
+    };
+    let FeatureKind::Extrude {
+        profile: Profile::SketchV1 { sketch: actual },
+        ..
+    } = &kind
+    else {
+        return Err(CadError::InvalidParameter(
+            "relation edit cannot replace the exact profile".into(),
+        ));
+    };
+    edit.apply(wanted)?;
+    if !matches!(edit, RelationEdit::Remove(_)) && wanted.points.len() == actual.points.len() {
+        for (prior, next) in wanted.points.iter_mut().zip(&actual.points) {
+            if prior.id == next.id {
+                prior.xy = next.xy;
+            }
+        }
+    }
+    if expected != kind {
+        return Err(CadError::InvalidParameter(
+            "relation edit changed unrelated feature, profile or topology data".into(),
+        ));
+    }
+    validate_kind(&kind)?;
+    feature.kind = kind;
+    let id = feature.id;
+    part.clear_feature_expression_source(id);
+    normalize_rollback(part);
+    Ok(())
+}
+
 /// Обновляет имя в сообщении ошибки переименованной фичи.
 fn refresh_error_name(report: &mut EvalReport, part: &Part, position: usize) {
     let Some(FeatureStatus::Error { message }) = report.statuses.get_mut(position) else {
