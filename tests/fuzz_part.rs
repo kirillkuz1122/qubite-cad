@@ -1476,8 +1476,8 @@ fn examples_roundtrip_preserves_volume() {
     assert!(!files.is_empty(), "в examples/parts нет JSON-примеров");
     assert_eq!(
         files.len(),
-        17,
-        "ожидаются все 17 примеров из examples/parts"
+        18,
+        "ожидаются все 18 примеров из examples/parts"
     );
 
     for path in files {
