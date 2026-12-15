@@ -1253,6 +1253,16 @@ impl QcApp {
         }
     }
 
+    pub(super) fn toggle_saved_sketch_alignment(&mut self) {
+        if let Some(session) = self.sketch.as_mut()
+            && let Some(edit) = session.saved_edit.as_mut()
+        {
+            edit.toggle_alignment();
+            session.editor.entities = edit.projected_entities();
+            session.message = None;
+        }
+    }
+
     pub(super) fn studio_sketch_inspector(&mut self, ui: &mut egui::Ui) -> PanelAction {
         let c = self.studio.colors();
         let mut action = PanelAction::None;
@@ -1389,7 +1399,17 @@ impl QcApp {
             if ui.input(|input| input.key_pressed(egui::Key::F)) {
                 session.fit(rect);
             } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                action = PanelAction::SketchCancel;
+                if let Some(edit) = session
+                    .saved_edit
+                    .as_mut()
+                    .filter(|edit| edit.alignment_open())
+                {
+                    edit.toggle_alignment();
+                    session.editor.entities = edit.projected_entities();
+                    session.message = None;
+                } else {
+                    action = PanelAction::SketchCancel;
+                }
             } else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 action = PanelAction::PreviewSavedSketch;
             }
@@ -1490,7 +1510,15 @@ impl QcApp {
         {
             let world = session.to_world(rect, pos);
             if let Some(edit) = session.saved_edit.as_mut() {
-                edit.pick_anchor(world, SNAP_TOLERANCE_PX / f64::from(session.px_per_mm));
+                let tolerance = SNAP_TOLERANCE_PX / f64::from(session.px_per_mm);
+                if edit.alignment_open() {
+                    if edit.pick_line(world, tolerance) {
+                        session.editor.entities = edit.projected_entities();
+                        session.message = None;
+                    }
+                } else {
+                    edit.pick_anchor(world, tolerance);
+                }
             } else {
                 match session.editor.tool {
                     SketchTool::Select => {
@@ -1532,20 +1560,22 @@ impl QcApp {
             draw_sketch_axes(&painter, rect, &session, c);
         }
         draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, c);
-        if let Some((point, label)) = session
-            .saved_edit
-            .as_ref()
-            .and_then(SavedSketchEdit::highlighted_anchor)
-        {
-            let point = session.to_screen(rect, point);
-            painter.circle_stroke(point, 6.0, egui::Stroke::new(1.5, c.primary));
-            painter.text(
-                point + egui::vec2(8.0, -6.0),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::monospace(12.0),
-                c.primary,
-            );
+        if let Some(edit) = &session.saved_edit {
+            if edit.alignment_open() {
+                if let Some(line) = edit.alignment_overlay() {
+                    line.draw(&painter, |point| session.to_screen(rect, point), c);
+                }
+            } else if let Some((point, label)) = edit.highlighted_anchor() {
+                let point = session.to_screen(rect, point);
+                painter.circle_stroke(point, 6.0, egui::Stroke::new(1.5, c.primary));
+                painter.text(
+                    point + egui::vec2(8.0, -6.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    egui::FontId::monospace(12.0),
+                    c.primary,
+                );
+            }
         }
         draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap, c);
 
@@ -1912,7 +1942,13 @@ fn draw_sketch_overlay(
             session.editor.tool.label()
         },
     );
-    let mut detail = if session.saved_edit.is_some() {
+    let aligning = session
+        .saved_edit
+        .as_ref()
+        .is_some_and(SavedSketchEdit::alignment_open);
+    let mut detail = if aligning {
+        "ЛКМ выбирает отрезок · Разовое выравнивание".into()
+    } else if session.saved_edit.is_some() {
         "Черновик сохранённого контура · ЛКМ выбирает точку".into()
     } else {
         session
@@ -1950,7 +1986,9 @@ fn draw_sketch_overlay(
             c.error,
         );
     }
-    let hints = if session.saved_edit.is_some() {
+    let hints = if aligning {
+        "F вписать  ·  Esc к числовой правке"
+    } else if session.saved_edit.is_some() {
         "F вписать  ·  Enter предпросмотр правки  ·  Esc отменить"
     } else if rect.width() >= 500.0 {
         "ЛКМ точка  ·  СКМ/ПКМ пан  ·  колесо зум  ·  F вписать  ·  P точный ввод  ·  Enter предпросмотр"

@@ -6,6 +6,10 @@ use crate::exact_sketch::{Curve, CurveId, ExactSketch, MAX_COORD_MM, PointId};
 
 use super::*;
 
+#[path = "sketch_edit/alignment.rs"]
+mod alignment;
+use alignment::{Alignment, LineOverlay, Projection, StraightLine};
+
 #[derive(Clone, Copy)]
 enum NumberAddress {
     Anchor {
@@ -65,6 +69,15 @@ impl NumberAddress {
 
 fn invalid(message: impl Into<String>) -> CadError {
     CadError::InvalidParameter(message.into())
+}
+
+fn contains_expression(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Object(fields) => fields.values().any(contains_expression),
+        serde_json::Value::Array(items) => items.iter().any(contains_expression),
+        _ => false,
+    }
 }
 
 enum NumberInput {
@@ -157,6 +170,9 @@ pub(in crate::gui) struct SavedSketchEdit {
     pub(in crate::gui) axes: [&'static str; 2],
     controls: Vec<Control>,
     selected: usize,
+    straight_lines: Vec<StraightLine>,
+    numeric_geometry: bool,
+    alignment: Option<Alignment>,
 }
 
 pub(in crate::gui) struct SavedSketchUpdate {
@@ -223,6 +239,13 @@ impl SavedSketchEdit {
             };
             controls.push(Control::Anchor(point.id, [field(0)?, field(1)?]));
         }
+        let point_fields: BTreeMap<_, _> = sketch
+            .points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (point.id, index))
+            .collect();
+        let mut straight_lines = Vec::new();
         for (hole, contour) in std::iter::once((None, &sketch.outer)).chain(
             sketch
                 .holes
@@ -238,6 +261,15 @@ impl SavedSketchEdit {
                         &source,
                     )?;
                     controls.push(Control::Circle(id, field));
+                } else if let Curve::Line { id, start, end, .. } = *curve
+                    && let (Some(first), Some(second)) =
+                        (point_fields.get(&start), point_fields.get(&end))
+                {
+                    straight_lines.push(StraightLine {
+                        id,
+                        points: [start, end],
+                        fields: [*first, *second],
+                    });
                 }
             }
         }
@@ -269,6 +301,14 @@ impl SavedSketchEdit {
                     .any(|field| matches!(field.input, NumberInput::Literal(_)))
             })
             .unwrap_or(0);
+        straight_lines.sort_unstable_by_key(|line| line.id);
+        let numeric_geometry = controls
+            .iter()
+            .flat_map(Control::fields)
+            .all(|field| matches!(field.input, NumberInput::Literal(_)))
+            && !source
+                .pointer("/profile/sketch/plane")
+                .is_some_and(contains_expression);
         Ok(Self {
             feature_id: feature.id,
             feature_name: feature.display_name(),
@@ -277,17 +317,115 @@ impl SavedSketchEdit {
             axes,
             controls,
             selected,
+            straight_lines,
+            numeric_geometry,
+            alignment: None,
         })
+    }
+
+    pub(in crate::gui) fn alignment_state(&self) -> (bool, bool, bool) {
+        (
+            !self.straight_lines.is_empty(),
+            self.alignment.is_some(),
+            self.alignment.as_ref().is_none_or(Alignment::ready),
+        )
+    }
+
+    pub(in crate::gui) fn alignment_open(&self) -> bool {
+        self.alignment.is_some()
+    }
+
+    pub(in crate::gui) fn toggle_alignment(&mut self) {
+        if self.alignment.take().is_none() && !self.straight_lines.is_empty() {
+            self.alignment = Some(Alignment::default());
+        }
+    }
+
+    fn checked_alignment_input(&self) -> Result<ExactSketch, CadError> {
+        if !self.numeric_geometry {
+            return Err(invalid(
+                "Выравнивание доступно только для числового эскиза.",
+            ));
+        }
+        let mut sketch = self.base.clone();
+        for control in &self.controls {
+            for field in control.fields() {
+                let proposed = field
+                    .proposed()
+                    .map_err(|error| invalid(format!("{}: {error}", control.label())))?;
+                if let Some(value) = proposed {
+                    field.address.set(&mut sketch, value)?;
+                }
+            }
+        }
+        Ok(sketch)
+    }
+
+    fn projection(&self) -> Option<&Projection> {
+        self.alignment.as_ref().and_then(Alignment::projection)
+    }
+
+    fn override_position(field: &NumberField, projection: Option<&Projection>) -> Option<f64> {
+        let NumberAddress::Anchor { id, axis, .. } = field.address else {
+            return None;
+        };
+        projection.and_then(|projection| projection.coordinate(id, axis))
     }
 
     fn proposed_sketch(&self) -> ExactSketch {
         let mut sketch = self.base.clone();
+        let projection = self.projection();
         for field in self.controls.iter().flat_map(Control::fields) {
-            if let Ok(Some(value)) = field.proposed() {
+            let value = Self::override_position(field, projection)
+                .or_else(|| field.proposed().ok().flatten());
+            if let Some(value) = value {
                 let _ = field.address.set(&mut sketch, value);
             }
         }
         sketch
+    }
+
+    fn line_endpoints(&self, line: StraightLine, projection: Option<&Projection>) -> [[f64; 2]; 2] {
+        line.fields.map(|index| {
+            let fields = self.controls[index].fields();
+            std::array::from_fn(|axis| {
+                let field = &fields[axis];
+                Self::override_position(field, projection)
+                    .or_else(|| field.proposed().ok().flatten())
+                    .unwrap_or(field.baseline)
+            })
+        })
+    }
+
+    pub(in crate::gui) fn alignment_overlay(&self) -> Option<LineOverlay> {
+        let line = self.straight_lines[*self.alignment.as_ref()?.line.as_ref()?];
+        Some(LineOverlay {
+            id: line.id,
+            before: self.line_endpoints(line, None),
+            after: self.line_endpoints(line, self.projection()),
+        })
+    }
+
+    pub(in crate::gui) fn pick_line(&mut self, world: [f64; 2], tolerance: f64) -> bool {
+        if !self.numeric_geometry {
+            return false;
+        }
+        let projection = self.projection();
+        let nearest = self
+            .straight_lines
+            .iter()
+            .enumerate()
+            .map(|(index, &line)| {
+                let [start, end] = self.line_endpoints(line, projection);
+                (index, distance_to_segment(world, start, end))
+            })
+            .filter(|&(_, distance)| distance <= tolerance)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        nearest.is_some_and(|(index, _)| {
+            self.alignment
+                .as_mut()
+                .is_some_and(|alignment| alignment.select(index))
+        })
     }
 
     pub(in crate::gui) fn projected_entities(&self) -> Vec<SketchEntity> {
@@ -365,6 +503,11 @@ impl SavedSketchEdit {
                 "Профиль изменился. Откройте редактирование заново.",
             ));
         }
+        let projection = self
+            .alignment
+            .as_ref()
+            .map(Alignment::require_projection)
+            .transpose()?;
         let mut source = part.feature_value_preserving_expressions(feature);
         let mut changed = false;
         for control in &self.controls {
@@ -372,7 +515,10 @@ impl SavedSketchEdit {
                 let value = field
                     .proposed()
                     .map_err(|err| invalid(format!("{}: {err}", control.label())))?;
-                let Some(value) = value else { continue };
+                let value = Self::override_position(field, projection).or(value);
+                let Some(value) = value.filter(|value| *value != field.baseline) else {
+                    continue;
+                };
                 let Some(raw) = source
                     .pointer_mut(&field.address.pointer())
                     .filter(|raw| raw.is_number())
@@ -407,6 +553,37 @@ impl SavedSketchEdit {
         c: workbench::StudioColors,
         error: Option<&str>,
     ) -> (PanelAction, bool) {
+        if let Some(alignment) = self.alignment.as_mut() {
+            let next = alignment.controls(
+                ui,
+                c,
+                &self.straight_lines,
+                self.axes,
+                self.numeric_geometry,
+            );
+            if next.close {
+                self.toggle_alignment();
+                return (PanelAction::None, true);
+            }
+            if next.calculate {
+                let checked = self.checked_alignment_input();
+                if let Some(alignment) = self.alignment.as_mut() {
+                    alignment.calculate(checked, &self.straight_lines, self.axes);
+                }
+            }
+            let changed = next.changed || next.calculate;
+            if let Some(error) = error.filter(|_| !changed) {
+                ui.colored_label(c.error, error);
+            }
+            return (
+                if next.preview {
+                    PanelAction::PreviewSavedSketch
+                } else {
+                    PanelAction::None
+                },
+                changed,
+            );
+        }
         workbench::eyebrow(ui, "ИСТОРИЯ  /  ТОЧНЫЙ ЭСКИЗ", c);
         ui.heading("Правка эскиза");
         ui.colored_label(
@@ -417,6 +594,11 @@ impl SavedSketchEdit {
             ),
         );
         ui.weak("Выберите точку на чертеже или поле в списке. Топология и плоскость не меняются.");
+        if !self.straight_lines.is_empty() && ui.button("Выровнять отрезок…").clicked()
+        {
+            self.toggle_alignment();
+            return (PanelAction::None, true);
+        }
         ui.add_space(6.0);
         egui::ComboBox::from_id_salt("qc-saved-sketch-control")
             .selected_text(self.controls[self.selected].label())

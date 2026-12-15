@@ -369,15 +369,38 @@ impl QcApp {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     if self.operation.is_none() && self.editing_saved_sketch() {
+                        let (has_lines, aligning, can_preview) = self
+                            .sketch
+                            .as_ref()
+                            .and_then(|session| session.saved_edit.as_ref())
+                            .map_or((false, false, false), |edit| edit.alignment_state());
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
+                                if has_lines
+                                    && ribbon_button(
+                                        ui,
+                                        Icon::Minus,
+                                        "Выровнять",
+                                        "Выровнять отрезок по оси эскиза, не сохраняя ограничение",
+                                        aligning,
+                                        true,
+                                        c,
+                                    )
+                                    .clicked()
+                                {
+                                    self.toggle_saved_sketch_alignment();
+                                }
                                 if ribbon_button(
                                     ui,
                                     Icon::Check,
                                     "Предпросмотр правки",
-                                    "Проверить правку на всей детали (Enter)",
+                                    if can_preview {
+                                        "Проверить правку на всей детали (Enter)"
+                                    } else {
+                                        "Сначала рассчитать изменения в 2D"
+                                    },
                                     false,
-                                    true,
+                                    can_preview,
                                     c,
                                 )
                                 .clicked()

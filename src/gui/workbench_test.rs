@@ -1304,3 +1304,6 @@ fn workbench_saved_sketch_edit_roundtrips_an_actual_browser_part_document() {
     reopened.set_parameter("thick", "7").unwrap();
     assert!((reopened.volume().unwrap() - final_volume / 5.0 * 7.0).abs() < 1e-6);
 }
+
+#[path = "sketch_edit/alignment_test.rs"]
+mod alignment;
