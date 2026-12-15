@@ -83,6 +83,8 @@ pub(crate) enum PanelAction {
     AddFilletAll,
     /// Добавить фичу фаски всех рёбер.
     AddChamferAll,
+    /// Повторить выбранную фичу вокруг центра габаритов детали.
+    AddCircularPattern,
     /// Войти в режим 2D-эскиза.
     StartSketch,
     /// Собрать профиль эскиза и создать фичу Extrude.
@@ -259,6 +261,8 @@ pub(crate) struct FeatureEditor {
     of: String,
     /// Черновик `count` для `LinearPattern`.
     count: String,
+    /// Ось кругового массива.
+    pattern_axis: crate::part::Axis,
     /// Черновики шага `dx`/`dy`/`dz` для `LinearPattern`.
     step: [String; 3],
     /// Черновик `plane` для `Mirror`.
@@ -285,6 +289,7 @@ impl FeatureEditor {
             edges: String::new(),
             of: "0".to_string(),
             count: "2".to_string(),
+            pattern_axis: crate::part::Axis::Z,
             step: std::array::from_fn(|_| "0".to_string()),
             mirror_plane: "yz".to_string(),
             offset: "0".to_string(),
@@ -417,6 +422,19 @@ impl FeatureEditor {
                     source_text(source, "dy", None, dy),
                     source_text(source, "dz", None, dz),
                 ];
+            }
+            FeatureKind::CircularPattern {
+                source_id,
+                axis,
+                at,
+                angle_deg,
+                count,
+            } => {
+                self.of = source_id.to_string();
+                self.count = count.to_string();
+                self.pattern_axis = axis;
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
+                self.height = source_text(source, "angle_deg", None, angle_deg);
             }
             FeatureKind::Mirror { of, plane, offset } => {
                 self.of = of.to_string();
@@ -578,6 +596,17 @@ impl FeatureEditor {
                 dx: parser.float("dx", JsonPath::Scalar("dx"), &self.step[0])?,
                 dy: parser.float("dy", JsonPath::Scalar("dy"), &self.step[1])?,
                 dz: parser.float("dz", JsonPath::Scalar("dz"), &self.step[2])?,
+                count: parser.uint("count", &self.count)?,
+            },
+            FeatureKind::CircularPattern { .. } => FeatureKind::CircularPattern {
+                source_id: parser.uint("source_id", &self.of)?,
+                axis: self.pattern_axis,
+                at,
+                angle_deg: parser.float(
+                    "angle_deg",
+                    JsonPath::Scalar("angle_deg"),
+                    &self.height,
+                )?,
                 count: parser.uint("count", &self.count)?,
             },
             FeatureKind::Mirror { .. } => FeatureKind::Mirror {
@@ -1049,6 +1078,10 @@ fn feature_field_path(kind: &FeatureKind, key: &str) -> Result<JsonPath, CadErro
             "dz" => Some(JsonPath::Scalar("dz")),
             _ => None,
         },
+        FeatureKind::CircularPattern { .. } => match key.as_str() {
+            "angle_deg" => Some(JsonPath::Scalar("angle_deg")),
+            _ => at(&key),
+        },
         FeatureKind::Mirror { .. } => match key.as_str() {
             "offset" => Some(JsonPath::Scalar("offset")),
             _ => None,
@@ -1213,6 +1246,21 @@ pub(crate) fn feature_editor_ui(
                     number_row(ui, "dy", &mut editor.step[1]);
                     number_row(ui, "dz", &mut editor.step[2]);
                 }
+                FeatureKind::CircularPattern { .. } => {
+                    use crate::part::Axis;
+                    number_row(ui, "ID источника", &mut editor.of);
+                    number_row(ui, "Вхождений", &mut editor.count);
+                    number_row(ui, "Угол охвата (°)", &mut editor.height);
+                    ui.label("Ось вращения");
+                    egui::ComboBox::from_id_salt("qc-circular-pattern-axis")
+                        .selected_text(format!("{:?}", editor.pattern_axis))
+                        .show_ui(ui, |ui| {
+                            for (axis, label) in [(Axis::X, "X"), (Axis::Y, "Y"), (Axis::Z, "Z")] {
+                                ui.selectable_value(&mut editor.pattern_axis, axis, label);
+                            }
+                        });
+                    ui.end_row();
+                }
                 FeatureKind::Mirror { .. } => {
                     number_row(ui, "of (индекс)", &mut editor.of);
                     number_row(ui, "plane (yz/xz/xy)", &mut editor.mirror_plane);
@@ -1250,6 +1298,9 @@ pub(crate) fn feature_editor_ui(
             number_row(ui, "at x", &mut editor.at[0]);
             number_row(ui, "at y", &mut editor.at[1]);
             number_row(ui, "at z", &mut editor.at[2]);
+            if matches!(feature.kind, FeatureKind::CircularPattern { .. }) {
+                return;
+            }
             ui.label("режим");
             egui::ComboBox::from_id_salt("qc-feature-mode")
                 .selected_text(mode_label(editor.mode))
@@ -1261,6 +1312,17 @@ pub(crate) fn feature_editor_ui(
             ui.end_row();
         });
 
+    if feature.enabled
+        && feature.kind.can_be_circular_pattern_source()
+        && ui
+            .button("Круговой массив")
+            .on_hover_text(
+                "Повторить выбранный инструмент вокруг центра детали (4 вхождения, ось Z)",
+            )
+            .clicked()
+    {
+        action = PanelAction::AddCircularPattern;
+    }
     ui.horizontal(|ui| {
         if ui.button("Применить").clicked() {
             action = PanelAction::Apply;
@@ -1290,6 +1352,7 @@ pub(crate) fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::FilletEdges { .. } => "◜",
         FeatureKind::ChamferEdges { .. } => "◸",
         FeatureKind::LinearPattern { .. } => "⋯",
+        FeatureKind::CircularPattern { .. } => "↻",
         FeatureKind::Mirror { .. } => "⇄",
         FeatureKind::Step { .. } => "⬇",
         FeatureKind::Loft { .. } => "◫",
@@ -1410,6 +1473,16 @@ pub(crate) fn feature_params(feature: &Feature) -> String {
             count,
         } => (
             format!("of={of}, {count}×({dx:.2}, {dy:.2}, {dz:.2})"),
+            None,
+        ),
+        FeatureKind::CircularPattern {
+            source_id,
+            axis,
+            angle_deg,
+            count,
+            ..
+        } => (
+            format!("#{source_id}, {count} шт., {axis:?}, {angle_deg:.1}°"),
             None,
         ),
         FeatureKind::Mirror { of, plane, offset } => {

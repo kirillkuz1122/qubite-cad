@@ -8,7 +8,7 @@
 
 - **Примитивы и булевы операции:** `box`, `cylinder`, `sphere`, `cone`; `add` / `cut` / `intersect`.
 - **2D → 3D:** `extrude` (`circle`, `polygon`, `plate` с круглыми отверстиями), `sketch_extrude` (2D-скетчер с ограничениями и LM-решателем), `revolve`.
-- **Продвинутая геометрия:** `loft`, `sweep`, `coil`, `thread` (метрическая резьба M3…M20), `hole` (сквозное/глухое), `shell`, `fillet_all`/`chamfer_all` и `fillet_edges`/`chamfer_edges`, `linear_pattern`, `mirror`, `scale`, `split`, `offset`, `text` (шрифт 5×7), `rib`, импорт `step`.
+- **Продвинутая геометрия:** `loft`, `sweep`, `coil`, `thread` (метрическая резьба M3…M20), `hole` (сквозное/глухое), `shell`, `fillet_all`/`chamfer_all` и `fillet_edges`/`chamfer_edges`, `linear_pattern`, [`circular_pattern`](docs/CIRCULAR-PATTERN.md), `mirror`, `scale`, `split`, `offset`, `text` (шрифт 5×7), `rib`, импорт `step`.
 - **Параметры и выражения:** таблица `parameters` (числа или строки-выражения `width / 2`, `sqrt`, `sin`, `min`, `max`, …) в числовых полях фич; `qc params list|set|eval`; пересчёт без потери выражений.
 - **Параметрический `part.json` (schema v2):** история фич с `id`, `name`, `enabled`, `rollback` (откат до шага); старые v1-файлы читаются и мигрируют в v2.
 - **Материал как поле модели:** блок `material` (`id`, переопределения плотности/цены) — типизированное поле `Part`, переживает все сохранения; `qc set-material <part.json> <ID|none> [--density] [--price] [--clear]`, `--material` в `qc measure`/`report`/`print`/`export`, наследование в `qc csv` и масса/цена по материалу каждой детали в `qc batch`.

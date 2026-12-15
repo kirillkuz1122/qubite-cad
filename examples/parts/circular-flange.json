@@ -1,0 +1,16 @@
+{
+  "schema_version": 2,
+  "name": "Печатный фланец с четырьмя отверстиями",
+  "units": "mm",
+  "parameters": {
+    "outer_radius": 24,
+    "bolt_radius": 16,
+    "hole_radius": 2.2,
+    "thickness": 5
+  },
+  "features": [
+    { "id": 10, "type": "cylinder", "radius": "outer_radius", "height": "thickness" },
+    { "id": 20, "type": "hole", "radius": "hole_radius", "at": ["bolt_radius", 0, "thickness"] },
+    { "id": 30, "type": "circular_pattern", "source_id": 20, "axis": "z", "count": 4 }
+  ]
+}

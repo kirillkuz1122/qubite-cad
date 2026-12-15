@@ -61,7 +61,7 @@ pub struct FeatureAddArgs {
     /// Тип фичи (text/rib/thread/scale/split/offset/step/coil используются с
     /// JSON-полями): box, cylinder, sphere, cone, extrude, revolve, loft, sweep,
     /// coil, thread, scale, split, offset, text, rib, fillet_all, chamfer_all,
-    /// hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror; для
+    /// hole, shell, fillet_edges, chamfer_edges, linear_pattern, circular_pattern, mirror; для
     /// step/sketch_extrude используйте --feature-json.
     #[arg(long = "type", value_name = "TYPE")]
     pub kind_type: Option<String>,

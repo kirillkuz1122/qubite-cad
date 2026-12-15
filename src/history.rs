@@ -512,6 +512,13 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
             dz: 0.0,
             count: 2,
         },
+        "circular_pattern" => FeatureKind::CircularPattern {
+            source_id: 1,
+            axis: crate::part::Axis::Z,
+            at,
+            angle_deg: 360.0,
+            count: 4,
+        },
         "mirror" => FeatureKind::Mirror {
             of: 0,
             plane: "yz".to_string(),
@@ -545,7 +552,7 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
             return Err(CadError::InvalidParameter(format!(
                 "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, \
                  loft, sweep, coil, thread, scale, split, offset, step, text, rib, fillet_all, \
-                 chamfer_all, hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror)"
+                 chamfer_all, hole, shell, fillet_edges, chamfer_edges, linear_pattern, circular_pattern, mirror)"
             )));
         }
     };

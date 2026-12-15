@@ -131,7 +131,7 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
 fn feature_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|thread|scale|split|offset|step|text|rib|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?), text — плоская надпись шрифтом 5×7 (text, height, depth, at?, mode add|cut), rib — ребро жёсткости (start, end, thickness, height, mode), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
+        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|thread|scale|split|offset|step|text|rib|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|circular_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?), text — плоская надпись шрифтом 5×7 (text, height, depth, at?, mode add|cut), rib — ребро жёсткости (start, end, thickness, height, mode), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance), circular_pattern — круговой массив предыдущего инструмента (source_id из list_features, axis?, at?, angle_deg?, count?). step импортирует STEP-файл из sandbox (path относительно --root).",
         "properties": {
             "type": {
                 "type": "string",
@@ -140,7 +140,7 @@ fn feature_schema() -> Value {
                     "sketch_extrude", "revolve", "loft", "sweep", "coil",
                     "thread", "scale", "split", "offset", "step", "text", "rib",
                     "fillet_all", "chamfer_all", "hole", "shell",
-                    "fillet_edges", "chamfer_edges", "linear_pattern", "mirror"
+                    "fillet_edges", "chamfer_edges", "linear_pattern", "circular_pattern", "mirror"
                 ]
             },
             "name": { "type": "string", "maxLength": 128 },
@@ -2204,6 +2204,7 @@ fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<V
             let name = feature.name.as_deref();
             let mut map = Map::new();
             map.insert("index".to_string(), json!(index));
+            map.insert("id".to_string(), json!(feature.id));
             map.insert("type".to_string(), json!(feature_type_name(feature)));
             if let Some(name) = name {
                 map.insert("name".to_string(), json!(name));

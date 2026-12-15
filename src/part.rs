@@ -108,7 +108,7 @@ pub const UNITS_MM: &str = "mm";
 /// Ограничение длины имени фичи, символов.
 pub const MAX_FEATURE_NAME_LEN: usize = 64;
 
-/// Максимум копий линейного массива (`linear_pattern.count`).
+/// Максимальное число вхождений в массив, включая исходную фичу.
 pub const MAX_PATTERN_COUNT: u32 = 1000;
 
 /// Ограничение длины строки фичи `text`, символов.
@@ -866,6 +866,26 @@ pub enum FeatureKind {
         #[serde(default = "default_pattern_count")]
         count: u32,
     },
+    /// Круговой массив инструмента уже построенной фичи.
+    ///
+    /// Полный оборот распределяет вхождения равномерно, не дублируя
+    /// исходное; неполный включает последнее вхождение на заданном угле.
+    CircularPattern {
+        /// Стабильный ID предыдущей фичи (не её индекс в списке).
+        source_id: u32,
+        /// Направление оси вращения: x, y или z.
+        #[serde(default)]
+        axis: Axis,
+        /// Точка, через которую проходит ось вращения.
+        #[serde(default)]
+        at: [f64; 3],
+        /// Знаковый угол охвата (градусы), по умолчанию полный оборот.
+        #[serde(default = "full_rotation_deg")]
+        angle_deg: f64,
+        /// Число вхождений, включая исходное.
+        #[serde(default = "default_pattern_count")]
+        count: u32,
+    },
     /// Зеркальная копия инструмента фичи `of` относительно плоскости
     /// (`"yz"`, `"xz"` или `"xy"`), применённая в том же режиме; не имеет `mode`.
     Mirror {
@@ -881,6 +901,10 @@ pub enum FeatureKind {
     },
 }
 
+fn full_rotation_deg() -> f64 {
+    360.0
+}
+
 impl FeatureKind {
     /// `true`, если фича — операция над телом, а не примитив с `mode`.
     pub fn is_body_operation(&self) -> bool {
@@ -892,11 +916,18 @@ impl FeatureKind {
                 | FeatureKind::FilletEdges { .. }
                 | FeatureKind::ChamferEdges { .. }
                 | FeatureKind::LinearPattern { .. }
+                | FeatureKind::CircularPattern { .. }
                 | FeatureKind::Mirror { .. }
                 | FeatureKind::Scale { .. }
                 | FeatureKind::Split { .. }
                 | FeatureKind::Offset { .. }
         )
+    }
+
+    /// Может ли круговой массив повторить этот инструмент как единое тело.
+    pub fn can_be_circular_pattern_source(&self) -> bool {
+        matches!(self.mode(), Some(Mode::Add | Mode::Cut))
+            && !matches!(self, FeatureKind::Text { .. })
     }
 
     /// Машинное имя типа (совпадает с тегом JSON), для ошибок, CLI и MCP.
@@ -924,6 +955,7 @@ impl FeatureKind {
             FeatureKind::FilletEdges { .. } => "fillet_edges",
             FeatureKind::ChamferEdges { .. } => "chamfer_edges",
             FeatureKind::LinearPattern { .. } => "linear_pattern",
+            FeatureKind::CircularPattern { .. } => "circular_pattern",
             FeatureKind::Mirror { .. } => "mirror",
             FeatureKind::Text { .. } => "text",
             FeatureKind::Rib { .. } => "rib",
@@ -955,6 +987,7 @@ impl FeatureKind {
             FeatureKind::FilletEdges { .. } => "FilletEdges",
             FeatureKind::ChamferEdges { .. } => "ChamferEdges",
             FeatureKind::LinearPattern { .. } => "LinearPattern",
+            FeatureKind::CircularPattern { .. } => "CircularPattern",
             FeatureKind::Mirror { .. } => "Mirror",
             FeatureKind::Text { .. } => "Text",
             FeatureKind::Rib { .. } => "Rib",
@@ -970,6 +1003,7 @@ impl FeatureKind {
             | FeatureKind::FilletEdges { .. }
             | FeatureKind::ChamferEdges { .. }
             | FeatureKind::LinearPattern { .. }
+            | FeatureKind::CircularPattern { .. }
             | FeatureKind::Mirror { .. }
             | FeatureKind::Scale { .. }
             | FeatureKind::Split { .. }
@@ -1065,6 +1099,7 @@ impl Feature {
     /// - `Shell`: `thickness` (`t`);
     /// - `FilletEdges`: `radius`; `ChamferEdges`: `distance`;
     /// - `LinearPattern`: `of`, `dx`, `dy`, `dz`, `count`;
+    /// - `CircularPattern`: `source_id`, `angle_deg`, `count`, `at_x/at_y/at_z`;
     /// - `Mirror`: `of`, `offset`;
     /// - `Scale`: `factor`, `center_x`/`center_y`/`center_z`;
     /// - `Split`: `point_*`, `normal_*`;
@@ -1302,6 +1337,33 @@ impl Feature {
                     false
                 }
             }
+            FeatureKind::CircularPattern {
+                source_id,
+                at,
+                angle_deg,
+                count,
+                ..
+            } => match key.as_str() {
+                "angle_deg" => {
+                    *angle_deg = value;
+                    true
+                }
+                "count" | "source_id" => {
+                    if !(1.0..=f64::from(u32::MAX)).contains(&value) || value.fract() != 0.0 {
+                        return Err(CadError::InvalidParameter(format!(
+                            "{key}: требуется целое число в диапазоне 1..={}",
+                            u32::MAX
+                        )));
+                    }
+                    if key == "count" {
+                        *count = value as u32;
+                    } else {
+                        *source_id = value as u32;
+                    }
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
             FeatureKind::LinearPattern {
                 of,
                 dx,
@@ -1422,6 +1484,7 @@ impl Feature {
             | FeatureKind::FilletEdges { .. }
             | FeatureKind::ChamferEdges { .. }
             | FeatureKind::LinearPattern { .. }
+            | FeatureKind::CircularPattern { .. }
             | FeatureKind::Mirror { .. }
             | FeatureKind::Scale { .. }
             | FeatureKind::Split { .. }
@@ -2340,6 +2403,9 @@ pub(crate) fn apply_kind(
             fillet::chamfer_selected_edges(solid_as_body(solid)?, *distance, edges)
         }
         FeatureKind::LinearPattern { .. } => apply_pattern(solid, features, index, base_dir),
+        FeatureKind::CircularPattern { .. } => {
+            apply_circular_pattern(solid, features, index, base_dir)
+        }
         FeatureKind::Mirror { .. } => apply_mirror(solid, features, index, base_dir),
         FeatureKind::Scale { factor, center } => {
             apply_scale(solid_as_body(solid)?, *factor, *center)
@@ -2513,6 +2579,146 @@ fn apply_pattern(
     Ok(current)
 }
 
+/// Повторяет инструмент, а не уже построенное тело. Для сквозного
+/// отверстия длина каждой копии вычисляется вдоль её новой оси.
+fn apply_circular_pattern(
+    solid: Option<&Solid>,
+    features: &[Feature],
+    index: usize,
+    base_dir: Option<&Path>,
+) -> Result<Solid, CadError> {
+    let body = solid_as_body(solid)?;
+    let FeatureKind::CircularPattern {
+        source_id,
+        axis,
+        at,
+        angle_deg,
+        count,
+    } = &features[index].kind
+    else {
+        unreachable!("apply_circular_pattern called for non-pattern feature");
+    };
+    validate_circular_pattern(*source_id, *at, *angle_deg, *count)?;
+    let source = features[..index]
+        .iter()
+        .find(|f| f.id == *source_id)
+        .ok_or_else(|| {
+            CadError::InvalidParameter(format!(
+                "circular_pattern.source_id: #{source_id} должен ссылаться на предыдущую фичу"
+            ))
+        })?;
+    if !source.enabled {
+        return Err(CadError::InvalidParameter(format!(
+            "circular_pattern.source_id: фича #{source_id} подавлена"
+        )));
+    }
+    let mode = match source.kind.mode() {
+        Some(mode) if source.kind.can_be_circular_pattern_source() => mode,
+        _ => {
+            return Err(CadError::InvalidParameter(format!(
+                "circular_pattern.source_id: фича #{source_id} должна строить единый инструмент в режиме add или cut (кроме text)"
+            )));
+        }
+    };
+    if *count == 1 {
+        return Ok(body.clone());
+    }
+    let pivot = DVec3::from_array(*at);
+    let direction = axis.vector();
+    let increments = if angle_deg.abs() == 360.0 {
+        *count
+    } else {
+        *count - 1
+    };
+    let radians_step = angle_deg.to_radians() / f64::from(increments);
+    enum Tool {
+        Fixed(Solid),
+        ThroughHole {
+            radius: f64,
+            center: DVec3,
+            bounds: [DVec3; 2],
+        },
+    }
+    let tool = match &source.kind {
+        FeatureKind::Hole {
+            depth: None,
+            radius,
+            at,
+            ..
+        } => Tool::ThroughHole {
+            radius: *radius,
+            center: DVec3::from_array(*at),
+            bounds: body.bounding_box(),
+        },
+        _ => Tool::Fixed(build_tool(&source.kind, Some(body), base_dir)?),
+    };
+    let mut copies = Vec::with_capacity((*count - 1) as usize);
+    for k in 1..*count {
+        let angle = radians_step * f64::from(k);
+        let rotated = match &tool {
+            Tool::ThroughHole {
+                radius,
+                center,
+                bounds: [min, max],
+            } => {
+                let (sin, cos) = angle.sin_cos();
+                let rotate = |v: DVec3| {
+                    v * cos + direction.cross(v) * sin + direction * direction.dot(v) * (1.0 - cos)
+                };
+                let axis = rotate(DVec3::Z);
+                let center = pivot + rotate(*center - pivot);
+                // The projections of an axis-aligned box have extrema at the
+                // corners selected by the signs of the projection axis.
+                let a = (*min - center) * axis;
+                let b = (*max - center) * axis;
+                let start = a.min(b).element_sum() - 1.0;
+                let end = a.max(b).element_sum() + 1.0;
+                Solid::cylinder(*radius, axis * (end - start)).translate(center + axis * start)
+            }
+            Tool::Fixed(tool) => tool.clone().rotate(pivot, direction, angle),
+        };
+        copies.push(rotated);
+    }
+    // Fuse/cut in one OCCT pass, not one full rebuild of the body per
+    // occurrence. This also handles copies that connect through one another.
+    let expression = copies
+        .iter()
+        .fold(cadrum::Boolean::from(body), |expr, copy| {
+            if mode == Mode::Add {
+                expr + copy
+            } else {
+                expr - copy
+            }
+        });
+    expression.build().map_err(|_| CadError::BooleanFailed)
+}
+
+fn validate_circular_pattern(
+    source_id: u32,
+    at: [f64; 3],
+    angle_deg: f64,
+    count: u32,
+) -> Result<(), CadError> {
+    if source_id == 0 {
+        return Err(CadError::InvalidParameter(
+            "circular_pattern.source_id: ID должен быть положительным".to_string(),
+        ));
+    }
+    finite_point("at", at)?;
+    if !angle_deg.is_finite() || !(1e-6..=360.0).contains(&angle_deg.abs()) {
+        return Err(CadError::InvalidParameter(
+            "circular_pattern.angle_deg: модуль угла должен быть в диапазоне 0.000001..=360"
+                .to_string(),
+        ));
+    }
+    if !(1..=MAX_PATTERN_COUNT).contains(&count) {
+        return Err(CadError::InvalidParameter(format!(
+            "count: допустимо 1..={MAX_PATTERN_COUNT}, получено {count}"
+        )));
+    }
+    Ok(())
+}
+
 /// Зеркальная копия инструмента `of` относительно плоскости.
 fn apply_mirror(
     solid: Option<&Solid>,
@@ -2550,7 +2756,7 @@ fn solid_as_body(solid: Option<&Solid>) -> Result<&Solid, CadError> {
     solid.ok_or_else(|| {
         CadError::InvalidParameter(
             "операция над телом (fillet_all, chamfer_all, shell, fillet_edges, \
-             chamfer_edges, linear_pattern, mirror, scale, split, offset) применяется \
+             chamfer_edges, linear_pattern, circular_pattern, mirror, scale, split, offset) применяется \
              к уже построенному телу и не может быть первой фичей"
                 .to_string(),
         )
@@ -2745,6 +2951,13 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
             }
             Ok(())
         }
+        FeatureKind::CircularPattern {
+            source_id,
+            at,
+            angle_deg,
+            count,
+            ..
+        } => validate_circular_pattern(*source_id, *at, *angle_deg, *count),
         FeatureKind::Mirror { plane, offset, .. } => {
             if !matches!(
                 plane.trim().to_ascii_lowercase().as_str(),
@@ -4215,6 +4428,7 @@ fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, S
         | FeatureKind::FilletEdges { .. }
         | FeatureKind::ChamferEdges { .. }
         | FeatureKind::LinearPattern { .. }
+        | FeatureKind::CircularPattern { .. }
         | FeatureKind::Mirror { .. }
         | FeatureKind::Scale { .. }
         | FeatureKind::Split { .. }

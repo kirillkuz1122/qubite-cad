@@ -1376,6 +1376,45 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 }
             }
         }
+        "circular_pattern" => {
+            let source_id = required_uint(obj, "source_id", BASE)?;
+            if !(1..=u64::from(u32::MAX)).contains(&source_id) {
+                return Err(
+                    ToolError::new(E_ARG, "source_id: ожидается положительный ID")
+                        .with_path(format!("{BASE}/source_id")),
+                );
+            }
+            optional_at(obj, BASE)?;
+            if let Some(axis) = obj.get("axis")
+                && !matches!(axis.as_str(), Some("x" | "y" | "z"))
+            {
+                return Err(ToolError::new(E_ARG, "axis: допустимо x, y или z")
+                    .with_path(format!("{BASE}/axis")));
+            }
+            optional_number(obj, "angle_deg", BASE)?;
+            if let Some(angle) = obj.get("angle_deg").and_then(Value::as_f64)
+                && !(1e-6..=360.0).contains(&angle.abs())
+            {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "angle_deg: модуль угла должен быть в диапазоне 0.000001..=360",
+                )
+                .with_path(format!("{BASE}/angle_deg")));
+            }
+            if let Some(count) = optional_uint(obj, "count", BASE)? {
+                if count == 0 {
+                    return Err(ToolError::new(E_ARG, "count: ожидается не меньше 1")
+                        .with_path(format!("{BASE}/count")));
+                }
+                if count > u64::from(MAX_PATTERN_COUNT) {
+                    return Err(ToolError::new(
+                        E_LIMIT,
+                        format!("count: допустимо 1..={MAX_PATTERN_COUNT}, получено {count}"),
+                    )
+                    .with_path(format!("{BASE}/count")));
+                }
+            }
+        }
         "mirror" => {
             required_uint(obj, "of", BASE)?;
             if let Some(plane) = obj.get("plane") {
@@ -1394,7 +1433,7 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
                      extrude, sketch_extrude, revolve, loft, sweep, coil, thread, scale, split, \
                      offset, step, text, rib, fillet_all, chamfer_all, hole, shell, fillet_edges, \
-                     chamfer_edges, linear_pattern, mirror"
+                     chamfer_edges, linear_pattern, circular_pattern, mirror"
                 ),
             )
             .with_path(format!("{BASE}/type")));
@@ -1441,6 +1480,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::FilletEdges { .. } => "fillet_edges",
         FeatureKind::ChamferEdges { .. } => "chamfer_edges",
         FeatureKind::LinearPattern { .. } => "linear_pattern",
+        FeatureKind::CircularPattern { .. } => "circular_pattern",
         FeatureKind::Mirror { .. } => "mirror",
         FeatureKind::Text { .. } => "text",
         FeatureKind::Rib { .. } => "rib",
@@ -1474,6 +1514,7 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::FilletEdges { .. }
         | FeatureKind::ChamferEdges { .. }
         | FeatureKind::LinearPattern { .. }
+        | FeatureKind::CircularPattern { .. }
         | FeatureKind::Mirror { .. }
         | FeatureKind::Scale { .. }
         | FeatureKind::Split { .. }
@@ -1660,6 +1701,17 @@ pub fn feature_summary(feature: &Feature) -> String {
             num(*dx),
             num(*dy),
             num(*dz)
+        ),
+        FeatureKind::CircularPattern {
+            source_id,
+            axis,
+            at,
+            angle_deg,
+            count,
+        } => format!(
+            "circular_pattern #{source_id} ×{count} {axis:?} @ {} ({}°)",
+            vec3_text(*at),
+            num(*angle_deg)
         ),
         FeatureKind::Mirror { of, plane, offset } => {
             format!("mirror of=#{of} {plane} off={}", num(*offset))
