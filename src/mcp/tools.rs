@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use qubite_cad::Solid;
 use qubite_cad::atomic::{LockError, PartLock};
+use qubite_cad::document::{
+    AssemblyEdit, AssemblyEditError, AssemblySession, Document, DocumentError, MAX_ASSEMBLY_EDITS,
+};
 use qubite_cad::error::CadError;
 use qubite_cad::io;
 use qubite_cad::materials;
@@ -25,7 +28,7 @@ use super::sandbox::MAX_MODEL_BYTES;
 use super::server::Server;
 
 /// Имена всех инструментов MCP-сервера.
-pub const TOOL_NAMES: [&str; 23] = [
+pub const TOOL_NAMES: [&str; 24] = [
     "new_part",
     "open_part",
     "save_part",
@@ -49,6 +52,7 @@ pub const TOOL_NAMES: [&str; 23] = [
     "list_examples",
     "get_example",
     "import_step",
+    "assembly_edit",
 ];
 
 /// Результат успешного вызова инструмента.
@@ -565,6 +569,14 @@ pub fn list_tools() -> Vec<Value> {
                 &["path"],
             ),
             false,
+            false,
+        ),
+        tool_entry(
+            "assembly_edit",
+            "Правка размещений сборки",
+            "Inspect or edit an inline .qcad.json assembly snapshot. Returns updated document and world transforms; never loads files or builds geometry. Undo/redo apply only to edits in this batch.",
+            assembly_schema(),
+            true,
             false,
         ),
     ]
@@ -2851,6 +2863,93 @@ fn tool_get_example(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     Ok(Value::Object(result))
 }
 
+fn assembly_schema() -> Value {
+    let tuple = |length| json!({"type": "array", "items": {"type": "number"}, "minItems": length, "maxItems": length});
+    let pose = json!({
+        "type": "object", "additionalProperties": false,
+        "properties": {"translation_mm": tuple(3), "rotation_xyzw": tuple(4)},
+        "required": ["translation_mm", "rotation_xyzw"],
+        "description": "Parent-local translation in mm and unit quaternion in x,y,z,w order"
+    });
+    let id = json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
+    json!({
+        "type": "object", "additionalProperties": false,
+        "properties": {
+            "document": {"type": "object", "description": "Inline Qubite CAD assembly parsed from .qcad.json; not a path"},
+            "edits": {
+                "type": "array", "maxItems": MAX_ASSEMBLY_EDITS, "items": { "oneOf": [
+                    {"type": "object", "additionalProperties": false, "required": ["op", "parent", "component", "name"],
+                     "properties": {"op": {"const": "insert"}, "parent": id, "component": id,
+                                    "name": {"type": "string", "minLength": 1, "maxLength": 128}, "pose": pose}},
+                    {"type": "object", "additionalProperties": false, "required": ["op", "parent", "instance", "pose"],
+                     "properties": {"op": {"const": "set_pose"}, "parent": id, "instance": id, "pose": pose}},
+                    {"type": "object", "additionalProperties": false, "required": ["op"],
+                     "properties": {"op": {"enum": ["undo", "redo"]}}}
+                ]}
+            }
+        },
+        "required": ["document"]
+    })
+}
+
+fn tool_assembly_edit(arguments: &Value) -> Result<Value, ToolError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        document: serde_json::Map<String, Value>,
+        #[serde(default)]
+        edits: Vec<AssemblyEdit>,
+    }
+    fn model_error(error: DocumentError) -> ToolError {
+        match error {
+            DocumentError::Limit(..) => ToolError::new(E_LIMIT, error.to_string()),
+            DocumentError::Json(_) | DocumentError::Format(_) | DocumentError::Version(_) => {
+                ToolError::new(E_SCHEMA, error.to_string())
+            }
+            _ => ToolError::new(E_MODEL, error.to_string()),
+        }
+    }
+
+    let request: Request = serde_json::from_value(arguments.clone())
+        .map_err(|e| ToolError::new(E_SCHEMA, e.to_string()))?;
+    let document_text =
+        serde_json::to_string(&request.document).map_err(|e| internal_error(&e.to_string()))?;
+    if document_text.len() as u64 > MAX_MODEL_BYTES {
+        return Err(ToolError::new(
+            E_LIMIT,
+            "inline assembly exceeds the MCP model size limit",
+        ));
+    }
+    let document = Document::from_json(&document_text).map_err(model_error)?;
+    let mut session = AssemblySession::new(document).map_err(model_error)?;
+    let edits = session.apply_batch(request.edits).map_err(|e| {
+        let code = match e {
+            AssemblyEditError::Limit
+            | AssemblyEditError::Edit {
+                source: DocumentError::Limit(..),
+                ..
+            } => E_LIMIT,
+            _ => E_MODEL,
+        };
+        ToolError::new(code, e.to_string())
+    })?;
+    let document = session.document();
+    let snapshot = document.to_json().map_err(model_error)?;
+    let document_json: Value =
+        serde_json::from_str(&snapshot).map_err(|e| internal_error(&e.to_string()))?;
+    let assembly = document.inspect_assembly().map_err(model_error)?;
+    let result = json!({"document": document_json, "assembly": assembly, "edits": edits});
+    // MCP sends both structuredContent and text; keep the payload under half
+    // of the message cap even before server serialization.
+    if result.to_string().len() as u64 > (MAX_MODEL_BYTES / 2) {
+        return Err(ToolError::new(
+            E_LIMIT,
+            "assembly response exceeds the MCP model size limit",
+        ));
+    }
+    Ok(result)
+}
+
 /// Вызывает инструмент по имени. `arguments` уже проверен на объект.
 pub fn call_tool(
     server: &mut Server,
@@ -2884,6 +2983,7 @@ pub fn call_tool(
         "list_examples" => Ok(ToolOutput::ok(tool_list_examples(server, obj)?)),
         "get_example" => Ok(ToolOutput::ok(tool_get_example(server, obj)?)),
         "import_step" => Ok(ToolOutput::ok(tool_import_step(server, obj)?)),
+        "assembly_edit" => Ok(ToolOutput::ok(tool_assembly_edit(arguments)?)),
         other => Err(
             ToolError::new(E_NOT_FOUND, format!("инструмент «{other}» не найден"))
                 .with_hint("список инструментов: tools/list"),

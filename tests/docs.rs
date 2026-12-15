@@ -176,7 +176,7 @@ fn kebab_case(name: &str) -> String {
 fn mcp_tools_table_matches_tool_names() {
     let expected = tool_names_from_source();
     let documented = mcp_tool_table();
-    assert_eq!(expected.len(), 23, "TOOL_NAMES: {expected:?}");
+    assert_eq!(expected.len(), 24, "TOOL_NAMES: {expected:?}");
     assert_eq!(
         documented.len(),
         expected.len(),
@@ -221,7 +221,7 @@ fn mcp_feature_types_match_feature_kind() {
 #[test]
 fn usage_lists_all_cli_commands() {
     let commands = cli_commands();
-    assert_eq!(commands.len(), 28, "enum Command: {commands:?}");
+    assert_eq!(commands.len(), 29, "enum Command: {commands:?}");
     for command in &commands {
         let needle = format!("`qc {command}");
         assert!(
@@ -230,8 +230,8 @@ fn usage_lists_all_cli_commands() {
         );
     }
     assert!(
-        README_DOC.contains("23 инструмент"),
-        "README должен упоминать 23 MCP-инструмента"
+        README_DOC.contains("24 инструмент"),
+        "README должен упоминать 24 MCP-инструмента"
     );
 }
 
