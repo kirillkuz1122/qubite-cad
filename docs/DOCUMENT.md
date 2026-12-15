@@ -90,6 +90,17 @@ in place and shows an error. This native slice supports up to 64 leaf
 placements and 500,000 combined preview vertices; larger documents can still
 be inspected with the CLI.
 
+Use **Вставить деталь…** to place another instance of an existing part definition
+at the assembly root. Select the definition by name and component ID (even if
+already used), optionally name the instance, and enter XYZ in millimeters.
+Blank coordinates mean zero. The definition remains shared, but each occurrence
+gets a separate stable ID and its own translation. An insertion is undoable,
+redo restores the original ID, and the next Save New writes the new occurrence.
+A failed geometry build leaves both the previous scene and placement history
+untouched. This workflow does not import files, add new definitions, or insert
+subassemblies.
+
+
 ### Native part-document exchange
 
 A canonical `.qcad.json` project with exactly one root part and no document
