@@ -2,6 +2,8 @@
 //! The canvas is only a projection. IDs, topology and expressions stay in
 //! the canonical profile, and the complete part is rebuilt before commit.
 
+use crate::exact_sketch::constraints::{Axis, AxisLock};
+use crate::exact_sketch::relations::{Relation, RelationEdit, RelationId};
 use crate::exact_sketch::{Curve, CurveId, ExactSketch, MAX_COORD_MM, PointId};
 
 use super::*;
@@ -173,12 +175,15 @@ pub(in crate::gui) struct SavedSketchEdit {
     straight_lines: Vec<StraightLine>,
     numeric_geometry: bool,
     alignment: Option<Alignment>,
+    remove_relation: Option<RelationId>,
+    relation_notice: Option<&'static str>,
 }
 
 pub(in crate::gui) struct SavedSketchUpdate {
     feature_id: u32,
     kind: FeatureKind,
     source: Option<serde_json::Value>,
+    relation_edit: Option<RelationEdit>,
 }
 
 fn location_of(part: &Part, id: u32) -> Result<usize, CadError> {
@@ -196,16 +201,36 @@ impl SavedSketchUpdate {
         self.feature_id
     }
 
+    pub(in crate::gui) fn preview_title(&self) -> &'static str {
+        match self.relation_edit {
+            Some(RelationEdit::Remove(_)) => "Предпросмотр удаления связи",
+            Some(_) => "Предпросмотр сохранения связи",
+            None => "Предпросмотр правки",
+        }
+    }
+
+    pub(in crate::gui) fn apply_label(&self) -> &'static str {
+        match self.relation_edit {
+            Some(RelationEdit::Remove(_)) => "Удалить связь",
+            Some(_) => "Сохранить связь",
+            None => "Применить к эскизу",
+        }
+    }
+
     pub(in crate::gui) fn candidate(&self, part: &Part) -> Result<(Part, usize), CadError> {
         let index = location_of(part, self.feature_id)?;
         let mut candidate = part.clone();
-        history::stage(
-            &mut candidate,
-            HistoryCommand::Update {
-                position: index,
-                kind: self.kind.clone(),
-            },
-        )?;
+        if let Some(edit) = self.relation_edit {
+            history::stage_relation_edit(&mut candidate, index, self.kind.clone(), edit)?;
+        } else {
+            history::stage(
+                &mut candidate,
+                HistoryCommand::Update {
+                    position: index,
+                    kind: self.kind.clone(),
+                },
+            )?;
+        }
         // Normal history Update clears formula sources by design. Restore the
         // edited feature's complete canonical source, including new literals.
         if let Some(source) = &self.source {
@@ -320,13 +345,18 @@ impl SavedSketchEdit {
             straight_lines,
             numeric_geometry,
             alignment: None,
+            remove_relation: None,
+            relation_notice: None,
         })
     }
 
-    pub(in crate::gui) fn alignment_state(&self) -> (bool, bool, bool) {
+    pub(in crate::gui) fn alignment_state(&self) -> (bool, bool, bool, bool) {
         (
             !self.straight_lines.is_empty(),
-            self.alignment.is_some(),
+            self.alignment
+                .as_ref()
+                .is_some_and(|draft| !draft.persistent),
+            self.persist_relation_open(),
             self.alignment.as_ref().is_none_or(Alignment::ready),
         )
     }
@@ -335,14 +365,64 @@ impl SavedSketchEdit {
         self.alignment.is_some()
     }
 
-    pub(in crate::gui) fn toggle_alignment(&mut self) {
-        if self.alignment.take().is_none() && !self.straight_lines.is_empty() {
-            self.alignment = Some(Alignment::default());
+    pub(in crate::gui) fn persist_relation_open(&self) -> bool {
+        self.alignment
+            .as_ref()
+            .is_some_and(|draft| draft.persistent)
+    }
+
+    pub(in crate::gui) fn auxiliary_open(&self) -> bool {
+        self.alignment_open() || self.remove_relation.is_some()
+    }
+
+    pub(in crate::gui) fn return_to_numeric(&mut self) {
+        self.alignment = None;
+        self.remove_relation = None;
+        self.relation_notice = None;
+    }
+
+    fn has_pending_numbers(&self) -> bool {
+        self.controls
+            .iter()
+            .flat_map(Control::fields)
+            .any(|field| !matches!(field.proposed(), Ok(None)))
+    }
+
+    pub(in crate::gui) fn toggle_alignment(&mut self, persistent: bool) {
+        let closing = self
+            .alignment
+            .as_ref()
+            .is_some_and(|draft| draft.persistent == persistent);
+        self.return_to_numeric();
+        if closing || self.straight_lines.is_empty() {
+            return;
+        }
+        if persistent && self.has_pending_numbers() {
+            self.relation_notice = Some("Сначала примените или отмените числовую правку.");
+        } else {
+            self.alignment = Some(Alignment::new(persistent));
         }
     }
 
+    fn formula_locks(&self) -> Vec<AxisLock> {
+        self.controls
+            .iter()
+            .flat_map(Control::fields)
+            .filter_map(|field| match (&field.input, field.address) {
+                (NumberInput::Expression(_), NumberAddress::Anchor { id, axis, .. }) => {
+                    Some(AxisLock {
+                        point: id,
+                        axis: if axis == 0 { Axis::X } else { Axis::Y },
+                        mm: field.baseline,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn checked_alignment_input(&self) -> Result<ExactSketch, CadError> {
-        if !self.numeric_geometry {
+        if !self.numeric_geometry && !self.persist_relation_open() {
             return Err(invalid(
                 "Выравнивание доступно только для числового эскиза.",
             ));
@@ -407,7 +487,7 @@ impl SavedSketchEdit {
     }
 
     pub(in crate::gui) fn pick_line(&mut self, world: [f64; 2], tolerance: f64) -> bool {
-        if !self.numeric_geometry {
+        if !self.numeric_geometry && !self.persist_relation_open() {
             return false;
         }
         let projection = self.projection();
@@ -508,6 +588,13 @@ impl SavedSketchEdit {
             .as_ref()
             .map(Alignment::require_projection)
             .transpose()?;
+        let relation_edit = self
+            .remove_relation
+            .map(RelationEdit::Remove)
+            .or_else(|| projection.and_then(|candidate| candidate.edit));
+        if relation_edit.is_some() && self.has_pending_numbers() {
+            return Err(invalid("Сначала примените или отмените числовую правку."));
+        }
         let mut source = part.feature_value_preserving_expressions(feature);
         let mut changed = false;
         for control in &self.controls {
@@ -532,7 +619,15 @@ impl SavedSketchEdit {
                 changed = true;
             }
         }
-        if !changed {
+        if let Some(edit) = relation_edit {
+            edit.apply(sketch)?;
+            sketch.validate_relations()?;
+            let raw = source
+                .pointer_mut("/profile/sketch")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| invalid("Не удалось сохранить связи исходного профиля."))?;
+            raw.insert("relations".into(), serde_json::to_value(&sketch.relations)?);
+        } else if !changed {
             return Err(invalid(
                 "Измените координату или радиус перед предпросмотром.",
             ));
@@ -540,6 +635,7 @@ impl SavedSketchEdit {
         Ok(SavedSketchUpdate {
             feature_id: self.feature_id,
             kind,
+            relation_edit,
             source: part
                 .feature_expression_source(self.feature_id)
                 .is_some()
@@ -553,6 +649,24 @@ impl SavedSketchEdit {
         c: workbench::StudioColors,
         error: Option<&str>,
     ) -> (PanelAction, bool) {
+        if let Some(id) = self.remove_relation {
+            workbench::eyebrow(ui, "ЭСКИЗ  /  УДАЛЕНИЕ СВЯЗИ", c);
+            ui.heading("Удаление связи");
+            ui.label(format!("Связь №{}", id.0));
+            ui.weak("Положение точек и остальные связи не меняются.");
+            if let Some(error) = error {
+                ui.colored_label(c.error, error);
+            }
+            if workbench::accent_button(ui, "К 3D-предпросмотру удаления", c).clicked()
+            {
+                return (PanelAction::PreviewSavedSketch, false);
+            }
+            if ui.button("К числовой правке").clicked() {
+                self.return_to_numeric();
+                return (PanelAction::None, true);
+            }
+            return (PanelAction::None, false);
+        }
         if let Some(alignment) = self.alignment.as_mut() {
             let next = alignment.controls(
                 ui,
@@ -562,13 +676,18 @@ impl SavedSketchEdit {
                 self.numeric_geometry,
             );
             if next.close {
-                self.toggle_alignment();
+                self.return_to_numeric();
                 return (PanelAction::None, true);
             }
             if next.calculate {
                 let checked = self.checked_alignment_input();
+                let locked = if self.persist_relation_open() {
+                    self.formula_locks()
+                } else {
+                    Vec::new()
+                };
                 if let Some(alignment) = self.alignment.as_mut() {
-                    alignment.calculate(checked, &self.straight_lines, self.axes);
+                    alignment.calculate(checked, &self.straight_lines, self.axes, &locked);
                 }
             }
             let changed = next.changed || next.calculate;
@@ -594,16 +713,65 @@ impl SavedSketchEdit {
             ),
         );
         ui.weak("Выберите точку на чертеже или поле в списке. Топология и плоскость не меняются.");
+        let mut remove = None;
         if let Some(relations) = &self.base.relations {
-            ui.label(format!("Сохранённые связи: {}", relations.items.len()));
-            ui.weak(
-                "Проверяются при перестроении; добавление и удаление связей здесь пока недоступны.",
-            );
+            egui::CollapsingHeader::new(format!("Сохранённые связи: {}", relations.items.len()))
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("qc-saved-relation-list")
+                        .max_height(192.0)
+                        .show_rows(ui, 40.0, relations.items.len(), |ui, rows| {
+                            for relation in &relations.items[rows] {
+                                let id = relation.id();
+                                let description = match relation {
+                                    Relation::Fixed { point, .. } => {
+                                        format!("Фиксированная точка №{}", point.0)
+                                    }
+                                    Relation::Horizontal { line, .. } => {
+                                        format!("Горизонталь отрезка №{}", line.0)
+                                    }
+                                    Relation::Vertical { line, .. } => {
+                                        format!("Вертикаль отрезка №{}", line.0)
+                                    }
+                                };
+                                ui.label(format!("№{} · {description}", id.0));
+                                if ui
+                                    .small_button(format!("Удалить связь №{}", id.0))
+                                    .clicked()
+                                {
+                                    remove = Some(id);
+                                }
+                            }
+                        });
+                });
         }
-        if !self.straight_lines.is_empty() && ui.button("Выровнять отрезок…").clicked()
-        {
-            self.toggle_alignment();
-            return (PanelAction::None, true);
+        if let Some(id) = remove {
+            if self.has_pending_numbers() {
+                self.relation_notice = Some("Сначала примените или отмените числовую правку.");
+            } else {
+                self.return_to_numeric();
+                self.remove_relation = Some(id);
+                return (PanelAction::None, true);
+            }
+        }
+        if !self.straight_lines.is_empty() {
+            let mut choice = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Выровнять отрезок…").clicked() {
+                    choice = Some(false);
+                }
+                if ui.button("Добавить связь H/V…").clicked() {
+                    choice = Some(true);
+                }
+            });
+            if let Some(persistent) = choice {
+                self.toggle_alignment(persistent);
+                return (PanelAction::None, true);
+            }
+        }
+        if let Some(notice) = self.relation_notice {
+            ui.colored_label(c.error, notice);
         }
         ui.add_space(6.0);
         egui::ComboBox::from_id_salt("qc-saved-sketch-control")
@@ -648,6 +816,9 @@ impl SavedSketchEdit {
                     );
                 }
             }
+        }
+        if changed {
+            self.relation_notice = None;
         }
         if let Some(error) = error.filter(|_| !changed) {
             ui.colored_label(c.error, error);

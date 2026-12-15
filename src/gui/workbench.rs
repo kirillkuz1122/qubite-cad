@@ -369,11 +369,11 @@ impl QcApp {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     if self.operation.is_none() && self.editing_saved_sketch() {
-                        let (has_lines, aligning, can_preview) = self
+                        let (has_lines, aligning, relation_open, can_preview) = self
                             .sketch
                             .as_ref()
                             .and_then(|session| session.saved_edit.as_ref())
-                            .map_or((false, false, false), |edit| edit.alignment_state());
+                            .map_or((false, false, false, false), |edit| edit.alignment_state());
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 if has_lines
@@ -388,7 +388,21 @@ impl QcApp {
                                     )
                                     .clicked()
                                 {
-                                    self.toggle_saved_sketch_alignment();
+                                    self.toggle_saved_sketch_alignment(false);
+                                }
+                                if has_lines
+                                    && ribbon_button(
+                                        ui,
+                                        Icon::Route,
+                                        "Связь H/V",
+                                        "Добавить постоянную горизонталь или вертикаль",
+                                        relation_open,
+                                        true,
+                                        c,
+                                    )
+                                    .clicked()
+                                {
+                                    self.toggle_saved_sketch_alignment(true);
                                 }
                                 if ribbon_button(
                                     ui,

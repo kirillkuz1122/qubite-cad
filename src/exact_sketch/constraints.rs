@@ -30,6 +30,15 @@ pub enum Axis {
     Y,
 }
 
+/// A transient formula-controlled coordinate. It is intentionally not a
+/// saved relation or a user-visible degree of freedom.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AxisLock {
+    pub point: PointId,
+    pub axis: Axis,
+    pub mm: f64,
+}
+
 /// Positional degrees of freedom of the anchors, not a count of curve radii,
 /// plane frame variables, or constraints inferred from the outline's shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +85,18 @@ pub fn solve(
     sketch: &ExactSketch,
     constraints: &[Constraint],
 ) -> Result<Solution, ConstraintError> {
+    solve_with_axis_locks(sketch, constraints, &[])
+}
+
+pub(crate) fn solve_with_axis_locks(
+    sketch: &ExactSketch,
+    constraints: &[Constraint],
+    locked: &[AxisLock],
+) -> Result<Solution, ConstraintError> {
     if sketch.points.len() > MAX_POINTS
         || sketch.holes.len() > MAX_HOLES
         || constraints.len() > MAX_CONSTRAINTS
+        || locked.len() > MAX_POINTS * 2
         || std::iter::once(&sketch.outer)
             .chain(&sketch.holes)
             .map(|c| c.curves.len())
@@ -122,7 +140,16 @@ pub fn solve(
         }
     }
     let [mut x, mut y] = std::array::from_fn(|_| EqualityClasses::new(sketch.points.len()));
-    let mut fixes = Vec::new();
+    let mut fixes = [Vec::new(), Vec::new()];
+    for &AxisLock { point, axis, mm } in locked {
+        if !valid_coord(mm) {
+            return Err(invalid(format!(
+                "axis lock for {point:?} has invalid coordinates"
+            )));
+        }
+        let axis = usize::from(axis == Axis::Y);
+        fixes[axis].push((point, point_index(point)?, mm));
+    }
     for &constraint in constraints {
         match constraint {
             Constraint::Fixed { point, xy } => {
@@ -132,7 +159,9 @@ pub fn solve(
                         "fix for {point:?} has invalid coordinates"
                     )));
                 }
-                fixes.push((point, index, xy));
+                for (axis, coordinate) in xy.into_iter().enumerate() {
+                    fixes[axis].push((point, index, coordinate));
+                }
             }
             Constraint::Horizontal { line } | Constraint::Vertical { line } => {
                 let Some(Curve::Line { start, end, .. }) = curves.get(&line) else {
@@ -152,9 +181,8 @@ pub fn solve(
     let mut degrees_of_freedom = 0;
     for (axis_index, (axis, mut classes)) in [(Axis::X, x), (Axis::Y, y)].into_iter().enumerate() {
         let mut groups = vec![Group::default(); sketch.points.len()];
-        for &(point, index, xy) in &fixes {
+        for &(point, index, mm) in &fixes[axis_index] {
             let group = &mut groups[classes.root(index)];
-            let mm = xy[axis_index];
             if let Some((first, first_mm)) = group.fixed {
                 if first_mm != mm {
                     return Err(ConstraintError::Contradictory {

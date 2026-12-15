@@ -1307,3 +1307,6 @@ fn workbench_saved_sketch_edit_roundtrips_an_actual_browser_part_document() {
 
 #[path = "sketch_edit/alignment_test.rs"]
 mod alignment;
+
+#[path = "sketch_edit/relations_test.rs"]
+mod relation_authoring;
