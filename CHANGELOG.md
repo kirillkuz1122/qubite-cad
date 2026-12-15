@@ -3,6 +3,13 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.10.0] — 2026-12-14
+
+### Added
+- **`--verbose`:** глобальный флаг — измерение времени команд (сообщение вида `[qc] команда info: 8.2 мс (evaluate 0.7 мс)` в stderr, JSON-вывод не ломается).
+- **Бенчмарк-корпус:** `tests/bench.rs` (14 примеров, мягкие пороги для CI) и `examples/bench.rs` (`cargo run --release --example bench` — точные тайминги, медиана/макс).
+- **Метаданные материала в 3MF:** `<metadata name="Material">pla</metadata>` и `Density` (из `--material` у `qc export -f 3mf` и из материала детали в MCP `export_3mf`); тесты `tests/meta.rs`, сценарий MCP.
+
 ## [0.9.0] — 2026-12-14
 
 ### Added
