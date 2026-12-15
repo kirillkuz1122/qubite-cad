@@ -709,9 +709,26 @@ fn validate_profile(profile: &Value, base: &str) -> Result<(), ToolError> {
             }
             Ok(())
         }
+        "sketch_v1" => {
+            let sketch = obj.get("sketch").ok_or_else(|| {
+                ToolError::new(E_SCHEMA, "sketch_v1 requires a sketch")
+                    .with_path(format!("{base}/sketch"))
+            })?;
+            let parsed: qubite_cad::exact_sketch::ExactSketch =
+                serde_json::from_value(sketch.clone()).map_err(|e| {
+                    ToolError::new(E_SCHEMA, format!("invalid sketch_v1: {e}"))
+                        .with_path(format!("{base}/sketch"))
+                })?;
+            parsed.resolve().map_err(|e| {
+                ToolError::new(E_ARG, e.to_string()).with_path(format!("{base}/sketch"))
+            })?;
+            Ok(())
+        }
         other => Err(ToolError::new(
             E_SCHEMA,
-            format!("неизвестный тип профиля «{other}»; допустимы circle, polygon, plate"),
+            format!(
+                "неизвестный тип профиля «{other}»; допустимы circle, polygon, plate, sketch_v1"
+            ),
         )
         .with_path(format!("{base}/type"))),
     }
@@ -873,7 +890,9 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                     .with_path(format!("{BASE}/profile")));
             };
             validate_profile(profile, &format!("{BASE}/profile"))?;
-            if let Some(plane) = obj.get("on_plane") {
+            if let Some(plane) = obj.get("on_plane")
+                && !plane.is_null()
+            {
                 let valid = matches!(plane.as_str(), Some("xy" | "xz" | "yz"));
                 if !valid {
                     return Err(ToolError::new(E_ARG, "on_plane: допустимо xy, xz или yz")
@@ -1780,6 +1799,7 @@ fn profile_name(profile: &qubite_cad::part::Profile) -> &'static str {
         qubite_cad::part::Profile::Circle { .. } => "circle",
         qubite_cad::part::Profile::Polygon { .. } => "polygon",
         qubite_cad::part::Profile::Plate { .. } => "plate",
+        qubite_cad::part::Profile::SketchV1 { .. } => "sketch_v1",
     }
 }
 

@@ -1424,6 +1424,7 @@ fn profile_kind(profile: &Profile) -> &'static str {
         Profile::Circle { .. } => "круг",
         Profile::Polygon { .. } => "полигон",
         Profile::Plate { .. } => "пластина",
+        Profile::SketchV1 { .. } => "точный эскиз",
     }
 }
 

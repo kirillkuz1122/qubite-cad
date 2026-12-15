@@ -2575,6 +2575,56 @@ fn mcp_apply_edits_supports_all_operations() {
 }
 
 #[test]
+fn mcp_exact_profile_add_and_analytic_volume() {
+    let root = scratch_dir("exact-profile");
+    let mut client = Client::spawn(&root);
+    let created = client.call("new_part", json!({"name":"Controller cover"}));
+    let part_id = structured(&created)["part_id"].as_str().unwrap();
+    let fixture = include_str!("../examples/parts/controller-cover-exact.json");
+    let parsed = Part::from_json(fixture).unwrap();
+    let numeric_feature = serde_json::to_value(&parsed.features[0]).unwrap();
+    let addition = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id, "feature": numeric_feature
+        }),
+    );
+    assert_eq!(addition["isError"], false, "{addition}");
+    let expected = 3.0
+        * (80.0 * 48.0
+            - (4.0 - std::f64::consts::PI) * 25.0
+            - 48.0 * 25.0
+            - 2.0 * std::f64::consts::PI * 6.25);
+    assert!((volume_of(&addition) - expected).abs() < 1e-6);
+    let listed = client.call("list_features", json!({"part_id":part_id}));
+    assert!(
+        structured(&listed)["features"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("sketch_v1")
+    );
+    let bad = client.call(
+        "update_feature",
+        json!({
+            "part_id": part_id, "index":0,
+            "patch":{"profile":{"sketch":{"holes":[],"points":[]}}}
+        }),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+    let unchanged = client.call("evaluate", json!({"part_id":part_id}));
+    assert!(
+        (structured(&unchanged)["geometry"]["volume_mm3"]
+            .as_f64()
+            .unwrap()
+            - expected)
+            .abs()
+            < 1e-6
+    );
+    client.shutdown();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn save_preserves_distinction_between_prefix_and_active_geometry() {
     let dir = scratch_dir("prefix-save");
     let mut client = Client::spawn(&dir);
