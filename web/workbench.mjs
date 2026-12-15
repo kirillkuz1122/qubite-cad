@@ -73,6 +73,14 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
             ${button('fit','Вписать','maximize','compact')}
           </div>
           <p data-field="empty">Сделайте первое прямоугольное выдавливание.</p>
+          <div class="cad-draft" hidden>
+            <svg class="cad-draft-plane" viewBox="-50 -50 100 100" aria-label="Эскиз прямоугольника на XY" role="img">
+              <path class="cad-draft-axis" d="M -500 0 H 500 M 0 -500 V 500"/>
+              <rect class="cad-draft-rect" x="0" y="0" width="0" height="0"/>
+            </svg>
+            <div class="cad-draft-hint">XY · Потяните от угла к углу, чтобы задать размер. Центр — в начале координат.</div>
+            <span class="cad-draft-size" data-field="draft-size"></span>
+          </div>
         </section>
         <section class="cad-inspector" aria-label="Инспектор" tabindex="-1">
           <small>ИНСПЕКТОР / ВЫБОР</small><h2 data-field="inspect-title">Ничего не выбрано</h2>
@@ -108,7 +116,34 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
     if(dirty!==lastDirty){lastDirty=dirty;onDirtyChange(dirty);}
   }
   let undo=[], redo=[];
-  const pointers=new Map();
+  const pointers=new Map(), draft=$('.cad-draft'), plane=$('.cad-draft-plane'), sketch=$('.cad-draft-rect');
+  let drag=null;
+  function refreshDraft(fit=false){
+    const x=form.elements.x_mm.valueAsNumber, y=form.elements.y_mm.valueAsNumber;
+    const valid=Number.isFinite(x)&&Number.isFinite(y)&&x>=.25&&y>=.25&&x<=500&&y<=500;
+    if(fit&&valid){
+      const half=Math.max(50,Math.ceil(Math.max(x,y)/80)*50);
+      plane.setAttribute('viewBox',[-half,-half,2*half,2*half].join(' '));
+    }
+    sketch.toggleAttribute('hidden',!valid);
+    if(valid){
+      for(const [key,val] of Object.entries({x:-x/2,y:-y/2,width:x,height:y}))sketch.setAttribute(key,String(val));
+    }
+    field('draft-size').textContent=valid?`${x} × ${y} мм`:'Введите размеры 0,25–500 мм.';
+  }
+  function planePoint(event){
+    const matrix=plane.getScreenCTM();
+    return matrix?new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix.inverse()):null;
+  }
+  function stopDrag(restore=false){
+    if(!drag)return;
+    const {id,before}=drag;drag=null;
+    if(plane.hasPointerCapture(id))plane.releasePointerCapture(id);
+    if(restore){
+      form.elements.x_mm.value=before[0];form.elements.y_mm.value=before[1];
+    }
+    refreshDraft(true);
+  }
   function note(message,error=false){field('status').textContent=message;field('status').classList.toggle('error',error);}
   function controls(){
     const writable=canWrite();
@@ -157,7 +192,13 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
       value.textContent=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:3}).format(v)+' мм';
       row.append(label,value);return row;
     }));
-    form.hidden=!edit;controls();reportDirty();
+    form.hidden=!edit;
+    draft.hidden=!edit;
+    canvas.tabIndex=edit?-1:0;
+    field('empty').hidden=Boolean(edit || (result&&renderer));
+    if(!edit && drag)stopDrag();
+    if(edit)refreshDraft(!drag);
+    controls();reportDirty();
   }
   function decode(data) {
     if(data?.version!==1||typeof data.document!=='string'||typeof data.name!=='string'||!Array.isArray(data.history))
@@ -248,9 +289,30 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
       case 'fit':renderer?.preset('iso');break;
     }
   },{signal});
+  form.addEventListener('input',()=>{if(edit&&!drag)refreshDraft(true);},{signal});
+  plane.addEventListener('pointerdown',e=>{
+    if(!edit||working||!canWrite()||drag||e.button!==0||(e.pointerType==='touch'&&e.clientX<=48))return;
+    const start=planePoint(e);
+    if(!start)return;
+    plane.setPointerCapture(e.pointerId);
+    drag={id:e.pointerId,start,before:[form.elements.x_mm.value,form.elements.y_mm.value]};
+  },{signal});
+  plane.addEventListener('pointermove',e=>{
+    if(!drag||drag.id!==e.pointerId||working||!edit)return;
+    const at=planePoint(e);
+    if(!at)return;
+    const rounded=v=>Math.max(.25,Math.min(500,Math.round(v*4)/4));
+    form.elements.x_mm.value=String(rounded(Math.abs(at.x-drag.start.x)));
+    form.elements.y_mm.value=String(rounded(Math.abs(at.y-drag.start.y)));
+    refreshDraft();
+  },{signal});
+  plane.addEventListener('pointerup',e=>{if(drag?.id===e.pointerId)stopDrag();},{signal});
+  plane.addEventListener('pointercancel',e=>{if(drag?.id===e.pointerId)stopDrag(true);},{signal});
+  plane.addEventListener('lostpointercapture',e=>{if(drag?.id===e.pointerId)stopDrag(true);},{signal});
   form.addEventListener('submit',e=>{
     e.preventDefault();
     if(!edit||!form.reportValidity())return;
+    stopDrag();
     const [x,y,height]=['x_mm','y_mm','height_mm'].map(k=>form.elements[k].valueAsNumber);
     const profile={type:'polygon',points:[[-x/2,-y/2],[x/2,-y/2],[x/2,y/2],[-x/2,y/2]]};
     void send({id:'solid.extrude',profile,height},result?.document??null,{
@@ -272,6 +334,7 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
   palette.querySelector('input').addEventListener('input',e=>filter(e.target.value),{signal});
   host.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&!palette.hidden){palette.hidden=true;action('palette').focus();return;}
+    if(e.key==='Escape'&&edit&&!working){e.preventDefault();edit=null;render();action('extrude').focus();return;}
     if(e.target.matches('input,textarea,select'))return;
     if(e.key.toLowerCase()==='s'&&!e.ctrlKey&&!e.metaKey){e.preventDefault();browsePalette();}
     if(e.target===canvas){
