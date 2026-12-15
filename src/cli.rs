@@ -17,6 +17,7 @@
 //! - `materials` — справочная таблица материалов;
 //! - `set-material` — задать/сменить/убрать материал детали в `part.json`;
 //! - `report` — отчёт о детали в Markdown или JSON;
+//! - `drawing` — 2D-чертёж детали в SVG (виды, рамка A4, штамп);
 //! - `diff` — сравнение двух деталей;
 //! - `doctor` — диагностика окружения и установки;
 //! - `repair` — диагностика и безопасная починка `part.json`.
@@ -51,6 +52,7 @@ pub use crate::commands::{
     demo::DemoArgs,
     diff::DiffArgs,
     doctor::DoctorArgs,
+    drawing::DrawingArgs,
     export::{ExportArgs, Format},
     feature::{
         FeatureAddArgs, FeatureArgs, FeatureCommand, FeatureEditArgs, FeatureMoveArgs,
@@ -151,6 +153,8 @@ pub enum Command {
     SetMaterial(SetMaterialArgs),
     /// Сформировать отчёт о детали в Markdown или JSON.
     Report(ReportArgs),
+    /// Построить 2D-чертёж детали в SVG: ортографические виды на A4 со штампом.
+    Drawing(DrawingArgs),
     /// Сравнить две детали: объём, массу, габариты, фичи и параметры.
     Diff(DiffArgs),
     /// Диагностика окружения и установки: версия, права, конфиг, glibc, диск.
@@ -197,6 +201,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::Materials(_)) => "materials",
         Some(Command::SetMaterial(_)) => "set-material",
         Some(Command::Report(_)) => "report",
+        Some(Command::Drawing(_)) => "drawing",
         Some(Command::Diff(_)) => "diff",
         Some(Command::Doctor(_)) => "doctor",
         Some(Command::Repair(_)) => "repair",
@@ -235,6 +240,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Materials(args)) => commands::materials::run(cli, args),
         Some(Command::SetMaterial(args)) => commands::set_material::run(cli, args),
         Some(Command::Report(args)) => commands::report::run(cli, args),
+        Some(Command::Drawing(args)) => commands::drawing::run(cli, args),
         Some(Command::Diff(args)) => commands::diff::run(cli, args),
         Some(Command::Doctor(args)) => commands::doctor::run(cli, args),
         Some(Command::Repair(args)) => commands::repair::run(cli, args),

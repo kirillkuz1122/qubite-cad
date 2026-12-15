@@ -18,6 +18,7 @@
 pub mod atomic;
 pub mod boolean;
 pub mod check;
+pub mod drawing;
 pub mod error;
 pub mod expr;
 pub mod fillet;
