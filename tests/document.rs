@@ -362,3 +362,53 @@ fn concurrent_save_new_publishes_one_complete_document() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn disk_import_rejects_bad_metadata_before_loading_linked_geometry() {
+    let dir = scratch("malformed-linked");
+    let path = dir.join("shelf.qcad.json");
+    let legacy = r#"{"schema_version":2,"name":"Deferred STEP","features":[
+        {"id":5,"type":"step","path":"missing-fixture.step"}
+    ]}"#;
+    let valid = Document::from_json(legacy).unwrap().to_json().unwrap();
+    let mut broken: Value = serde_json::from_str(&valid).unwrap();
+    broken["root"] = json!(999);
+    std::fs::write(&path, broken.to_string()).unwrap();
+    assert!(matches!(
+        Document::from_file(&path),
+        Err(DocumentError::UnknownComponent(id)) if id.0 == 999
+    ));
+
+    std::fs::write(&path, valid).unwrap();
+    let doc = Document::from_file(&path).unwrap();
+    let occurrence = doc.occurrences().unwrap();
+    assert_eq!(occurrence.len(), 1);
+    assert!(matches!(
+        doc.build_bodies(),
+        Err(DocumentError::Part { id, .. }) if id == occurrence[0].component
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn oversized_project_file_is_rejected_before_decode_or_asset_resolution() {
+    use qubite_cad::document::MAX_DOCUMENT_BYTES;
+    use std::io::Write;
+
+    let dir = scratch("over-limit");
+    let path = dir.join("oversized.qcad.json");
+    let legacy = r#"{"schema_version":2,"name":"Fixture","features":[
+        {"id":5,"type":"step","path":"missing-fixture.step"}
+    ]}"#;
+    let complete = Document::from_json(legacy).unwrap().to_json().unwrap();
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(complete.as_bytes()).unwrap();
+    // Extend sparsely; trailing bytes cannot be parsed as JSON if not capped.
+    file.set_len(MAX_DOCUMENT_BYTES as u64 + 1).unwrap();
+    drop(file);
+    assert!(matches!(
+        Document::from_file(&path),
+        Err(DocumentError::Limit("document bytes", limit)) if limit == MAX_DOCUMENT_BYTES
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -32,11 +32,21 @@ impl Document {
     /// No referenced STEP asset or B-rep is opened here.
     pub fn from_file(path: &Path) -> Result<Self, DocumentError> {
         let file = File::open(path).map_err(|e| io(path, e))?;
-        let mut text = String::new();
+        if file.metadata().map_err(|e| io(path, e))?.len() > MAX_DOCUMENT_BYTES as u64 {
+            return Err(DocumentError::Limit("document bytes", MAX_DOCUMENT_BYTES));
+        }
+        let mut bytes = Vec::new();
         file.take(MAX_DOCUMENT_BYTES as u64 + 1)
-            .read_to_string(&mut text)
+            .read_to_end(&mut bytes)
             .map_err(|e| io(path, e))?;
-        let mut doc = Self::from_json(&text)?;
+        check_size(bytes.len())?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| {
+            io(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            )
+        })?;
+        let mut doc = Self::from_json(text)?;
         doc.base_dir = Some(parent(path)?);
         Ok(doc)
     }
