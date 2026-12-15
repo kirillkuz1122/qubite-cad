@@ -17,8 +17,10 @@ use qubite_cad::part::{EvalReport, FeatureStatus, Part};
 
 use crate::cli::Cli;
 
+pub mod batch;
 pub mod build;
 pub mod check_print;
+pub mod csv;
 pub mod demo;
 pub mod export;
 pub mod feature;
@@ -44,6 +46,8 @@ const EXIT_KERNEL: u8 = 3;
 const EXIT_IO: u8 = 4;
 /// Проверка перед печатью не пройдена (`qc check-print`, вердикт `fail`).
 const EXIT_PRINT_CHECK: u8 = 5;
+/// В пакете (`qc batch` / `qc csv`) есть детали с ошибками.
+const EXIT_BATCH: u8 = 5;
 /// Ошибка слайсера: OrcaSlicer не найден, вернул ошибку или таймаут.
 const EXIT_SLICER: u8 = 6;
 /// Прочие ошибки.

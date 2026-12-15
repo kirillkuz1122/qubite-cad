@@ -3,6 +3,13 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Пакетная обработка и CSV (волна 6):** `qc batch <PATH...> [--json] [--csv] [--through N] [--strict] [--report FILE.md]` — рекурсивный обход каталогов с `part.json`, таблица/JSON/CSV-отчёт с объёмом, массой PLA (1.24 г/см³), габаритами и статусом каждой детали; ошибка одной детали не останавливает остальные, итог «N деталей, M с ошибками» и код возврата `5`; `--strict` считает «не part.json» ошибкой, `--through N` ограничивает число активных фич, `--report` пишет Markdown.
+- `qc csv <base.json> <params.csv> [-o DIR] [--name-col COL] [--json]` — CSV-матрица параметров (заголовок — имена параметров, опциональная колонка `name`) → N `part.json` в `out/` через `Part::set_parameters`; отчёт `{row, name, out_path, volume_mm3, mass_g, status, error}`, ошибка строки — статус `error` и код `5`, структурные ошибки CSV — код `2`.
+- Тесты `tests/batch.rs` (каталог с битой деталью, все 14 примеров, `not_part`/`--strict`, `--through`, `--report`, CSV-матрица и объёмы, ошибки значений и структуры CSV); раздел «Пакетная обработка и CSV» в `docs/USAGE.md`.
+
 ## [0.7.0] — 2026-12-14
 
 ### Added

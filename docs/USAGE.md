@@ -50,6 +50,8 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
 | `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300]` | нарезать деталь в G-code через установленный OrcaSlicer CLI |
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
+| `qc batch <PATH...> [--json] [--csv] [--through N] [--strict] [--report FILE.md]` | пакетная сборка файлов/каталога деталей: таблица, JSON-массив или CSV; exit 5 при ошибках |
+| `qc csv <base.json> <params.csv> [-o DIR] [--name-col COL] [--json]` | CSV-матрица параметров → N `part.json` в каталог (по умолчанию `out`) |
 
 Правила, которые чаще всего нужны на практике:
 
@@ -71,7 +73,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `2` | модель неверна: JSON, схема, параметры, пустое тело | читать сообщение, править JSON |
 | `3` | сбой ядра: булева операция выродилась | править геометрию (см. §7) |
 | `4` | ошибка CLI: неизвестный флаг, нет `-o` | `qc <команда> --help` |
-| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка) | смотреть `errors` в выводе, править модель/стол |
+| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка); `qc batch`/`qc csv`: есть детали или строки с ошибками | смотреть `errors`/`error` в выводе, править модель или CSV |
 | `6` | `qc slice`: OrcaSlicer не найден, вернул ошибку или сработал таймаут | установить OrcaSlicer / указать `--orca` или `QC_ORCA_SLICER`, проверить профили и лог |
 | `130` | прервано Ctrl+C | — |
 
@@ -103,6 +105,43 @@ qc gcode-info out/cube.gcode --json
 `; filament used [mm]`, массу и цену по плотности/цене из заголовка, флагов `--density/--price`
 или значений по умолчанию (1.24 г/см³, 1500 ₽/кг). Примеры и синтетические тесты работают без
 установленной OrcaSlicer; для реальной проверки на машине с Orca достаточно одной команды выше.
+
+### 2.3 Пакетная обработка и CSV
+
+`qc batch` принимает список файлов и/или каталогов (каталоги обходятся рекурсивно по всем `*.json`) и
+для каждого файла выполняет `Part::from_file` → сборку, печатая таблицу «Имя | Фич | Объём см³ | Масса г |
+Статус» и итог «N деталей, M с ошибками». Ошибка одной детали не останавливает остальные, а код возврата
+становится `5`, если есть ошибки. `--json` выводит массив записей `{path, name, status, features,
+volume_mm3, mass_pla_g, bbox, error}`, `--csv` — CSV-строки с заголовком, `--through N` ограничивает сборку
+первыми N фичами, `--strict` считает файлы «не part.json» (JSON без поля `features`) ошибками, а не просто
+пропускает их со статусом `not_part`, `--report FILE.md` пишет тот же отчёт в Markdown. Примеры:
+
+```bash
+qc batch examples/parts
+qc batch examples/parts --json
+qc batch parts/ --csv --strict
+qc batch examples/parts/cube.json --through 1 --report out/batch.md
+```
+
+`qc csv` берёт базовый `part.json` и CSV-таблицу, где первая строка — имена параметров, а каждая следующая —
+один вариант детали. Для каждой строки параметры из базовой детали переопределяются значениями колонок
+(число или строка-выражение), результат через `set_parameters` и `to_json` записывается в
+`OUTDIR/<name|row-i>.json` (по умолчанию `OUTDIR` — `out`, каталог создаётся), затем собирается и попадает в
+отчёт. Колонка `name` (или указанная через `--name-col`) задаёт имя файла; без неё имена — `row-1`,
+`row-2`, …; `--json` выводит массив `{row, name, out_path, volume_mm3, mass_g, status, error}`. Ошибка
+значения в строке (например, неизвестное имя или нечисловое выражение) даёт статус `error` этой строке и
+код `5`, остальные строки продолжают собираться; структурные ошибки CSV (пустой файл, нет колонки,
+несовпадает число колонок) — ошибка ввода с кодом `2`. Пример:
+
+```bash
+cat > variants.csv <<'EOF'
+name,width
+small,80
+big,120
+EOF
+qc csv base.json variants.csv -o out --json
+# out/small.json, out/big.json; объёмы и отчёт в stdout
+```
 
 ---
 

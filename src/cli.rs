@@ -31,8 +31,10 @@ use crate::commands::{exit_code, report_error};
 // Реэкспорт типов аргументов сохраняет прежние пути `cli::*` для бинаря.
 #[allow(unused_imports)]
 pub use crate::commands::{
+    batch::BatchArgs,
     build::BuildArgs,
     check_print::CheckPrintArgs,
+    csv::CsvArgs,
     demo::DemoArgs,
     export::{ExportArgs, Format},
     feature::{
@@ -107,6 +109,10 @@ pub enum Command {
     Template(TemplateArgs),
     /// Собрать несколько разных деталей в один 3MF на столе.
     Plate(PlateArgs),
+    /// Пакетно проверить каталог или список part.json: таблица, JSON или CSV.
+    Batch(BatchArgs),
+    /// Сделать N деталей из базового part.json и CSV-таблицы параметров.
+    Csv(CsvArgs),
 }
 
 /// Точка входа бинаря: разбор аргументов, выполнение команды, код возврата.
@@ -142,6 +148,8 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::GcodeInfo(args)) => commands::gcode_info::run(cli, args),
         Some(Command::Template(args)) => commands::template::run(cli, args),
         Some(Command::Plate(args)) => commands::plate::run(cli, args),
+        Some(Command::Batch(args)) => commands::batch::run(cli, args),
+        Some(Command::Csv(args)) => commands::csv::run(cli, args),
         None => commands::demo::run(cli, &DemoArgs::default()),
     }
 }
