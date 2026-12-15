@@ -3,7 +3,7 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [0.16.0] — 2026-12-15
 
 ### Added
 - **GUI: плита — несколько деталей на одном столе:** окно «Плита…» (меню «Печать», тулбар, стартовый экран): добавление `part.json` (путь или пример), список деталей с габаритами, удаление/очистка, стол X×Y (по умолчанию `bed` из `slicer.json` или 250×210 мм) и зазор, автоматическая полочная раскладка с поворотом на 90° и проверкой стола, показ всех деталей во вьюпорте (объединённая сетка со смещениями; при пустой плите режим одной детали не меняется) и экспорт 3MF по раскладке. Чистая функция `qubite_cad::pack::pack_plate` (`src/pack.rs`, без фичи `gui`), методы `QcApp::plate_add/plate_remove/plate_auto_layout/plate_clear/plate_export_3mf/plate_items/plate_bounds/plate_mesh`, экспорт `threemf::export_3mf_meshes_placed`; ошибки выводятся в строку статуса окна. Тесты `tests/pack.rs` и `tests/gui.rs`; `docs/USAGE.md` §1.6, README.
