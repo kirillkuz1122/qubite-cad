@@ -1,6 +1,6 @@
-//! One-off positional tool for a saved SketchV1. Nothing here is serialized.
+//! Separate one-shot alignment and explicit saved-relation drafts for SketchV1.
 
-use crate::exact_sketch::constraints::{self, Axis, Constraint, ConstraintError};
+use crate::exact_sketch::constraints::{self, Axis, AxisLock, Constraint, ConstraintError};
 
 use super::*;
 
@@ -26,6 +26,7 @@ struct Movement {
 
 pub(super) struct Projection {
     movements: Vec<Movement>,
+    pub(super) edit: Option<RelationEdit>,
 }
 
 impl Projection {
@@ -42,6 +43,7 @@ impl Projection {
 }
 
 pub(super) struct Alignment {
+    pub(super) persistent: bool,
     pub(super) line: Option<usize>,
     direction: Direction,
     keep: [bool; 2],
@@ -59,6 +61,7 @@ pub(super) struct Interaction {
 impl Default for Alignment {
     fn default() -> Self {
         Self {
+            persistent: false,
             line: None,
             direction: Direction::Horizontal,
             keep: [false, false],
@@ -68,6 +71,13 @@ impl Default for Alignment {
 }
 
 impl Alignment {
+    pub(super) fn new(persistent: bool) -> Self {
+        Self {
+            persistent,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn select(&mut self, line: usize) -> bool {
         if self.line == Some(line) {
             return false;
@@ -83,12 +93,15 @@ impl Alignment {
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.projection().is_some_and(Projection::moved)
+        self.projection()
+            .is_some_and(|p| p.moved() || p.edit.is_some())
     }
 
     pub(super) fn require_projection(&self) -> Result<&Projection, CadError> {
         match &self.result {
-            Some(Ok(projection)) if projection.moved() => Ok(projection),
+            Some(Ok(projection)) if projection.moved() || projection.edit.is_some() => {
+                Ok(projection)
+            }
             Some(Err(message)) => Err(invalid(message)),
             Some(Ok(_)) => Err(invalid(
                 "Отрезок уже выровнен; нет изменений для предпросмотра.",
@@ -102,8 +115,9 @@ impl Alignment {
         draft: Result<ExactSketch, CadError>,
         lines: &[StraightLine],
         axes: [&str; 2],
+        locked: &[AxisLock],
     ) {
-        self.result = Some(draft.map_err(|error| error.to_string()).and_then(|draft| {
+        self.result = Some(draft.map_err(|error| error.to_string()).and_then(|mut draft| {
             let line = self
                 .line
                 .and_then(|index| lines.get(index))
@@ -112,7 +126,18 @@ impl Alignment {
                 Direction::Horizontal => Constraint::Horizontal { line: line.id },
                 Direction::Vertical => Constraint::Vertical { line: line.id },
             };
-            let mut equations = vec![relation];
+            let edit = self.persistent.then_some(match self.direction {
+                Direction::Horizontal => RelationEdit::AddHorizontal(line.id),
+                Direction::Vertical => RelationEdit::AddVertical(line.id),
+            });
+            let mut equations = if let Some(edit) = edit {
+                edit.apply(&mut draft).map_err(|error| error.to_string())?;
+                draft.relations.as_ref().into_iter()
+                    .flat_map(|set| set.items.iter())
+                    .map(|saved| saved.equation()).collect::<Vec<_>>()
+            } else {
+                vec![relation]
+            };
             for (endpoint, keep) in self.keep.into_iter().enumerate() {
                 if keep {
                     let anchor = draft
@@ -126,7 +151,7 @@ impl Alignment {
                     });
                 }
             }
-            let solution = constraints::solve(&draft, &equations).map_err(|error| match error {
+            let solution = constraints::solve_with_axis_locks(&draft, &equations, locked).map_err(|error| match error {
                 ConstraintError::Contradictory {
                     axis,
                     first,
@@ -159,7 +184,7 @@ impl Alignment {
                     after: after.xy,
                 })
                 .collect();
-            Ok(Projection { movements })
+            Ok(Projection { movements, edit })
         }));
     }
 
@@ -172,10 +197,16 @@ impl Alignment {
         numeric: bool,
     ) -> Interaction {
         let mut next = Interaction::default();
-        workbench::eyebrow(ui, "ПРАВКА  /  ВЫРАВНИВАНИЕ", c);
-        ui.heading("Выровнять отрезок");
-        ui.weak("Разовая правка координат. Ограничение не сохраняется.");
-        if !numeric {
+        if self.persistent {
+            workbench::eyebrow(ui, "ЭСКИЗ  /  СОХРАНЁННАЯ СВЯЗЬ", c);
+            ui.heading("Добавить связь H/V");
+            ui.weak("Связь сохранится только после подтверждения. Формулы и принятые связи сохраняются.");
+        } else {
+            workbench::eyebrow(ui, "ПРАВКА  /  ВЫРАВНИВАНИЕ", c);
+            ui.heading("Выровнять отрезок");
+            ui.weak("Разовая правка координат. Ограничение не сохраняется.");
+        }
+        if !numeric && !self.persistent {
             ui.label("Выравнивание доступно только для числового эскиза.");
             ui.weak("Формулы в геометрии или плоскости не заменяются. Числовые поля можно править отдельно.");
             next.close = ui.button("К числовой правке").clicked();
@@ -220,7 +251,11 @@ impl Alignment {
                 "Уравнять {} концов. Свободные точки сдвигаются к среднему.",
                 axes[axis]
             ));
-            ui.label("Оставить на месте:");
+            ui.label(if self.persistent {
+                "Оставить на месте в этой правке:"
+            } else {
+                "Оставить на месте:"
+            });
             let keep_before = self.keep;
             ui.checkbox(&mut self.keep[0], format!("Начало №{}", line.points[0].0));
             ui.checkbox(&mut self.keep[1], format!("Конец №{}", line.points[1].0));
@@ -236,22 +271,35 @@ impl Alignment {
                 Err(message) => {
                     ui.colored_label(c.error, message);
                 }
-                Ok(projection) if !projection.moved() => {
-                    ui.weak("Отрезок уже выровнен. Координаты не меняются.");
-                }
                 Ok(projection) => {
-                    ui.colored_label(c.accent, "Сдвиг точек");
-                    for movement in &projection.movements {
-                        ui.monospace(format!(
-                            "№{} · {}: {} → {} мм",
-                            movement.id.0,
-                            axes[axis],
-                            display_mm(movement.before[axis]),
-                            display_mm(movement.after[axis])
-                        ));
+                    if projection.moved() {
+                        ui.colored_label(c.accent, "Сдвиг точек");
+                        egui::ScrollArea::vertical()
+                            .id_salt("qc-saved-sketch-movements")
+                            .max_height(88.0)
+                            .show_rows(ui, 18.0, projection.movements.len(), |ui, range| {
+                                for movement in &projection.movements[range] {
+                                    ui.monospace(format!(
+                                        "№{} · {}: {} → {} мм",
+                                        movement.id.0,
+                                        axes[axis],
+                                        display_mm(movement.before[axis]),
+                                        display_mm(movement.after[axis])
+                                    ));
+                                }
+                            });
+                        ui.weak("Общие точки меняют и смежные элементы контура.");
+                    } else {
+                        ui.weak("Отрезок уже выровнен. Координаты не меняются.");
                     }
-                    ui.weak("Общие точки меняют и смежные элементы контура.");
-                    next.preview = workbench::accent_button(ui, "К 3D-предпросмотру", c).clicked();
+                    if projection.moved() || projection.edit.is_some() {
+                        let label = if self.persistent {
+                            "Предпросмотр связи"
+                        } else {
+                            "К 3D-предпросмотру"
+                        };
+                        next.preview = workbench::accent_button(ui, label, c).clicked();
+                    }
                 }
             }
         }

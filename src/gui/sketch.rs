@@ -1253,11 +1253,11 @@ impl QcApp {
         }
     }
 
-    pub(super) fn toggle_saved_sketch_alignment(&mut self) {
+    pub(super) fn toggle_saved_sketch_alignment(&mut self, persistent: bool) {
         if let Some(session) = self.sketch.as_mut()
             && let Some(edit) = session.saved_edit.as_mut()
         {
-            edit.toggle_alignment();
+            edit.toggle_alignment(persistent);
             session.editor.entities = edit.projected_entities();
             session.message = None;
         }
@@ -1402,9 +1402,9 @@ impl QcApp {
                 if let Some(edit) = session
                     .saved_edit
                     .as_mut()
-                    .filter(|edit| edit.alignment_open())
+                    .filter(|edit| edit.auxiliary_open())
                 {
-                    edit.toggle_alignment();
+                    edit.return_to_numeric();
                     session.editor.entities = edit.projected_entities();
                     session.message = None;
                 } else {
@@ -1946,7 +1946,13 @@ fn draw_sketch_overlay(
         .saved_edit
         .as_ref()
         .is_some_and(SavedSketchEdit::alignment_open);
-    let mut detail = if aligning {
+    let persistent = session
+        .saved_edit
+        .as_ref()
+        .is_some_and(SavedSketchEdit::persist_relation_open);
+    let mut detail = if persistent {
+        "ЛКМ выбирает отрезок · Черновик связи H/V".into()
+    } else if aligning {
         "ЛКМ выбирает отрезок · Разовое выравнивание".into()
     } else if session.saved_edit.is_some() {
         "Черновик сохранённого контура · ЛКМ выбирает точку".into()
@@ -1986,7 +1992,11 @@ fn draw_sketch_overlay(
             c.error,
         );
     }
-    let hints = if aligning {
+    let hints = if session
+        .saved_edit
+        .as_ref()
+        .is_some_and(SavedSketchEdit::auxiliary_open)
+    {
         "F вписать  ·  Esc к числовой правке"
     } else if session.saved_edit.is_some() {
         "F вписать  ·  Enter предпросмотр правки  ·  Esc отменить"

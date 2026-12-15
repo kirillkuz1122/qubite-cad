@@ -575,9 +575,9 @@ impl QcApp {
         let Some(draft) = self.operation.as_mut() else {
             return PanelAction::None;
         };
-        if draft.saved_sketch.is_some() {
+        if let Some(update) = &draft.saved_sketch {
             super::workbench::eyebrow(ui, "ПРЕДПРОСМОТР  /  ИСТОРИЯ", colors);
-            ui.heading("Предпросмотр правки");
+            ui.heading(update.preview_title());
             ui.weak(
                 "Перестроение той же операции и её зависимостей. Исходная деталь пока не меняется.",
             );
@@ -596,7 +596,7 @@ impl QcApp {
                 action = PanelAction::CancelOperation;
             }
             if draft.preview.is_some()
-                && super::workbench::accent_button(ui, "Применить к эскизу", colors).clicked()
+                && super::workbench::accent_button(ui, update.apply_label(), colors).clicked()
             {
                 action = PanelAction::ApplyOperation;
             }
