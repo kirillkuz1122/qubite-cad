@@ -9,7 +9,8 @@
 //! - `import` — импорт STEP как готового тела без истории → `part.json`;
 //! - `validate` — только разбор JSON и построение тела, без файлов;
 //! - `check-print` — проверка сетки перед печатью (манифолд, габариты, объём);
-//! - `slice` — нарезка детали в G-code через OrcaSlicer CLI;
+//! - `slice` — нарезка детали в G-code через OrcaSlicer CLI (с preflight);
+//! - `print` — печатный пакет одной командой: 3MF + G-code + report.json;
 //! - `gcode-info` — сводка по G-code (слои, время, пластик, цена);
 //! - `measure` — объём, площадь, центр масс, масса и габариты;
 //! - `materials` — справочная таблица материалов;
@@ -21,9 +22,10 @@
 //!
 //! Коды возврата: 0 — успех, 2 — ошибка модели/JSON (включая не заданные
 //! профили нарезки), 3 — ошибка ядра (булевы операции, валидация STEP),
-//! 4 — ошибка ввода-вывода, 5 — провал проверки `check-print`, есть ошибки в
-//! `batch`/`csv` или проваленная проверка `doctor`, 6 — ошибка
-//! слайсера (OrcaSlicer не найден, вернул ошибку или таймаут), 1 — прочее.
+//! 4 — ошибка ввода-вывода, 5 — провал проверки (`check-print`, preflight
+//! перед `slice`/`print`), есть ошибки в `batch`/`csv`, проваленная проверка
+//! `doctor` или `print --strict` без слайсера, 6 — ошибка слайсера (OrcaSlicer
+//! не найден, вернул ошибку или таймаут), 1 — прочее.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -58,6 +60,7 @@ pub use crate::commands::{
     measure::MeasureArgs,
     params::{ParamsArgs, ParamsCommand},
     plate::PlateArgs,
+    print::PrintArgs,
     report::ReportArgs,
     rollback::RollbackArgs,
     slice::SliceArgs,
@@ -120,6 +123,8 @@ pub enum Command {
     CheckPrint(CheckPrintArgs),
     /// Нарезать деталь в G-code через OrcaSlicer CLI.
     Slice(SliceArgs),
+    /// Печатный пакет одной командой: 3MF + нарезка + gcode-info + report.json.
+    Print(PrintArgs),
     /// Показать сводку по G-code: слои, время, пластик, цена.
     GcodeInfo(GcodeInfoArgs),
     /// Посмотреть каталог шаблонов печати и раскрыть шаблон в part.json.
@@ -169,6 +174,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::Rollback(_)) => "rollback",
         Some(Command::CheckPrint(_)) => "check-print",
         Some(Command::Slice(_)) => "slice",
+        Some(Command::Print(_)) => "print",
         Some(Command::GcodeInfo(_)) => "gcode-info",
         Some(Command::Template(_)) => "template",
         Some(Command::Plate(_)) => "plate",
@@ -203,6 +209,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Rollback(args)) => commands::rollback::run(cli, args),
         Some(Command::CheckPrint(args)) => commands::check_print::run(cli, args),
         Some(Command::Slice(args)) => commands::slice::run(cli, args),
+        Some(Command::Print(args)) => commands::print::run(cli, args),
         Some(Command::GcodeInfo(args)) => commands::gcode_info::run(cli, args),
         Some(Command::Template(args)) => commands::template::run(cli, args),
         Some(Command::Plate(args)) => commands::plate::run(cli, args),

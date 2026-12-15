@@ -33,6 +33,7 @@ pub mod materials;
 pub mod measure;
 pub mod params;
 pub mod plate;
+pub mod print;
 pub mod report;
 pub mod rollback;
 pub mod slice;

@@ -5671,6 +5671,31 @@ impl QcApp {
             filament: opt_path(&self.slice_filament),
             ..Default::default()
         };
+        // Preflight до запуска OrcaSlicer: сетка, стол и профили.
+        let preflight_result = match self.solid() {
+            Some(solid) => crate::preflight::preflight(&part, solid, &request),
+            None => {
+                self.slice_error = Some("нет построенного тела для нарезки".to_string());
+                return;
+            }
+        };
+        let preflight = match preflight_result {
+            Ok(report) => report,
+            Err(err) => {
+                let message = err.to_string();
+                self.slice_result = None;
+                self.slice_error = Some(format!("preflight: {message}"));
+                self.status = Status::Error(format!("preflight: {message}"));
+                return;
+            }
+        };
+        if !preflight.is_ok() {
+            let message = preflight.errors().join("; ");
+            self.slice_result = None;
+            self.slice_error = Some(format!("preflight не пройден: {message}"));
+            self.status = Status::Error(format!("preflight: {message}"));
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         self.slice_rx = Some(rx);
         self.slice_result = None;

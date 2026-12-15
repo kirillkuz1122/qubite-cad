@@ -68,7 +68,8 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc feature <add\|edit\|remove\|move\|enable\|disable\|rename\|duplicate> <part.json> ...` | правка истории по `--index` (1-based) или `--id`; для add/edit — `--param`, `--name`, `--mode`, `--feature-json` |
 | `qc rollback <part.json> <N>` / `qc rollback <part.json> --end` | построить первые N фич / снять маркер конца истории |
 | `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N] [--min-wall MM]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
-| `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300]` | нарезать деталь в G-code через установленный OrcaSlicer CLI |
+| `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300] [--skip-preflight]` | preflight (сетка/стол/профили) и нарезка детали в G-code через установленный OrcaSlicer CLI |
+| `qc print <part.json> [-o DIR] [--material ID] [--name ИМЯ] [--through N] [--no-slice] [--json] [--strict]` | печатный пакет одной командой: preflight → 3MF → нарезка → gcode-info → `report.json` (см. §2.2.1) |
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
 | `qc template list\|info NAME\|expand NAME [--param K=V] [--variant NAME\|K=V] [-o DIR]\|check [--dir DIR]` | каталог шаблонов печати и раскрытие шаблона в `part.json` |
 | `qc plate <part.json>... -o <out.3mf> [--spacing 5] [--bed 250x210x210] [--copies N] [--tolerance 0.05] [--place-on-bed]` | несколько разных деталей в один 3MF на столе (exit 5, если не влезает) |
@@ -99,8 +100,8 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `2` | модель неверна: JSON, схема, параметры, пустое тело; `qc validate --strict` с предупреждениями; ошибка разбора аргументов CLI (clap) | читать сообщение, править JSON или команду (`qc <команда> --help`) |
 | `3` | сбой ядра: булева операция выродилась, ошибка импорта/проверки STEP | править геометрию (см. §8) |
 | `4` | ошибка ввода-вывода: нет файла, нет прав, диск | проверить путь и права |
-| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка); `qc batch`/`qc csv`: есть детали или строки с ошибками; `qc doctor`: есть проверка со статусом `fail`; `qc plate`: детали не влезают в стол | смотреть `errors`/`error` в выводе, править модель или CSV; для `doctor` — подсказки в строках `[FAIL]` |
-| `6` | `qc slice`: OrcaSlicer не найден, вернул ошибку или сработал таймаут | установить OrcaSlicer / указать `--orca` или `QC_ORCA_SLICER`, проверить профили и лог |
+| `5` | провал проверки: `qc check-print` (вердикт `fail`); preflight перед `qc slice`/`qc print` (сетка, стол, профили); `qc print --strict` при `status: "no_slicer"`; `qc batch`/`qc csv`: есть детали или строки с ошибками; `qc doctor`: есть проверка со статусом `fail`; `qc plate`: детали не влезают в стол | смотреть `errors`/`error`/`problems` в выводе, править модель, профили или CSV; для `doctor` — подсказки в строках `[FAIL]` |
+| `6` | `qc slice`/`qc print`: OrcaSlicer не найден (у `slice`), вернул ошибку или сработал таймаут; у `qc print` при этом статус `error` в `report.json` | установить OrcaSlicer / указать `--orca` или `QC_ORCA_SLICER`, проверить профили и лог |
 | `130` | прервано Ctrl+C | — |
 
 `qc validate` всегда разбирает JSON, проверяет схему/параметры и **строит тело** (без записи файлов).
@@ -137,6 +138,20 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 `--printer/--process/--filament` или полями `printer_profile`/`process_profile`/`filament_profile`
 в `slicer.json`. Готовый `plate_1.gcode` атомарно копируется в `--out` (по умолчанию `<имя>.gcode`).
 
+**Preflight до запуска OrcaSlicer.** Перед нарезкой `qc slice` (а также кнопка «Нарезать»
+в GUI и `qc print`) выполняет общую проверку (`src/preflight.rs`):
+
+- `check_mesh` — замкнутость, манифолд, вырожденные треугольники, ориентация наружу и
+  сходимость объёма сетки с B-rep (то же, что `qc check-print`);
+- габариты против `bed` из `slicer.json` (формат `250x210x210`); если поле `bed` не задано,
+  проверка пропускается с предупреждением;
+- существование файлов профилей printer/process/filament (из флагов или `slicer.json`).
+
+При ошибке preflight `qc slice` печатает понятные причины в stderr (или JSON ошибки с
+`problems` при `--json`), возвращает код `5` и **не запускает OrcaSlicer**. Флаг
+`--skip-preflight` отключает проверку (полезно для готовых `.stl`/`.3mf` без параметров стола).
+Для готовых `.3mf`/`.stl` проверяется только наличие профилей, без разбора сетки.
+
 ```bash
 qc slice examples/parts/cube.json --out out/cube.gcode \
   --printer ~/.config/OrcaSlicer/system/Prusa/machine.json \
@@ -151,6 +166,61 @@ qc gcode-info out/cube.gcode --json
 `; filament used [mm]`, массу и цену по плотности/цене из заголовка, флагов `--density/--price`
 или значений по умолчанию (1.24 г/см³, 1500 ₽/кг). Примеры и синтетические тесты работают без
 установленной OrcaSlicer; для реальной проверки на машине с Orca достаточно одной команды выше.
+
+### 2.2.1 Печатный пакет: `qc print`
+
+`qc print <part.json> [-o DIR] [--material ID] [--name ИМЯ] [--through N] [--no-slice] [--json] [--strict]`
+делает всю печатную цепочку одной командой:
+
+1. читает и валидирует деталь (`--through N` — последняя активная фича 0-based, как в `qc measure`);
+2. выполняет preflight (сетка, стол из `slicer.json`, профили) — при ошибке геометрии/валидации
+   возвращает код `5` и **ничего не пишет**;
+3. пишет 3MF `DIR/<имя>.3mf` (метаданные `Material`/`Density`, если материал задан флагом
+   `--material` или в `part.json`);
+4. если не `--no-slice`: нарезает через OrcaSlicer тем же кодом, что `qc slice` (профили из
+   `slicer.json`, `QC_ORCA_SLICER`/`--orca`-поиск), G-code — `DIR/<имя>.gcode`;
+5. считает `gcode-info` (время, грамм, слои) и пишет `DIR/report.json`.
+
+Имя по умолчанию — stem `part.json`; `--name` меняет имя файлов и пакета. `DIR` по умолчанию —
+`<stem>_print/` рядом с `part.json` (создаётся автоматически).
+
+`report.json`:
+
+```json
+{
+  "name": "cube",
+  "created_at": "2026-12-15T12:34:56Z",
+  "part": "examples/parts/cube.json",
+  "sha256_part": "…",
+  "sha256_3mf": "…",
+  "material": "pla",
+  "volume_mm3": 8000.0,
+  "mass_g": 9.92,
+  "bbox_mm": {"min": [-10, -10, -10], "max": [10, 10, 10]},
+  "triangles": 12,
+  "slicer": {"path": "…", "version": "2.5.3", "profiles": {"printer": "…", "process": "…", "filament": "…"}},
+  "gcode": {"file": "out/cube.gcode", "minutes": 1.083, "grams": 0.04, "layers": 3},
+  "price_rub": 0.06,
+  "status": "ok",
+  "errors": [],
+  "warnings": []
+}
+```
+
+- `status`: `"ok"` — всё собрано (или `--no-slice`), `"no_slicer"` — OrcaSlicer не найден или
+  `slicer.json`/профили не настроены (3MF и `report.json` всё равно созданы, `gcode: null`,
+  предупреждение в stderr, код `0`, а с `--strict` — код `5`), `"error"` — слайсер найден, но
+  нарезка не удалась (ошибка в `errors`, код `6`);
+- `gcode.minutes` — время печати из G-code (или оценка парсера), `grams` — пластик по G-code,
+  `price_rub` — справочная цена пластика по материалу (`mass_g`, если нарезки нет, иначе
+  масса пластика из G-code); `bbox_mm` — min/max габарита в мм;
+- `--json` печатает тот же отчёт плюс `command`, `dir` и `files` (список созданных файлов).
+
+```bash
+qc print examples/parts/cube.json -o out/cube --material pla
+qc print examples/parts/cube.json --no-slice --json
+qc print examples/parts/cube.json --strict   # ошибка 5, если слайсера нет
+```
 
 ### 2.3 Пакетная обработка и CSV
 

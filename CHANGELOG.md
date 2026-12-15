@@ -3,6 +3,16 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **`qc print` — печатный пакет одной командой:** `qc print <part.json> [-o DIR] [--material ID] [--name ИМЯ] [--through N] [--no-slice] [--json] [--strict]` выполняет preflight → 3MF → нарезку через OrcaSlicer → `gcode-info` → `report.json` (SHA-256 `part.json` и 3MF, материал, объём/масса/габариты/треугольники, путь и версия слайсера, профили, время/грамм/слои, цена, статус). Имя по умолчанию — stem, каталог — `<stem>_print/` рядом с деталью. Без OrcaSlicer или настроенного `slicer.json` пакет всё равно создаётся со статусом `no_slicer` (код 0; `--strict` → код 5), ошибки геометрии/валидации — код 5 без записи файлов, ошибка слайсера — статус `error` и код 6. Модуль `src/commands/print.rs`, тесты `tests/print.rs`, раздел §2.2.1 в `docs/USAGE.md`.
+- **Preflight перед нарезкой:** `qc slice`, кнопка «Нарезать» в GUI и `qc print` до запуска OrcaSlicer проверяют сетку (`check_mesh`: замкнутость, манифолд, вырожденные, ориентация, сходимость объёма), габариты против `bed` из `slicer.json` (если поле задано) и существование файлов профилей; ошибки дают код 5 с понятным текстом (JSON с `problems` при `--json`), OrcaSlicer не запускается. Общий модуль `src/preflight.rs`; у `qc slice` флаг `--skip-preflight`; тесты в `tests/slicer.rs`.
+
+### Changed
+- `qc slice`: отсутствующий/не настроенный профиль теперь ловится preflight-ом (код 5 вместо 2) до запуска OrcaSlicer; в JSON-вывод добавлены предупреждения preflight (`warnings`).
+- Документация: README, `docs/USAGE.md` (preflight в §2.2, `qc print` в §2.2.1, коды возврата), сверка списка команд в `tests/docs.rs` (23 подкоманды).
+
 ## [0.11.0] — 2026-12-15
 
 ### Added

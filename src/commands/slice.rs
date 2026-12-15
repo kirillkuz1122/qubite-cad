@@ -1,6 +1,6 @@
 //! `qc slice`: нарезка детали в G-code через OrcaSlicer CLI.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -9,9 +9,13 @@ use serde_json::json;
 
 use qubite_cad::error::CadError;
 use qubite_cad::gcode;
+use qubite_cad::preflight::Preflight;
 use qubite_cad::slicer::{self, SliceRequest, SlicerError};
 
-use super::{EXIT_IO, EXIT_MODEL, EXIT_SLICER, default_output, format_seconds, print_json};
+use super::{
+    EXIT_IO, EXIT_MODEL, EXIT_PRINT_CHECK, EXIT_SLICER, default_output, format_seconds, print_json,
+    read_part,
+};
 use crate::cli::Cli;
 
 /// Параметры `qc slice`.
@@ -44,12 +48,19 @@ pub struct SliceArgs {
     /// Таймаут нарезки, секунды.
     #[arg(long, default_value_t = 300)]
     pub timeout: u64,
+
+    /// Не проверять сетку/стол/профили перед запуском OrcaSlicer.
+    #[arg(long)]
+    pub skip_preflight: bool,
 }
 
 /// `qc slice`: нарезка детали в G-code через OrcaSlicer CLI.
 ///
-/// Ошибки слайсера (OrcaSlicer не найден, ненулевой код, таймаут) дают код
-/// возврата 6; не заданные/не найденные профили — 2; I/O — 4.
+/// Перед запуском OrcaSlicer выполняется preflight: `check_mesh`, габариты
+/// против стола из `slicer.json` и наличие файлов профилей. Провал preflight
+/// даёт код возврата 5, и OrcaSlicer не запускается (`--skip-preflight`
+/// отключает проверку). Ошибки слайсера (OrcaSlicer не найден, ненулевой
+/// код, таймаут) дают код 6; I/O — 4.
 pub fn run(cli: &Cli, args: &SliceArgs) -> Result<ExitCode, CadError> {
     let started = Instant::now();
     let out = args
@@ -64,6 +75,26 @@ pub fn run(cli: &Cli, args: &SliceArgs) -> Result<ExitCode, CadError> {
         timeout_s: Some(args.timeout),
         ..Default::default()
     };
+    let mut warnings = Vec::new();
+    if !args.skip_preflight {
+        let report = if is_json_input(&args.part) {
+            let part = read_part(&args.part)?;
+            let solid = part.evaluate()?;
+            qubite_cad::preflight::preflight(&part, &solid, &request)?
+        } else {
+            qubite_cad::preflight::preflight_profiles(&request)
+        };
+        if !report.is_ok() {
+            report_preflight_failure(cli, &report);
+            return Ok(ExitCode::from(EXIT_PRINT_CHECK));
+        }
+        warnings = report.warnings;
+        if !cli.json && !cli.quiet {
+            for warning in &warnings {
+                eprintln!("qc: предупреждение: {warning}");
+            }
+        }
+    }
     let result = match slicer::slice_path(&args.part, &out, &request) {
         Ok(result) => result,
         Err(err) => {
@@ -87,7 +118,7 @@ pub fn run(cli: &Cli, args: &SliceArgs) -> Result<ExitCode, CadError> {
             },
             "duration_ms": result.duration_ms,
             "stdout_tail": result.stdout_tail,
-            "warnings": [],
+            "warnings": warnings,
         });
         if let Some(info) = &info {
             value["layers"] = json!(info.layers);
@@ -123,6 +154,38 @@ pub fn run(cli: &Cli, args: &SliceArgs) -> Result<ExitCode, CadError> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// JSON-вход (нужен разбор детали и проверка сетки); .3mf/.stl проверяются
+/// только по профилям.
+fn is_json_input(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// Печатает отказ preflight текстом или JSON в stderr.
+fn report_preflight_failure(cli: &Cli, report: &Preflight) {
+    let problems = report.errors();
+    if cli.json {
+        let value = json!({
+            "error": {
+                "kind": "preflight",
+                "message": format!("preflight не пройден: {}", problems.join("; ")),
+                "problems": problems,
+            },
+            "code": EXIT_PRINT_CHECK,
+        });
+        match serde_json::to_string(&value) {
+            Ok(text) => eprintln!("{text}"),
+            Err(_) => eprintln!("qc: preflight не пройден"),
+        }
+    } else {
+        eprintln!("qc: preflight не пройден:");
+        for problem in &problems {
+            eprintln!("qc:   - {problem}");
+        }
+    }
 }
 
 /// Код возврата для ошибки слайсера.

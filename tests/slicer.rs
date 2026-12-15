@@ -216,6 +216,194 @@ fn slice_with_fake_orca_writes_gcode_and_args() {
 }
 
 #[test]
+fn slice_preflight_broken_mesh_exits_5_and_orca_not_called() {
+    let dir = temp_dir("preflight-mesh");
+    let script = write_fake_orca(&dir);
+    let home = dir.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let empty_path = dir.join("empty-path");
+    fs::create_dir_all(&empty_path).expect("пустой PATH");
+    let profile_dir = dir.join("profiles");
+    fs::create_dir_all(&profile_dir).expect("профили");
+    let printer = profile_dir.join("printer.json");
+    let process = profile_dir.join("process.json");
+    let filament = profile_dir.join("filament.json");
+    fs::write(&printer, "{}").expect("printer");
+    fs::write(&process, "{}").expect("process");
+    fs::write(&filament, "{}").expect("filament");
+    let args_log = dir.join("args.log");
+    let out = dir.join("out.gcode");
+    let part = dir.join("broken_mesh.json");
+    // Крошечный куб: тесселяция сваривает вершины по квантованию 1e-5 мм
+    // и даёт вырожденную/неманифолдную сетку — preflight обязан упасть.
+    fs::write(
+        &part,
+        r#"{"schema_version":1,"name":"broken_mesh","units":"mm","features":[{"type":"box","mode":"add","size":[0.000005,0.000005,0.000005],"at":[0,0,0]}]}"#,
+    )
+    .expect("битый меш");
+
+    let output = Command::new(BIN)
+        .args([
+            "slice",
+            as_arg(&part),
+            "--out",
+            as_arg(&out),
+            "--printer",
+            as_arg(&printer),
+            "--process",
+            as_arg(&process),
+            "--filament",
+            as_arg(&filament),
+        ])
+        .env("QC_ORCA_SLICER", &script)
+        .env("QC_SLICER_CONFIG", dir.join("no-slicer.json"))
+        .env("QC_FAKE_ARGS_LOG", &args_log)
+        .env("HOME", &home)
+        .env("PATH", &empty_path)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("QUBITE_CAD_CONFIG_DIR")
+        .env_remove("QUBITE_SLICER_PATH")
+        .env_remove("ORCASLICER_PATH")
+        .output()
+        .expect("запустить qc slice");
+    assert_exit(&output, 5);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("preflight"),
+        "нет сообщения о preflight: {stderr}"
+    );
+    assert!(
+        stderr.contains("сетка"),
+        "нет описания проблемы сетки: {stderr}"
+    );
+    assert!(
+        !out.exists(),
+        "G-code не должен создаваться при отказе preflight"
+    );
+    assert!(
+        !args_log.exists(),
+        "OrcaSlicer не должен запускаться при отказе preflight"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice_preflight_missing_profile_exits_5_and_orca_not_called() {
+    let dir = temp_dir("preflight-profile");
+    let script = write_fake_orca(&dir);
+    let home = dir.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let empty_path = dir.join("empty-path");
+    fs::create_dir_all(&empty_path).expect("пустой PATH");
+    let profile_dir = dir.join("profiles");
+    fs::create_dir_all(&profile_dir).expect("профили");
+    let printer = profile_dir.join("printer.json");
+    let process = profile_dir.join("process.json");
+    let missing_filament = profile_dir.join("missing-filament.json");
+    fs::write(&printer, "{}").expect("printer");
+    fs::write(&process, "{}").expect("process");
+    let args_log = dir.join("args.log");
+    let out = dir.join("out.gcode");
+    let part = project_path("examples/parts/cube.json");
+
+    let output = Command::new(BIN)
+        .args([
+            "slice",
+            as_arg(&part),
+            "--out",
+            as_arg(&out),
+            "--printer",
+            as_arg(&printer),
+            "--process",
+            as_arg(&process),
+            "--filament",
+            as_arg(&missing_filament),
+        ])
+        .env("QC_ORCA_SLICER", &script)
+        .env("QC_SLICER_CONFIG", dir.join("no-slicer.json"))
+        .env("QC_FAKE_ARGS_LOG", &args_log)
+        .env("HOME", &home)
+        .env("PATH", &empty_path)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("QUBITE_CAD_CONFIG_DIR")
+        .env_remove("QUBITE_SLICER_PATH")
+        .env_remove("ORCASLICER_PATH")
+        .output()
+        .expect("запустить qc slice");
+    assert_exit(&output, 5);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("файл профиля") && stderr.contains("missing-filament.json"),
+        "нет пути отсутствующего профиля: {stderr}"
+    );
+    assert!(!out.exists(), "G-code не должен создаваться");
+    assert!(!args_log.exists(), "OrcaSlicer не должен запускаться");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice_skip_preflight_reaches_orca_with_broken_mesh() {
+    let dir = temp_dir("skip-preflight");
+    let script = write_fake_orca(&dir);
+    let home = dir.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let empty_path = dir.join("empty-path");
+    fs::create_dir_all(&empty_path).expect("пустой PATH");
+    let profile_dir = dir.join("profiles");
+    fs::create_dir_all(&profile_dir).expect("профили");
+    let printer = profile_dir.join("printer.json");
+    let process = profile_dir.join("process.json");
+    let filament = profile_dir.join("filament.json");
+    fs::write(&printer, "{}").expect("printer");
+    fs::write(&process, "{}").expect("process");
+    fs::write(&filament, "{}").expect("filament");
+    let args_log = dir.join("args.log");
+    let out = dir.join("out.gcode");
+    let part = dir.join("broken_mesh.json");
+    fs::write(
+        &part,
+        r#"{"schema_version":1,"name":"broken_mesh","units":"mm","features":[{"type":"box","mode":"add","size":[0.000005,0.000005,0.000005],"at":[0,0,0]}]}"#,
+    )
+    .expect("битый меш");
+
+    let output = Command::new(BIN)
+        .args([
+            "slice",
+            as_arg(&part),
+            "--out",
+            as_arg(&out),
+            "--printer",
+            as_arg(&printer),
+            "--process",
+            as_arg(&process),
+            "--filament",
+            as_arg(&filament),
+            "--skip-preflight",
+        ])
+        .env("QC_ORCA_SLICER", &script)
+        .env("QC_SLICER_CONFIG", dir.join("no-slicer.json"))
+        .env("QC_FAKE_ARGS_LOG", &args_log)
+        .env("HOME", &home)
+        .env("PATH", &empty_path)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("QUBITE_CAD_CONFIG_DIR")
+        .env_remove("QUBITE_SLICER_PATH")
+        .env_remove("ORCASLICER_PATH")
+        .output()
+        .expect("запустить qc slice");
+    assert_exit(&output, 0);
+    assert!(
+        out.is_file(),
+        "G-code должен создаться при --skip-preflight"
+    );
+    assert!(args_log.exists(), "OrcaSlicer должен быть вызван");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn slice_missing_orca_exits_6_with_hint() {
     let dir = temp_dir("missing");
     let home = dir.join("home");

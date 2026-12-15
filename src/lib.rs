@@ -30,6 +30,7 @@ pub mod io;
 pub mod kernel;
 pub mod materials;
 pub mod part;
+pub mod preflight;
 pub mod shell;
 pub mod sketch;
 pub mod slicer;

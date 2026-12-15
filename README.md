@@ -15,7 +15,7 @@
 - **Шаблоны и плита:** каталог шаблонов печати (`qc template list|info|expand|check`: `enclosure`, `gridfinity-box`) и сборка нескольких разных деталей в один 3MF на столе (`qc plate`).
 - **Инспекция и отчёты:** `qc measure`, `qc materials`, `qc report` (Markdown/JSON), `qc diff` (объём, масса, габариты, фичи, параметры).
 - **Пакетная обработка:** `qc batch` (таблица/JSON/CSV/Markdown-отчёт по каталогу деталей) и `qc csv` (N вариантов из `part.json` и CSV-таблицы параметров).
-- **Печать:** 3MF (`-f 3mf`, `--parts`, `--place-on-bed`), `qc check-print` (манифолд, объём, габариты, стол), `qc slice` через OrcaSlicer CLI, `qc gcode-info` (слои, время, пластик, цена).
+- **Печать:** 3MF (`-f 3mf`, `--parts`, `--place-on-bed`), `qc check-print` (манифолд, объём, габариты, стол), preflight перед `qc slice` (сетка/стол/профили), `qc slice` через OrcaSlicer CLI, `qc print` — печатный пакет одной командой (3MF + G-code + `report.json` с SHA-256, временем, пластиком и ценой), `qc gcode-info` (слои, время, пластик, цена).
 - **GUI:** окно на eframe/egui — правка параметров фич, скетчер, мастер отверстий, палитра команд, undo/redo, автосохранение и восстановление после краша, разрез вьюпорта по `z = const`, 3D-вьюпорт и экспорт STEP/STL.
 - **MCP-сервер `qc-mcp`:** 22 инструмента для ИИ-агента (включая `set_parameters`, `validate`, `measure`, `export_*`, `render_snapshot`). См. [docs/MCP.md](docs/MCP.md).
 - **Диагностика и установка:** `qc doctor` (версия, права, конфиг, OrcaSlicer, glibc, диск, примеры и шаблоны), сборка `.deb` (`scripts/build-deb.sh`).
@@ -88,7 +88,7 @@ cargo build --release --features mcp --bin qc-mcp
 | `viewport` | Offscreen-рендер без окна: камера, сетка из `Solid`, PNG (feature `viewport`) |
 | `gui` | Окно eframe/egui: панель детали, 3D-вьюпорт, экспорт (feature `gui`) |
 | `error` | Единый тип ошибок |
-| `cli` | Командный интерфейс `qc` (clap): 22 подкоманды (см. `qc --help`) |
+| `cli` | Командный интерфейс `qc` (clap): 23 подкоманды (см. `qc --help`) |
 
 ## Использование
 
