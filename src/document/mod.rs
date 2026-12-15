@@ -3,6 +3,7 @@
 //! The persistent graph contains no meshes or kernel handles. See
 //! docs/DOCUMENT.md for persistence, stable identity and adapter contracts.
 
+mod authoring;
 mod pose;
 mod runtime;
 mod storage;
@@ -17,6 +18,10 @@ use crate::error::CadError;
 use crate::expr::{self, ParamValue};
 use crate::part::Part;
 
+pub use authoring::{
+    AssemblyDefinition, AssemblyEdit, AssemblyEditError, AssemblyEditResult, AssemblyInspection,
+    AssemblySession, MAX_ASSEMBLY_EDITS,
+};
 pub use pose::Pose;
 pub use runtime::{BuiltOccurrence, Occurrence};
 

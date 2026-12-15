@@ -155,6 +155,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc doctor [--json] [--fix]` | диагностика окружения и установки: версия, права, конфиг, glibc, диск, примеры и шаблоны; exit 5 при FAIL |
 | `qc repair <part.json> [--write] [--json] [--strict]` | диагностика модели и безопасная починка `part.json` (дубли `id`, `rollback`/`next_feature_id`, миграция v1→v2, битые выражения, осиротевшие `step.path`) с бэкапом `<file>.bak` (см. §2.8) |
 | `qc catalog [ID] [--json]` | стабильные ID, аргументы и привязки существующих команд: см. [каталог](COMMAND-CATALOG.md) |
+| `qc assembly INPUT [--edits JSON --out NEW] [--json]` | инспекция сборки и атомарная запись размещений в новый .qcad.json: [формат и примеры](DOCUMENT.md#assembly-authoring) |
 
 Правила, которые чаще всего нужны на практике:
 

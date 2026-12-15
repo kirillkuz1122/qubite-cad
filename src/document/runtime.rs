@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use cadrum::{DQuat, DVec3, Solid};
+use serde::Serialize;
 
 use super::{
     ComponentId, ComponentKind, Document, DocumentError, InstanceId, MAX_EXPANDED_PLACEMENTS, Pose,
@@ -10,7 +11,7 @@ use super::{
 const MAX_ASSEMBLY_DEPTH: usize = 64;
 
 /// One placed leaf definition; a path distinguishes occurrences of a shared subassembly.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Occurrence {
     pub component: ComponentId,
     pub path: Vec<InstanceId>,

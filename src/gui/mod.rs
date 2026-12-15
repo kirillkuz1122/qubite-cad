@@ -2457,6 +2457,10 @@ impl QcApp {
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 action = PanelAction::CancelOperation;
             } else if !ui.ctx().egui_wants_keyboard_input()
+                && self
+                    .operation
+                    .as_ref()
+                    .is_some_and(|draft| !draft.requires_explicit_apply())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
                 action = PanelAction::ApplyOperation;

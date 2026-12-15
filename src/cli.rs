@@ -31,6 +31,8 @@
 //! `doctor` или `print --strict` без слайсера, 6 — ошибка слайсера (OrcaSlicer
 //! не найден, вернул ошибку или таймаут), 1 — прочее.
 
+mod assembly;
+
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -164,6 +166,8 @@ pub enum Command {
     Repair(RepairArgs),
     /// Показать стабильные команды моделирования и их привязки.
     Catalog(CatalogArgs),
+    /// Инспекция и пакетное редактирование размещений сборки.
+    Assembly(assembly::AssemblyArgs),
 }
 
 /// Аргументы чтения каталога.
@@ -216,6 +220,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::Doctor(_)) => "doctor",
         Some(Command::Repair(_)) => "repair",
         Some(Command::Catalog(_)) => "catalog",
+        Some(Command::Assembly(_)) => "assembly",
     }
 }
 
@@ -256,6 +261,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Doctor(args)) => commands::doctor::run(cli, args),
         Some(Command::Repair(args)) => commands::repair::run(cli, args),
         Some(Command::Catalog(args)) => run_catalog(cli, args.id.as_deref()),
+        Some(Command::Assembly(args)) => assembly::run(args, cli.quiet, cli.json),
         None => commands::demo::run(cli, &DemoArgs::default()),
     };
     if cli.verbose {
