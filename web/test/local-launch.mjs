@@ -93,11 +93,67 @@ try {
   assert.equal(part.features[0].height,12);
   await page.locator('input[type=file]').setInputFiles({name:'drawable.qcad.json',mimeType:'application/json',buffer:canonical});
   await page.getByText('Проект открыт.').waitFor();
+  const send=async (action,doc=null,id=null)=>(await post({Origin:origin,'X-Qubite-Local':token},
+    JSON.stringify({version:1,action,document:doc,feature_id:id}))).json();
+  await draw.click();
+  await page.getByRole('checkbox',{name:'Круглое сквозное отверстие'}).check();
+  await page.getByLabel('Центр X, мм').fill('24');
+  await page.getByLabel('Центр Y, мм').fill('-3');
+  await page.getByLabel('Радиус, мм').fill('5');
+  await page.getByText('Окружность должна помещаться', {exact:false}).waitFor();
+  await page.getByRole('button',{name:'Применить'}).click();
+  assert.equal(await plane.isVisible(),true,'invalid circle does not commit');
+  await page.getByLabel('Центр X, мм').fill('7');
+  assert.equal(await page.locator('.cad-draft-hole').getAttribute('cy'),'3');
+  await page.getByRole('button',{name:'Применить'}).click();
+  await page.getByText('Геометрия готова.',{exact:false}).waitFor();
+  const exact=await download('Сохранить JSON');
+  const qcad=JSON.parse(exact.toString());
+  const exactPart=qcad.components[0].body.part;
+  const {profile,id,height}=structuredClone(exactPart.features[0]);
+  assert.equal(profile.type,'sketch_v1');
+  assert.equal(height,12);
+  assert.deepEqual(profile.sketch.holes,[{id:2,curves:[{type:'circle',id:5,center:5,radius:5}]}]);
+  assert.deepEqual(profile.sketch.points[4],{id:5,xy:[7,-3]});
+  const withHole=await download('Скачать STL');
+  const view=new DataView(withHole.buffer,withHole.byteOffset,withHole.byteLength);
+  let vol=0,onCylinder=0;
+  for(let n=0;n<view.getUint32(80,true);n++){
+    const vertices=[0,1,2].map(j=>[0,1,2].map(k=>view.getFloat32(96+n*50+j*12+k*4,true)));
+    const [a,b,c]=vertices;
+    vol+=(a[0]*(b[1]*c[2]-b[2]*c[1])+a[1]*(b[2]*c[0]-b[0]*c[2])+a[2]*(b[0]*c[1]-b[1]*c[0]))/6;
+    onCylinder+=vertices.filter(([x,y])=>Math.abs(Math.hypot(x-7,y+3)-5)<.001).length;
+  }
+  assert.ok(onCylinder>100,'STL contains a tessellated analytic cylinder at 7,-3');
+  assert.ok(Math.abs(vol-(50*30-Math.PI*25)*12)<15,'cutout removes the expected material');
+  await page.locator('input[type=file]').setInputFiles({name:'exact.qcad.json',mimeType:'application/json',buffer:exact});
+  await page.getByText('Проект открыт.').waitFor();
+  await draw.click();
+  assert.equal(await page.getByLabel('Центр X, мм').inputValue(),'7');
+  assert.equal(await page.getByLabel('Радиус, мм').inputValue(),'5');
+  await page.getByLabel('Радиус, мм').fill('6');
+  await page.getByRole('button',{name:'Применить'}).click();
+  await page.getByText('Геометрия готова.',{exact:false}).waitFor();
+  const manual=JSON.parse((await download('Сохранить JSON')).toString()).components[0].body.part.features[0];
+  assert.equal(manual.id,id);
+  assert.deepEqual(manual.profile.sketch.holes,[{id:2,curves:[{type:'circle',id:5,center:5,radius:6}]}]);
+  const invalid=structuredClone(profile);
+  invalid.sketch.points[4].xy[0]=24;
+  assert.match((await send({id:'solid.extrude',profile:invalid,height},exact.toString(),id)).error,/внутри/);
+  invalid.sketch.points=Array(17).fill({id:1,xy:[0,0]});
+  assert.match((await send({id:'solid.extrude',profile:invalid,height})).error,/вне допуска/);
+  exactPart.features[0].profile.sketch.holes[0].curves[0].radius='2+3';
+  const expr=JSON.stringify(qcad);
+  const loaded=await send({id:'document.open'},expr);
+  assert.equal(loaded.history[0].rectangle,null);
+  assert.match(loaded.history[0].edit_blocked,/формулы/i);
+  assert.equal(JSON.parse(loaded.document).components[0].body.part.features[0].profile.sketch.holes[0].curves[0].radius,'2+3');
+  assert.match((await send({id:'solid.extrude',profile,height},expr,id)).error,/формулы/i);
   assert.ok(!page.url().includes(token));
   assert.equal(await page.locator('meta[name=qubite-local]').count(),0);
   assert.deepEqual(failures,[]);assert.deepEqual(outside,[]);assert.deepEqual(consoleErrors,[]);
   console.log(JSON.stringify({browser:useFirefox?'Firefox':'Chromium',drawingMm:[50,30],solidMm:[50,30,12],
-    canonicalRoundTrip:true,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
+    canonicalRoundTrip:true,exactHoleVolumeMm3:vol,formulaPreserved:true,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
 }finally{
   await browser?.close();
   if(server.exitCode===null){server.kill();await once(server,'exit');}

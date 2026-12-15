@@ -74,9 +74,10 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
           </div>
           <p data-field="empty">Сделайте первое прямоугольное выдавливание.</p>
           <div class="cad-draft" hidden>
-            <svg class="cad-draft-plane" viewBox="-50 -50 100 100" aria-label="Эскиз прямоугольника на XY" role="img">
+            <svg class="cad-draft-plane" viewBox="-50 -50 100 100" aria-label="Профиль на плоскости XY" role="img">
               <path class="cad-draft-axis" d="M -500 0 H 500 M 0 -500 V 500"/>
               <rect class="cad-draft-rect" x="0" y="0" width="0" height="0"/>
+              <circle class="cad-draft-hole" hidden/>
             </svg>
             <div class="cad-draft-hint">XY · Потяните от угла к углу, чтобы задать размер. Центр — в начале координат.</div>
             <span class="cad-draft-size" data-field="draft-size"></span>
@@ -90,6 +91,14 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
             <label>Ширина X, мм<input name="x_mm" type="number" step="any" min=".25" max="500" required></label>
             <label>Глубина Y, мм<input name="y_mm" type="number" step="any" min=".25" max="500" required></label>
             <label>Высота Z, мм<input name="height_mm" type="number" step="any" min=".25" max="500" required></label>
+            <label class="cad-hole-toggle"><input name="use_hole" type="checkbox">Круглое сквозное отверстие</label>
+            <fieldset class="cad-hole-fields" hidden disabled>
+              <legend>Центр на XY и радиус</legend>
+              <label>Центр X, мм<input name="center_x_mm" type="number" step="any" min="-500" max="500" required></label>
+              <label>Центр Y, мм<input name="center_y_mm" type="number" step="any" min="-500" max="500" required></label>
+              <label>Радиус, мм<input name="radius_mm" type="number" step="any" min=".25" max="500" required></label>
+              <p data-field="hole-error" aria-live="polite" hidden></p>
+            </fieldset>
             <button type="submit" class="cad-accent">Применить</button>
             <button type="button" data-action="cancel">Отмена</button>
           </form>
@@ -118,6 +127,19 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
   let undo=[], redo=[];
   const pointers=new Map(), draft=$('.cad-draft'), plane=$('.cad-draft-plane'), sketch=$('.cad-draft-rect');
   let drag=null;
+  const holeKeys=['center_x_mm','center_y_mm','radius_mm'];
+  const holeInputs=$('.cad-hole-fields'), holePreview=$('.cad-draft-hole'), holeError=field('hole-error');
+  function circleValues(){return form.elements.use_hole.checked?holeKeys.map(k=>form.elements[k].valueAsNumber):null;}
+  function exactProfile(points,circle){
+    const sketch={points:points.map((xy,i)=>({id:i+1,xy})),outer:{id:1,
+      curves:points.map((_,i)=>({type:'line',id:i+1,start:i+1,end:(i+1)%4+1}))}};
+    if(circle){
+      const [cx,cy,radius]=circle;
+      sketch.points.push({id:5,xy:[cx,cy]});
+      sketch.holes=[{id:2,curves:[{type:'circle',id:5,center:5,radius}]}];
+    }
+    return {type:'sketch_v1',sketch};
+  }
   function refreshDraft(fit=false){
     const x=form.elements.x_mm.valueAsNumber, y=form.elements.y_mm.valueAsNumber;
     const valid=Number.isFinite(x)&&Number.isFinite(y)&&x>=.25&&y>=.25&&x<=500&&y<=500;
@@ -129,6 +151,19 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
     if(valid){
       for(const [key,val] of Object.entries({x:-x/2,y:-y/2,width:x,height:y}))sketch.setAttribute(key,String(val));
     }
+    const circle=circleValues();
+    holeInputs.hidden=!circle;holeInputs.disabled=!circle;
+    const [cx,cy,r]=circle??[];
+    const showHole=Boolean(valid&&circle?.every(Number.isFinite)&&r>=.25);
+    const fits=showHole&&Math.abs(cx)+r+.01<=x/2&&Math.abs(cy)+r+.01<=y/2;
+    holePreview.toggleAttribute('hidden',!showHole);
+    holePreview.classList.toggle('outside',!fits);
+    if(showHole){
+      holePreview.setAttribute('cx',String(cx));holePreview.setAttribute('cy',String(-cy));holePreview.setAttribute('r',String(r));
+    }
+    holeError.hidden=!showHole||fits;
+    holeError.textContent=holeError.hidden?'':'Окружность должна помещаться внутри контура с зазором 0,01 мм.';
+    form.elements.radius_mm.setCustomValidity(holeError.textContent);
     field('draft-size').textContent=valid?`${x} × ${y} мм`:'Введите размеры 0,25–500 мм.';
   }
   function planePoint(event){
@@ -249,8 +284,10 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
   function begin(){
     if(action('extrude').disabled)return;
     const value=result?.history.find(f=>f.id===selected);
-    edit={id:value?.id??null};const dimensions=value?.rectangle??[40,25,10];
+    edit={id:value?.id??null,exact:value?.exact===true};const dimensions=value?.rectangle??[40,25,10];
     ['x_mm','y_mm','height_mm'].forEach((key,i)=>{form.elements[key].value=String(dimensions[i]);});
+    form.elements.use_hole.checked=Boolean(value?.circle);
+    holeKeys.forEach((key,i)=>{form.elements[key].value=String((value?.circle??[0,0,4])[i]);});
     render();form.elements.x_mm.focus();
   }
   function download(bytes,file,type){
@@ -314,7 +351,8 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
     if(!edit||!form.reportValidity())return;
     stopDrag();
     const [x,y,height]=['x_mm','y_mm','height_mm'].map(k=>form.elements[k].valueAsNumber);
-    const profile={type:'polygon',points:[[-x/2,-y/2],[x/2,-y/2],[x/2,y/2],[-x/2,y/2]]};
+    const points=[[-x/2,-y/2],[x/2,-y/2],[x/2,y/2],[-x/2,y/2]], circle=circleValues();
+    const profile=edit.exact||circle?exactProfile(points,circle):{type:'polygon',points};
     void send({id:'solid.extrude',profile,height},result?.document??null,{
       featureId:edit.id,write:true,onSuccess(next){
         undo.push(result);if(undo.length>24)undo.shift();
