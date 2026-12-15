@@ -95,6 +95,8 @@ pub(crate) enum PanelAction {
     StartSketch,
     /// Собрать профиль эскиза и создать фичу Extrude.
     SketchDone,
+    EditSavedSketch,
+    PreviewSavedSketch,
     /// Выйти из эскиза без создания фичи.
     SketchCancel,
     /// Восстановить деталь из найденного автосохранения.

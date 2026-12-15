@@ -368,7 +368,39 @@ impl QcApp {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    if sketching {
+                    if self.operation.is_none() && self.editing_saved_sketch() {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                if ribbon_button(
+                                    ui,
+                                    Icon::Check,
+                                    "Предпросмотр правки",
+                                    "Проверить правку на всей детали (Enter)",
+                                    false,
+                                    true,
+                                    c,
+                                )
+                                .clicked()
+                                {
+                                    action = PanelAction::PreviewSavedSketch;
+                                }
+                                if ribbon_button(
+                                    ui,
+                                    Icon::Undo2,
+                                    "Отменить правку",
+                                    "Отбросить черновик, не меняя деталь (Esc)",
+                                    false,
+                                    true,
+                                    c,
+                                )
+                                .clicked()
+                                {
+                                    action = PanelAction::SketchCancel;
+                                }
+                            });
+                            eyebrow(ui, "СОХРАНЁННЫЙ ЭСКИЗ", c);
+                        });
+                    } else if sketching {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 let active =
@@ -740,6 +772,34 @@ impl QcApp {
                 ui.colored_label(c.error, message.as_str());
             }
             ui.separator();
+            match &feature.kind {
+                FeatureKind::Extrude {
+                    profile: Profile::SketchV1 { .. },
+                    ..
+                } => {
+                    let is_built = self
+                        .part
+                        .as_ref()
+                        .is_some_and(|part| index < part.built_count());
+                    if feature.enabled && is_built {
+                        if icon_button(ui, Icon::ScanLine, "Редактировать эскиз", false, c)
+                            .clicked()
+                        {
+                            return PanelAction::EditSavedSketch;
+                        }
+                    } else {
+                        ui.weak("Включите операцию и переместите откат за неё для правки эскиза.");
+                    }
+                    ui.add_space(6.0);
+                }
+                FeatureKind::Extrude { .. } | FeatureKind::SketchExtrude { .. } => {
+                    ui.weak("Исходный профиль не относится к точным SketchV1. Доступны параметры операции.");
+                }
+                FeatureKind::Step { .. } => {
+                    ui.weak("Импорт STEP не содержит исходного редактируемого эскиза.");
+                }
+                _ => {}
+            }
             return feature_editor_ui(ui, &mut self.editor, index, &feature);
         }
         ui.heading(if self.stats.is_some() {

@@ -1,0 +1,526 @@
+//! Reopen the numeric geometry of a saved SketchV1 in its existing operation.
+//! The canvas is only a projection. IDs, topology and expressions stay in
+//! the canonical profile, and the complete part is rebuilt before commit.
+
+use crate::exact_sketch::{Curve, CurveId, ExactSketch, MAX_COORD_MM, PointId};
+
+use super::*;
+
+#[derive(Clone, Copy)]
+enum NumberAddress {
+    Anchor {
+        index: usize,
+        id: PointId,
+        axis: usize,
+    },
+    Radius {
+        hole: Option<usize>,
+        index: usize,
+        id: CurveId,
+    },
+}
+
+impl NumberAddress {
+    fn pointer(self) -> String {
+        match self {
+            Self::Anchor { index, axis, .. } => format!("/profile/sketch/points/{index}/xy/{axis}"),
+            Self::Radius { hole, index, .. } => {
+                let loop_path = hole.map_or_else(|| "outer".to_string(), |i| format!("holes/{i}"));
+                format!("/profile/sketch/{loop_path}/curves/{index}/radius")
+            }
+        }
+    }
+
+    fn set(self, sketch: &mut ExactSketch, value: f64) -> Result<(), CadError> {
+        let next = match self {
+            Self::Anchor { index, id, axis } => sketch
+                .points
+                .get_mut(index)
+                .filter(|point| point.id == id)
+                .and_then(|point| point.xy.get_mut(axis)),
+            Self::Radius { hole, index, id } => {
+                let contour = match hole {
+                    Some(index) => sketch.holes.get_mut(index),
+                    None => Some(&mut sketch.outer),
+                };
+                match contour.and_then(|contour| contour.curves.get_mut(index)) {
+                    Some(Curve::Circle {
+                        id: current,
+                        radius,
+                        ..
+                    }) if *current == id => Some(radius),
+                    _ => None,
+                }
+            }
+        };
+        let Some(next) = next else {
+            return Err(invalid(
+                "Сохранённый контур изменился. Откройте редактирование заново.",
+            ));
+        };
+        *next = value;
+        Ok(())
+    }
+}
+
+fn invalid(message: impl Into<String>) -> CadError {
+    CadError::InvalidParameter(message.into())
+}
+
+enum NumberInput {
+    Literal(String),
+    Expression(String),
+}
+
+struct NumberField {
+    address: NumberAddress,
+    baseline: f64,
+    input: NumberInput,
+}
+
+impl NumberField {
+    fn new(
+        address: NumberAddress,
+        baseline: f64,
+        source: &serde_json::Value,
+    ) -> Result<Self, CadError> {
+        let input = match source.pointer(&address.pointer()) {
+            Some(serde_json::Value::String(expression)) => {
+                NumberInput::Expression(expression.clone())
+            }
+            Some(serde_json::Value::Number(_)) => NumberInput::Literal(baseline.to_string()),
+            _ => {
+                return Err(invalid(
+                    "Не удалось прочитать исходное координатное поле профиля.",
+                ));
+            }
+        };
+        Ok(Self {
+            address,
+            baseline,
+            input,
+        })
+    }
+
+    fn proposed(&self) -> Result<Option<f64>, CadError> {
+        let NumberInput::Literal(text) = &self.input else {
+            return Ok(None);
+        };
+        let value: f64 = text
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .map_err(|_| invalid("Введите число в миллиметрах, например 4,25."))?;
+        if !value.is_finite() || value.abs() > MAX_COORD_MM {
+            return Err(invalid("Число должно быть в пределах ±1 000 000 мм."));
+        }
+        if matches!(self.address, NumberAddress::Radius { .. }) && value <= 0.0 {
+            return Err(invalid("Радиус должен быть положительным."));
+        }
+        Ok((value != self.baseline).then_some(value))
+    }
+}
+
+enum Control {
+    Anchor(PointId, [NumberField; 2]),
+    Circle(CurveId, NumberField),
+}
+
+impl Control {
+    fn label(&self) -> String {
+        match self {
+            Self::Anchor(id, _) => format!("Точка №{}", id.0),
+            Self::Circle(id, _) => format!("Радиус окружности №{}", id.0),
+        }
+    }
+
+    fn fields(&self) -> &[NumberField] {
+        match self {
+            Self::Anchor(_, fields) => fields,
+            Self::Circle(_, field) => std::slice::from_ref(field),
+        }
+    }
+
+    fn fields_mut(&mut self) -> &mut [NumberField] {
+        match self {
+            Self::Anchor(_, fields) => fields,
+            Self::Circle(_, field) => std::slice::from_mut(field),
+        }
+    }
+}
+
+pub(in crate::gui) struct SavedSketchEdit {
+    feature_id: u32,
+    feature_name: String,
+    base: ExactSketch,
+    pub(in crate::gui) plane_label: &'static str,
+    pub(in crate::gui) axes: [&'static str; 2],
+    controls: Vec<Control>,
+    selected: usize,
+}
+
+pub(in crate::gui) struct SavedSketchUpdate {
+    feature_id: u32,
+    kind: FeatureKind,
+    source: Option<serde_json::Value>,
+}
+
+fn location_of(part: &Part, id: u32) -> Result<usize, CadError> {
+    let index = part
+        .position_of(id)
+        .ok_or_else(|| invalid("Операция эскиза больше не найдена."))?;
+    if index >= part.built_count() || !part.features[index].enabled {
+        return Err(invalid("Включите эту операцию и переместите откат за неё."));
+    }
+    Ok(index)
+}
+
+impl SavedSketchUpdate {
+    pub(in crate::gui) fn feature_id(&self) -> u32 {
+        self.feature_id
+    }
+
+    pub(in crate::gui) fn candidate(&self, part: &Part) -> Result<(Part, usize), CadError> {
+        let index = location_of(part, self.feature_id)?;
+        let mut candidate = part.clone();
+        history::stage(
+            &mut candidate,
+            HistoryCommand::Update {
+                position: index,
+                kind: self.kind.clone(),
+            },
+        )?;
+        // Normal history Update clears formula sources by design. Restore the
+        // edited feature's complete canonical source, including new literals.
+        if let Some(source) = &self.source {
+            candidate.set_feature_expression_source(self.feature_id, source.clone());
+            candidate.resolve_expressions()?;
+        }
+        Ok((candidate, index))
+    }
+}
+
+impl SavedSketchEdit {
+    fn new(
+        part: &Part,
+        feature: &Feature,
+        sketch: &ExactSketch,
+        on_plane: Option<&str>,
+    ) -> Result<Self, CadError> {
+        let source = part.feature_value_preserving_expressions(feature);
+        let mut controls = Vec::new();
+        for (index, point) in sketch.points.iter().enumerate() {
+            let field = |axis| {
+                NumberField::new(
+                    NumberAddress::Anchor {
+                        index,
+                        id: point.id,
+                        axis,
+                    },
+                    point.xy[axis],
+                    &source,
+                )
+            };
+            controls.push(Control::Anchor(point.id, [field(0)?, field(1)?]));
+        }
+        for (hole, contour) in std::iter::once((None, &sketch.outer)).chain(
+            sketch
+                .holes
+                .iter()
+                .enumerate()
+                .map(|(i, contour)| (Some(i), contour)),
+        ) {
+            for (index, curve) in contour.curves.iter().enumerate() {
+                if let Curve::Circle { id, radius, .. } = *curve {
+                    let field = NumberField::new(
+                        NumberAddress::Radius { hole, index, id },
+                        radius,
+                        &source,
+                    )?;
+                    controls.push(Control::Circle(id, field));
+                }
+            }
+        }
+        if controls.is_empty() {
+            return Err(invalid(
+                "Профиль не содержит координат, доступных для редактирования.",
+            ));
+        }
+        let plane_label = sketch.plane.map_or_else(
+            || match on_plane {
+                Some(plane) if plane.eq_ignore_ascii_case("xz") => "XZ",
+                Some(plane) if plane.eq_ignore_ascii_case("yz") => "YZ",
+                _ => "XY",
+            },
+            SketchPlanePreset::label_of,
+        );
+        let axes = match plane_label {
+            "XZ" => ["X", "Z"],
+            "YZ" => ["Y", "Z"],
+            "XY" => ["X", "Y"],
+            _ => ["U", "V"],
+        };
+        let selected = controls
+            .iter()
+            .position(|control| {
+                control
+                    .fields()
+                    .iter()
+                    .any(|field| matches!(field.input, NumberInput::Literal(_)))
+            })
+            .unwrap_or(0);
+        Ok(Self {
+            feature_id: feature.id,
+            feature_name: feature.display_name(),
+            base: sketch.clone(),
+            plane_label,
+            axes,
+            controls,
+            selected,
+        })
+    }
+
+    fn proposed_sketch(&self) -> ExactSketch {
+        let mut sketch = self.base.clone();
+        for field in self.controls.iter().flat_map(Control::fields) {
+            if let Ok(Some(value)) = field.proposed() {
+                let _ = field.address.set(&mut sketch, value);
+            }
+        }
+        sketch
+    }
+
+    pub(in crate::gui) fn projected_entities(&self) -> Vec<SketchEntity> {
+        let sketch = self.proposed_sketch();
+        let points: BTreeMap<_, _> = sketch.points.iter().map(|p| (p.id, p.xy)).collect();
+        std::iter::once(&sketch.outer)
+            .chain(&sketch.holes)
+            .flat_map(|loop_| &loop_.curves)
+            .filter_map(|curve| {
+                Some(match *curve {
+                    Curve::Line { start, end, .. } => SketchEntity::Line {
+                        p0: *points.get(&start)?,
+                        p1: *points.get(&end)?,
+                    },
+                    Curve::Arc {
+                        start,
+                        through,
+                        end,
+                        ..
+                    } => SketchEntity::Arc {
+                        start: *points.get(&start)?,
+                        through: *points.get(&through)?,
+                        end: *points.get(&end)?,
+                    },
+                    Curve::Circle { center, radius, .. } => SketchEntity::Circle {
+                        center: *points.get(&center)?,
+                        radius,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    pub(in crate::gui) fn pick_anchor(&mut self, world: [f64; 2], tolerance: f64) {
+        let best = self
+            .proposed_sketch()
+            .points
+            .into_iter()
+            .map(|point| (point.id, point_distance(point.xy, world)))
+            .filter(|&(_, distance)| distance <= tolerance)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((id, _)) = best
+            && let Some(index) = self
+                .controls
+                .iter()
+                .position(|control| matches!(control, Control::Anchor(point, _) if *point == id))
+        {
+            self.selected = index;
+        }
+    }
+
+    pub(in crate::gui) fn highlighted_anchor(&self) -> Option<([f64; 2], String)> {
+        let Control::Anchor(id, fields) = &self.controls[self.selected] else {
+            return None;
+        };
+        let position = fields
+            .each_ref()
+            .map(|field| field.proposed().ok().flatten().unwrap_or(field.baseline));
+        Some((position, format!("№{}", id.0)))
+    }
+
+    pub(in crate::gui) fn stage(&self, part: &Part) -> Result<SavedSketchUpdate, CadError> {
+        let index = location_of(part, self.feature_id)?;
+        let feature = &part.features[index];
+        let mut kind = feature.kind.clone();
+        let FeatureKind::Extrude {
+            profile: Profile::SketchV1 { sketch },
+            ..
+        } = &mut kind
+        else {
+            return Err(invalid("Точный профиль больше не найден."));
+        };
+        if **sketch != self.base {
+            return Err(invalid(
+                "Профиль изменился. Откройте редактирование заново.",
+            ));
+        }
+        let mut source = part.feature_value_preserving_expressions(feature);
+        let mut changed = false;
+        for control in &self.controls {
+            for field in control.fields() {
+                let value = field
+                    .proposed()
+                    .map_err(|err| invalid(format!("{}: {err}", control.label())))?;
+                let Some(value) = value else { continue };
+                let Some(raw) = source
+                    .pointer_mut(&field.address.pointer())
+                    .filter(|raw| raw.is_number())
+                else {
+                    return Err(invalid(
+                        "Поле задано выражением или изменилось. Откройте эскиз заново.",
+                    ));
+                };
+                field.address.set(sketch, value)?;
+                *raw = serde_json::json!(value);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Err(invalid(
+                "Измените координату или радиус перед предпросмотром.",
+            ));
+        }
+        Ok(SavedSketchUpdate {
+            feature_id: self.feature_id,
+            kind,
+            source: part
+                .feature_expression_source(self.feature_id)
+                .is_some()
+                .then_some(source),
+        })
+    }
+
+    pub(in crate::gui) fn inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: workbench::StudioColors,
+        error: Option<&str>,
+    ) -> (PanelAction, bool) {
+        workbench::eyebrow(ui, "ИСТОРИЯ  /  ТОЧНЫЙ ЭСКИЗ", c);
+        ui.heading("Правка эскиза");
+        ui.colored_label(
+            c.accent,
+            format!(
+                "{} · ID {} · {}",
+                self.feature_name, self.feature_id, self.plane_label
+            ),
+        );
+        ui.weak("Выберите точку на чертеже или поле в списке. Топология и плоскость не меняются.");
+        ui.add_space(6.0);
+        egui::ComboBox::from_id_salt("qc-saved-sketch-control")
+            .selected_text(self.controls[self.selected].label())
+            .show_ui(ui, |ui| {
+                for (index, control) in self.controls.iter().enumerate() {
+                    ui.selectable_value(&mut self.selected, index, control.label());
+                }
+            });
+        let caption = if matches!(self.controls[self.selected], Control::Circle(..)) {
+            ["Радиус", ""]
+        } else {
+            self.axes
+        };
+        let mut changed = false;
+        for (i, field) in self.controls[self.selected]
+            .fields_mut()
+            .iter_mut()
+            .enumerate()
+        {
+            ui.label(format!("{}, мм", caption[i]));
+            match &mut field.input {
+                NumberInput::Literal(text) => {
+                    let id = if i == 0 {
+                        "qc-saved-sketch-first"
+                    } else {
+                        "qc-saved-sketch-second"
+                    };
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(text)
+                                .id(egui::Id::unique(id))
+                                .desired_width(112.0)
+                                .char_limit(24),
+                        )
+                        .changed();
+                }
+                NumberInput::Expression(expression) => {
+                    ui.monospace(format!("{expression} = {}", field.baseline));
+                    ui.weak(
+                        "Выражение не заменяется. Меняйте связанные параметры или исходный JSON.",
+                    );
+                }
+            }
+        }
+        if let Some(error) = error.filter(|_| !changed) {
+            ui.colored_label(c.error, error);
+        }
+        ui.separator();
+        let mut action = PanelAction::None;
+        if workbench::accent_button(ui, "К предпросмотру правки", c).clicked() {
+            action = PanelAction::PreviewSavedSketch;
+        }
+        if ui.button("Отменить правку").clicked() {
+            action = PanelAction::SketchCancel;
+        }
+        (action, changed)
+    }
+}
+
+impl QcApp {
+    pub(in crate::gui) fn start_saved_sketch_edit(&mut self) {
+        if self.sketch.is_some() || self.operation.is_some() {
+            return;
+        }
+        let new_edit = (|| {
+            let part = self
+                .part
+                .as_ref()
+                .ok_or_else(|| invalid("Сначала откройте деталь."))?;
+            let feature = self
+                .editor
+                .selected
+                .and_then(|index| part.features.get(index))
+                .ok_or_else(|| invalid("Выберите выдавливание в истории."))?;
+            location_of(part, feature.id)?;
+            let FeatureKind::Extrude {
+                profile: Profile::SketchV1 { sketch },
+                on_plane,
+                ..
+            } = &feature.kind
+            else {
+                return Err(invalid(
+                    "У выбранной операции нет редактируемого точного эскиза.",
+                ));
+            };
+            SavedSketchEdit::new(part, feature, sketch, on_plane.as_deref())
+        })();
+        let edit = match new_edit {
+            Ok(edit) => edit,
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                return;
+            }
+        };
+        self.start_sketch();
+        self.invalidate_face_probe();
+        self.studio.body_selected = false;
+        self.studio.picked_point = None;
+        if let Some(session) = self.sketch.as_mut() {
+            session.editor.set_tool(SketchTool::Select);
+            session.editor.entities = edit.projected_entities();
+            session.saved_edit = Some(edit);
+        }
+        self.status =
+            Status::Ok("Редактирование сохранённого эскиза: изменения пока не применены".into());
+    }
+}
