@@ -254,8 +254,8 @@ impl QcApp {
     /// текущую деталь. Возвращает пути всех созданных частей.
     ///
     /// # Errors
-    /// Неизвестный шаблон, параметр вне диапазона или нестроящаяся часть —
-    /// `Err`; состояние детали и плиты не меняется.
+    /// Несохранённые правки, неизвестный шаблон, параметр вне диапазона
+    /// или нестроящаяся часть — `Err`; состояние детали и плиты не меняется.
     pub fn template_create(
         &mut self,
         id: &str,
@@ -266,6 +266,18 @@ impl QcApp {
 
     /// [template_create] с явными переключателями (`variant`).
     pub fn template_create_with(
+        &mut self,
+        id: &str,
+        params: &BTreeMap<String, f64>,
+        variants: &BTreeMap<String, String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        if self.has_unsaved_changes() {
+            return Err("сначала сохраните текущую деталь".into());
+        }
+        self.template_create_confirmed(id, params, variants)
+    }
+
+    pub(super) fn template_create_confirmed(
         &mut self,
         id: &str,
         params: &BTreeMap<String, f64>,

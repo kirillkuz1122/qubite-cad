@@ -1,0 +1,13 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="21" height="21" viewBox="0 0 21 21" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Lucide / radius" clip-path="url(#clip0_0_103)">
+<path id="Vector" d="M17.7975 15.33C18.9945 13.5214 19.4771 11.3327 19.1518 9.18837C18.8265 7.04407 17.7164 5.09699 16.0369 3.72478C14.3573 2.35258 12.228 1.65304 10.0619 1.76184C7.89575 1.87064 5.84724 2.78003 4.31364 4.31364C2.78003 5.84724 1.87064 7.89575 1.76184 10.0619C1.65304 12.228 2.35258 14.3573 3.72478 16.0369C5.09699 17.7164 7.04407 18.8265 9.18837 19.1518C11.3327 19.4771 13.5214 18.9945 15.33 17.7975" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_2" d="M18.375 16.625C18.375 17.5915 17.5915 18.375 16.625 18.375C15.6585 18.375 14.875 17.5915 14.875 16.625C14.875 15.6585 15.6585 14.875 16.625 14.875C17.5915 14.875 18.375 15.6585 18.375 16.625Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_3" d="M11.7337 11.7337L15.3912 15.3912" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_4" d="M12.25 10.5C12.25 11.4665 11.4665 12.25 10.5 12.25C9.5335 12.25 8.75 11.4665 8.75 10.5C8.75 9.5335 9.5335 8.75 10.5 8.75C11.4665 8.75 12.25 9.5335 12.25 10.5Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+</g>
+<defs>
+<clipPath id="clip0_0_103">
+<rect width="21" height="21" fill="white"/>
+</clipPath>
+</defs>
+</svg>

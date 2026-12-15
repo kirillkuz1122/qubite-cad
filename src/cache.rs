@@ -11,6 +11,8 @@
 //! параметров + `base_dir` (для STEP-путей). При совпадении хэша состояние
 //! дополнительно сверяется целиком (`Vec<Feature>` + параметры + `base_dir`),
 //! поэтому коллизия не может отдать устаревшее тело.
+//! Чекпоинты после первого чтения внешнего STEP не сохраняются: содержимое
+//! файла может измениться без изменения истории детали.
 //!
 //! Кэш живёт в объекте и не глобальный: переживает между вызовами, но не
 //! течёт между разными деталями (ключ частично зависит от состояния `Part`).
@@ -50,7 +52,7 @@ use std::path::PathBuf;
 use cadrum::Solid;
 
 use crate::error::CadError;
-use crate::part::{EvalReport, Feature, FeatureStatus, ParamValue, Part, apply_kind};
+use crate::part::{EvalReport, Feature, FeatureKind, FeatureStatus, ParamValue, Part, apply_kind};
 
 /// Максимум тел-чекпоинтов в кэше по умолчанию.
 ///
@@ -63,9 +65,9 @@ pub const DEFAULT_MAX_ENTRIES: usize = 8;
 pub struct CacheStats {
     /// Сколько чекпоинтов хранится сейчас.
     pub entries: usize,
-    /// Сколько вызовов полностью удовлетворились кэшем (`features_built == 0`).
+    /// Сколько вызовов успешно переиспользовали тело без перестроения.
     pub hits: u64,
-    /// Сколько вызовов хоть что-то перестроили.
+    /// Сколько вызовов не были попаданием в кэш.
     pub misses: u64,
     /// Фич, реально применённых к телу в последнем вызове (без подавленных).
     pub features_built: usize,
@@ -89,6 +91,13 @@ struct Entry {
     solid: Solid,
     /// Метка последнего использования (для вытеснения LRU).
     last_used: u64,
+}
+
+/// Результат прохода; частичное тело и ошибка не взаимоисключающие.
+struct Build {
+    solid: Option<Solid>,
+    last_applied: Option<usize>,
+    failure: Option<(usize, CadError)>,
 }
 
 /// Инкрементальный кэш префиксов одной детали.
@@ -161,99 +170,124 @@ impl EvalCache {
         }
     }
 
-    /// Строит всю деталь (как `Part::evaluate`) с переиспользованием кэша.
-    ///
-    /// # Errors
-    /// Как у [`EvalCache::evaluate_prefix`] с `prefix = features.len()`.
+    /// Строгое построение как [`Part::evaluate`]: учитывает маркер отката,
+    /// а ошибка активной фичи не превращается в успех с частичным телом.
     pub fn evaluate(&mut self, part: &Part) -> Result<Solid, CadError> {
-        self.evaluate_prefix(part, part.features.len())
-    }
-
-    /// Строит отчёт о детали (как [`Part::evaluate_report`]), переиспользуя
-    /// кэш префиксов.
-    ///
-    /// Успешный случай (включая `rollback`) собирается из кэшированного тела:
-    /// активные фичи — [`FeatureStatus::Ok`], подавленные — `Disabled`, за
-    /// маркером `rollback` — `AfterRollback`, `failed_at = None`.
-    ///
-    /// Если тело построить не удалось (ошибка фичи, `rollback = 0` или все
-    /// активные фичи подавлены), кэш очищается и отчёт строится заново без
-    /// кэша через [`Part::evaluate_report`] — так статусы и сообщение об
-    /// ошибке остаются точными.
-    pub fn evaluate_report(&mut self, part: &Part) -> EvalReport {
-        let n = part.features.len();
-        let built = part.rollback.unwrap_or(n).min(n);
-        if built > 0
-            && let Ok(solid) = self.evaluate_prefix(part, built)
-        {
-            let mut statuses = vec![FeatureStatus::Ok; n];
-            for (i, status) in statuses.iter_mut().enumerate().take(built) {
-                if !part.features[i].enabled {
-                    *status = FeatureStatus::Disabled;
-                }
-            }
-            for status in statuses.iter_mut().skip(built) {
-                *status = FeatureStatus::AfterRollback;
-            }
-            let last_applied = (0..built).rev().find(|&i| part.features[i].enabled);
-            return EvalReport {
-                solid: Some(solid),
-                statuses,
-                failed_at: None,
-                last_applied,
-            };
+        let build = self.build_prefix(part, part.built_count());
+        if let Some((_, error)) = build.failure {
+            return Err(error);
         }
-        self.clear();
-        part.evaluate_report()
+        build.solid.ok_or_else(|| {
+            CadError::InvalidParameter(
+                "нет построенного тела: все фичи до маркера подавлены или rollback равен 0"
+                    .to_string(),
+            )
+        })
     }
 
-    /// Строит первые `prefix` фич (как `Part::evaluate_prefix`), переиспользуя
-    /// кэшированные чекпоинты.
-    ///
-    /// Пересчитываются только фичи после ближайшего совпавшего чекпоинта;
-    /// промежуточные тела снова запоминаются. Результат (объём/габариты)
-    /// совпадает с холодным `Part::evaluate_prefix`.
-    ///
-    /// # Errors
-    /// Как у `Part::evaluate_prefix`: при `prefix == 0` или когда ни одна
-    /// фича до маркера не построилась — [`CadError::InvalidParameter`];
-    /// геометрический сбой фичи — ошибка ядра.
-    pub fn evaluate_prefix(&mut self, part: &Part, prefix: usize) -> Result<Solid, CadError> {
-        let bound = prefix.min(part.features.len());
-        let keys = prefix_keys(part, bound);
+    /// Отчёт как [`Part::evaluate_report`]: сохраняет частичное тело для
+    /// визуальной диагностики, но точно отмечает ошибку, блокировку следующих
+    /// шагов и последнюю успешно применённую фичу.
+    pub fn evaluate_report(&mut self, part: &Part) -> EvalReport {
+        let bound = part.built_count();
+        let build = self.build_prefix(part, bound);
+        let failed_at = build.failure.as_ref().map(|(index, _)| *index);
+        let statuses = part
+            .features
+            .iter()
+            .enumerate()
+            .map(|(i, feature)| {
+                if i >= bound {
+                    return FeatureStatus::AfterRollback;
+                }
+                if let Some((failed, err)) = &build.failure {
+                    if i == *failed {
+                        // Same canonical diagnostic as Part::evaluate_report.
+                        let kind = feature.kind.type_name();
+                        let name = feature.name.as_deref().unwrap_or(kind);
+                        return FeatureStatus::Error {
+                            message: format!(
+                                "features[{i}] (id={}, «{name}», {kind}): {err}",
+                                feature.id
+                            ),
+                        };
+                    }
+                    if i > *failed {
+                        return FeatureStatus::Blocked;
+                    }
+                }
+                if feature.enabled {
+                    FeatureStatus::Ok
+                } else {
+                    FeatureStatus::Disabled
+                }
+            })
+            .collect();
 
-        // Ищем самый длинный совпавший чекпоинт: от конца префикса вниз.
-        let mut reused = 0usize;
-        let mut start = 0usize;
-        let mut solid: Option<Solid> = None;
-        for p in (0..bound).rev() {
+        EvalReport {
+            solid: build.solid,
+            statuses,
+            failed_at,
+            last_applied: build.last_applied,
+        }
+    }
+
+    /// Показ первых `prefix` шагов независимо от отката, с теми же
+    /// частичными результатами, что у [`Part::evaluate_prefix`].
+    pub fn evaluate_prefix(&mut self, part: &Part, prefix: usize) -> Result<Solid, CadError> {
+        let build = self.build_prefix(part, prefix.min(part.features.len()));
+        if let Some(solid) = build.solid {
+            return Ok(solid);
+        }
+        if let Some((_, error)) = build.failure {
+            return Err(error);
+        }
+        Err(CadError::InvalidParameter(
+            "ничего не построено: все фичи префикса подавлены".to_string(),
+        ))
+    }
+
+    fn build_prefix(&mut self, part: &Part, bound: usize) -> Build {
+        let cacheable = part.features[..bound]
+            .iter()
+            .position(|feature| feature.enabled && reads_step(&feature.kind, &part.features))
+            .unwrap_or(bound);
+        let keys = prefix_keys(part, cacheable);
+
+        // Start at the latest matching successful checkpoint.
+        let mut start = 0;
+        let mut solid = None;
+        for p in (0..cacheable).rev() {
             if let Some(index) = self.find_match(part, &keys, p) {
                 self.clock += 1;
                 self.entries[index].last_used = self.clock;
-                let shallow = self.entries[index].solid.shallow();
-                reused = p + 1;
+                solid = Some(self.entries[index].solid.shallow());
                 start = p + 1;
-                solid = Some(shallow);
                 break;
             }
         }
-
-        let mut built = 0usize;
-        let mut error: Option<CadError> = None;
-        for (i, &key) in keys.iter().enumerate().take(bound).skip(start) {
-            let feature = &part.features[i];
-            if !feature.enabled {
+        let reused = part.features[..start]
+            .iter()
+            .filter(|feature| feature.enabled)
+            .count();
+        let mut last_applied = start.checked_sub(1);
+        let mut built = 0;
+        let mut failure = None;
+        for i in start..bound {
+            if !part.features[i].enabled {
                 continue;
             }
             match apply_kind(solid.as_ref(), &part.features, i, part.base_dir.as_deref()) {
                 Ok(next) => {
                     built += 1;
-                    // Запоминаем чекпоинт после фичи `i`, продолжаем на владельце.
-                    self.store_checkpoint(part, key, i, &next);
+                    last_applied = Some(i);
+                    if let Some(&key) = keys.get(i) {
+                        self.store_checkpoint(part, key, i, &next);
+                    }
                     solid = Some(next);
                 }
-                Err(err) => {
-                    error = Some(err);
+                Err(error) => {
+                    failure = Some((i, error));
                     break;
                 }
             }
@@ -261,21 +295,17 @@ impl EvalCache {
 
         self.last_reused = reused;
         self.last_built = built;
-        if built == 0 {
+        if built == 0 && reused > 0 && failure.is_none() {
             self.hits += 1;
         } else {
             self.misses += 1;
         }
 
-        if let Some(solid) = solid {
-            return Ok(solid);
+        Build {
+            solid,
+            last_applied,
+            failure,
         }
-        if let Some(error) = error {
-            return Err(error);
-        }
-        Err(CadError::InvalidParameter(
-            "ничего не построено: все фичи префикса подавлены".to_string(),
-        ))
     }
 
     /// Ищет чекпоинт, точно совпадающий с состоянием `part` после `p` фич.
@@ -324,6 +354,19 @@ impl EvalCache {
             solid: solid.shallow(),
             last_used: self.clock,
         });
+    }
+}
+
+fn reads_step(kind: &FeatureKind, features: &[Feature]) -> bool {
+    match kind {
+        FeatureKind::Step { .. } => true,
+        // A pattern or mirror can use the tool of a suppressed source.
+        FeatureKind::LinearPattern { of, .. }
+        | FeatureKind::CircularPattern { of, .. }
+        | FeatureKind::Mirror { of, .. } => features
+            .get(*of)
+            .is_some_and(|source| matches!(source.kind, FeatureKind::Step { .. })),
+        _ => false,
     }
 }
 

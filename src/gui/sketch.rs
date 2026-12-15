@@ -862,7 +862,7 @@ fn arc_polyline(
 
 /// Состояние холста эскиза: редактор и параметры вида (пан/зум).
 pub(crate) struct SketchSession {
-    editor: SketchEditor,
+    pub(super) editor: SketchEditor,
     /// Смещение начала координат от центра холста в пикселях.
     pan: egui::Vec2,
     /// Масштаб: пикселей на миллиметр.
@@ -870,7 +870,7 @@ pub(crate) struct SketchSession {
     /// Был ли уже выполнен первичный «вписать».
     fitted: bool,
     /// Последняя ошибка ввода/подсказка инструмента.
-    message: Option<String>,
+    pub(super) message: Option<String>,
 }
 
 impl SketchSession {
@@ -1001,6 +1001,9 @@ impl QcApp {
         }
         self.dialog = Dialog::None;
         self.sketch = Some(SketchSession::new());
+        self.studio.next_sketch_operation = StudioOperation::Extrude;
+        self.studio_tab(StudioTab::Model);
+        self.studio.inspector_visible = true;
         self.status = Status::Ok("Эскиз: рисуйте контур на сетке".to_string());
     }
 
@@ -1116,132 +1119,101 @@ impl QcApp {
 }
 
 impl QcApp {
-    /// Левая панель в режиме эскиза: инструменты, список сущностей с
-    /// удалением, счётчики, параметры выдавливания и «Готово»/«Отмена».
-    pub(crate) fn sketch_side_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
+    pub(super) fn fit_studio_sketch(&mut self) {
+        if let Some(session) = self.sketch.as_mut() {
+            session.fitted = false;
+        }
+    }
+
+    pub(super) fn studio_sketch_inspector(&mut self, ui: &mut egui::Ui) -> PanelAction {
+        let c = self.studio.colors();
         let mut action = PanelAction::None;
+        let has_body = self.solid().is_some();
         let Some(session) = self.sketch.as_mut() else {
             return action;
         };
-
-        ui.heading("Эскиз");
-        ui.separator();
-        ui.label(egui::RichText::new("Инструменты").strong());
-        ui.horizontal_wrapped(|ui| {
-            for tool in [
-                SketchTool::Select,
-                SketchTool::Line,
-                SketchTool::Rect,
-                SketchTool::Circle,
-                SketchTool::Arc,
-            ] {
-                let label = if tool.shortcut().is_empty() {
-                    tool.label().to_string()
-                } else {
-                    format!("{} ({})", tool.label(), tool.shortcut())
-                };
-                if ui
-                    .selectable_label(session.editor.tool == tool, label)
-                    .clicked()
-                {
-                    session.editor.set_tool(tool);
-                    session.message = None;
-                }
-            }
-        });
-
-        ui.add_space(4.0);
+        workbench::eyebrow(ui, "ЭСКИЗ  /  КОНТУР", c);
+        ui.heading("Текущий эскиз");
+        ui.colored_label(c.accent, "Плоскость XY · мм");
+        ui.add_space(6.0);
         let (lines, circles, arcs) = session.editor.counts();
-        ui.label(format!(
-            "Линий: {lines} · окружностей: {circles} · дуг: {arcs} · точек: {}",
-            session.editor.point_count()
-        ));
-        ui.separator();
-
-        ui.label(
-            egui::RichText::new(format!("Сущности ({})", session.editor.entities.len())).strong(),
-        );
-        let descriptions: Vec<String> = session
-            .editor
-            .entities
-            .iter()
-            .map(SketchEntity::describe)
-            .collect();
-        let mut pending_delete: Option<usize> = None;
-        egui::ScrollArea::vertical()
-            .id_salt("qc-sketch-entities")
-            .max_height(180.0)
-            .show(ui, |ui| {
-                if descriptions.is_empty() {
-                    ui.weak("Пока пусто — нарисуйте контур на сетке.");
-                }
-                for (index, text) in descriptions.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let selected = session.editor.selected == Some(index);
-                        if ui
-                            .selectable_label(selected, format!("{:>2}  {text}", index + 1))
-                            .clicked()
-                        {
-                            session.editor.selected = Some(index);
-                            session.editor.tool = SketchTool::Select;
-                            session.editor.pending.clear();
-                        }
-                        if ui
-                            .small_button("✕")
-                            .on_hover_text("Удалить сущность")
-                            .clicked()
-                        {
-                            pending_delete = Some(index);
-                        }
-                    });
-                }
-            });
-        if let Some(index) = pending_delete {
-            session.editor.delete_entity(index);
-        }
-        ui.separator();
-
-        ui.label(egui::RichText::new("Выдавливание").strong());
-        ui.horizontal(|ui| {
-            ui.label("Высота, мм:");
-            ui.add(egui::DragValue::new(&mut session.editor.height).speed(0.1));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Режим:");
-            egui::ComboBox::from_id_salt("qc-sketch-mode")
-                .selected_text(mode_label(session.editor.mode))
-                .show_ui(ui, |ui| {
-                    for mode in [Mode::Add, Mode::Cut] {
-                        ui.selectable_value(&mut session.editor.mode, mode, mode_label(mode));
+        workbench::studio_property(ui, "Отрезков", lines.to_string(), c);
+        workbench::studio_property(ui, "Окружностей", circles.to_string(), c);
+        workbench::studio_property(ui, "Дуг", arcs.to_string(), c);
+        ui.add_space(6.0);
+        if !session.editor.entities.is_empty() {
+            egui::CollapsingHeader::new("Элементы контура")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut delete = None;
+                    for index in 0..session.editor.entities.len() {
+                        let text = session.editor.entities[index].describe();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_label(session.editor.selected == Some(index), text)
+                                .clicked()
+                            {
+                                session.editor.set_tool(SketchTool::Select);
+                                session.editor.selected = Some(index);
+                            }
+                            if ui.small_button("Удалить").clicked() {
+                                delete = Some(index);
+                            }
+                        });
+                    }
+                    if let Some(index) = delete {
+                        session.editor.delete_entity(index);
                     }
                 });
-        });
-        ui.label("Плоскость: XY (начало координат в 0, 0, 0)");
-        if let Some(message) = &session.message {
-            ui.colored_label(
-                egui::Color32::from_rgb(230, 110, 100),
-                format!("Ошибка: {message}"),
-            );
         }
         ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui
-                .add_sized([120.0, 30.0], egui::Button::new("Готово (Enter)"))
-                .clicked()
-            {
+        let next = self.studio.next_sketch_operation;
+        ui.label(egui::RichText::new(next.label()).strong());
+        if next == StudioOperation::Revolve {
+            ui.weak(next.description());
+        }
+        if next == StudioOperation::Extrude {
+            ui.horizontal(|ui| {
+                ui.label("Расстояние, мм");
+                ui.add(
+                    egui::DragValue::new(&mut session.editor.height)
+                        .speed(0.1)
+                        .range(0.01..=100_000.0),
+                );
+            });
+        }
+        if has_body {
+            ui.horizontal(|ui| {
+                ui.label("Операция");
+                egui::ComboBox::from_id_salt("qc-sketch-mode")
+                    .selected_text(workbench::studio_mode_label(session.editor.mode))
+                    .show_ui(ui, |ui| {
+                        for mode in [Mode::Add, Mode::Cut, Mode::Intersect] {
+                            ui.selectable_value(
+                                &mut session.editor.mode,
+                                mode,
+                                workbench::studio_mode_label(mode),
+                            );
+                        }
+                    });
+            });
+        }
+        if let Some(message) = &session.message {
+            ui.colored_label(c.error, message);
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if workbench::accent_button(ui, "К предпросмотру", c).clicked() {
                 action = PanelAction::SketchDone;
             }
-            if ui
-                .add_sized([100.0, 30.0], egui::Button::new("Отмена"))
-                .clicked()
-            {
+            if ui.button("Отмена").clicked() {
                 action = PanelAction::SketchCancel;
             }
         });
-        ui.weak("ЛКМ — точка · ПКМ/СКМ — пан · колесо — зум · F — вписать");
-        ui.weak("L — линия · R — прямоугольник · C — окружность · A — дуга");
-        ui.weak("Esc — отменить элемент/выйти из инструмента · Delete — удалить");
+        ui.add_space(8.0);
+        ui.weak("ЛКМ рисует. СКМ или ПКМ перемещает вид. Колесо масштаба, F вписывает эскиз.");
+        ui.weak("L линия · R прямоугольник · C окружность · A дуга · Enter предпросмотр.");
+        ui.weak("Esc сбрасывает текущий элемент. Delete удаляет выделенный.");
         action
     }
 
@@ -1251,7 +1223,8 @@ impl QcApp {
         let Some(mut session) = self.sketch.take() else {
             return PanelAction::None;
         };
-        let keys_active = self.dialog == Dialog::None;
+        let keys_active = self.dialog == Dialog::None && !self.palette_open;
+        let c = self.studio.colors();
         let mut action = PanelAction::None;
         let available = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
@@ -1276,11 +1249,21 @@ impl QcApp {
                     egui::Key::Escape,
                     egui::Key::Delete,
                     egui::Key::Enter,
+                    egui::Key::E,
                 ]
                 .into_iter()
                 .filter(|&key| input.key_pressed(key))
                 .collect();
                 let ctrl = input.modifiers.ctrl || input.modifiers.command;
+                let keys = if input.modifiers.alt || input.modifiers.shift {
+                    Vec::new()
+                } else if ctrl {
+                    keys.into_iter()
+                        .filter(|key| *key == egui::Key::Z)
+                        .collect()
+                } else {
+                    keys
+                };
                 (keys, ctrl)
             });
             for key in pressed {
@@ -1301,32 +1284,38 @@ impl QcApp {
                     egui::Key::Delete => {
                         session.editor.delete_selected();
                     }
-                    egui::Key::Enter => action = PanelAction::SketchDone,
+                    egui::Key::Enter | egui::Key::E => action = PanelAction::SketchDone,
                     _ => {}
                 }
             }
         }
 
         // Пан: средняя или правая кнопка.
-        if response.dragged_by(egui::PointerButton::Middle)
-            || response.dragged_by(egui::PointerButton::Secondary)
+        if keys_active
+            && (response.dragged_by(egui::PointerButton::Middle)
+                || response.dragged_by(egui::PointerButton::Secondary))
         {
             session.pan += response.drag_delta();
         }
 
         // Зум колесом вокруг курсора.
-        if response.hovered() {
-            let scroll = ui.input(|state| state.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let cursor = ui
-                    .input(|state| state.pointer.hover_pos())
-                    .unwrap_or(rect.center());
+        if keys_active && response.hovered() {
+            let (scroll, zoom) =
+                ui.input(|state| (state.smooth_scroll_delta.y, state.zoom_delta()));
+            let cursor = response.hover_pos().unwrap_or(rect.center());
+            if let Some(touch) = ui.input(|state| state.multi_touch()) {
+                session.pan += touch.translation_delta;
+                session.zoom_at(rect, cursor, touch.zoom_delta);
+            } else if (zoom - 1.0).abs() > 0.0001 {
+                session.zoom_at(rect, cursor, zoom);
+            } else if scroll != 0.0 {
                 session.zoom_at(rect, cursor, (scroll * 0.0015).exp());
             }
         }
 
         // Клик ЛКМ: выбор сущности или постановка точки с привязкой.
-        if response.clicked_by(egui::PointerButton::Primary)
+        if keys_active
+            && response.clicked_by(egui::PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()
         {
             let world = session.to_world(rect, pos);
@@ -1351,14 +1340,12 @@ impl QcApp {
             cursor_world.map(|world| session.editor.snap(world, session.px_per_mm as f64));
 
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::ZERO,
-            egui::Color32::from_rgb(14, 18, 26),
-        );
-        draw_sketch_grid(&painter, rect, &session);
-        draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world);
-        draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap);
+        painter.rect_filled(rect, 0.0, c.canvas);
+        if self.studio.grid_visible {
+            draw_sketch_grid(&painter, rect, &session, c, self.studio.axes_visible);
+        }
+        draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, c);
+        draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap, c);
 
         self.sketch = Some(session);
         action
@@ -1366,7 +1353,13 @@ impl QcApp {
 }
 
 /// Сетка 1 мм (крупная 10 мм) и оси X/Y на холсте эскиза.
-fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchSession) {
+fn draw_sketch_grid(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    session: &SketchSession,
+    c: workbench::StudioColors,
+    show_axes: bool,
+) {
     let scale = session.px_per_mm.max(0.0001);
     let top_left = session.to_world(rect, rect.left_top());
     let bottom_right = session.to_world(rect, rect.right_bottom());
@@ -1375,19 +1368,23 @@ fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchS
     let y_min = top_left[1].min(bottom_right[1]);
     let y_max = top_left[1].max(bottom_right[1]);
 
-    let mut minor = 1.0_f64;
-    while (minor as f32) * scale < 3.0 && minor < 10000.0 {
-        minor *= 10.0;
-    }
-    let minor_color = egui::Color32::from_rgb(28, 36, 50);
-    let major_color = egui::Color32::from_rgb(46, 58, 78);
+    // A readable 1–2–5 engineering grid, scaled to the current view.
+    let target_step = 16.0 / f64::from(scale);
+    let decade = 10.0_f64.powf(target_step.log10().floor());
+    let minor = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|step| step * decade)
+        .find(|step| *step >= target_step)
+        .unwrap_or(10.0 * decade);
+    let minor_color = c.border.gamma_multiply(0.40);
+    let major_color = c.border.gamma_multiply(0.75);
 
     let x_start = (x_min / minor).floor() as i64;
     let x_end = (x_max / minor).ceil() as i64;
     if x_end - x_start <= 4000 {
         for index in x_start..=x_end {
             let x = index as f64 * minor;
-            let is_major = index.rem_euclid(10) == 0;
+            let is_major = index.rem_euclid(5) == 0;
             let stroke = egui::Stroke::new(
                 if is_major { 1.0 } else { 0.5 },
                 if is_major { major_color } else { minor_color },
@@ -1406,7 +1403,7 @@ fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchS
     if y_end - y_start <= 4000 {
         for index in y_start..=y_end {
             let y = index as f64 * minor;
-            let is_major = index.rem_euclid(10) == 0;
+            let is_major = index.rem_euclid(5) == 0;
             let stroke = egui::Stroke::new(
                 if is_major { 1.0 } else { 0.5 },
                 if is_major { major_color } else { minor_color },
@@ -1421,7 +1418,7 @@ fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchS
         }
     }
 
-    if x_min <= 0.0 && x_max >= 0.0 {
+    if show_axes && x_min <= 0.0 && x_max >= 0.0 {
         painter.line_segment(
             [
                 session.to_screen(rect, [0.0, y_min]),
@@ -1430,7 +1427,7 @@ fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchS
             egui::Stroke::new(1.5, egui::Color32::from_rgb(160, 80, 80)),
         );
     }
-    if y_min <= 0.0 && y_max >= 0.0 {
+    if show_axes && y_min <= 0.0 && y_max >= 0.0 {
         painter.line_segment(
             [
                 session.to_screen(rect, [x_min, 0.0]),
@@ -1449,11 +1446,12 @@ fn draw_sketch_entities(
     session: &SketchSession,
     hover_snap: Option<SnapResult>,
     cursor_world: Option<[f64; 2]>,
+    c: workbench::StudioColors,
 ) {
-    let normal = egui::Color32::from_rgb(205, 216, 232);
-    let selected_color = egui::Color32::from_rgb(255, 190, 70);
-    let preview_color = egui::Color32::from_rgba_unmultiplied(120, 180, 255, 170);
-    let point_color = egui::Color32::from_rgb(235, 240, 250);
+    let normal = c.accent;
+    let selected_color = c.primary;
+    let preview_color = c.accent.gamma_multiply(0.58);
+    let point_color = c.text;
 
     for (index, entity) in session.editor.entities.iter().enumerate() {
         let selected = session.editor.selected == Some(index);
@@ -1645,6 +1643,7 @@ fn draw_sketch_overlay(
     session: &SketchSession,
     cursor_world: Option<[f64; 2]>,
     hover_snap: Option<SnapResult>,
+    c: workbench::StudioColors,
 ) {
     let mut status = format!("Инструмент: {}", session.editor.tool.label());
     if let Some(world) = cursor_world {
@@ -1664,7 +1663,7 @@ fn draw_sketch_overlay(
         egui::Align2::LEFT_TOP,
         status,
         egui::FontId::proportional(13.0),
-        egui::Color32::from_rgb(220, 228, 240),
+        c.text,
     );
     if let Some(message) = &session.message {
         painter.text(
@@ -1672,7 +1671,7 @@ fn draw_sketch_overlay(
             egui::Align2::LEFT_TOP,
             message,
             egui::FontId::proportional(13.0),
-            egui::Color32::from_rgb(235, 110, 100),
+            c.error,
         );
     }
     let hints = "ЛКМ — точка · ПКМ/СКМ — пан · колесо — зум · F — вписать · Enter — готово · Esc — отмена · Ctrl+Z — отменить";

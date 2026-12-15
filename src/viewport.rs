@@ -435,6 +435,17 @@ struct CameraUniform {
 
 // ==================== Offscreen-рендерер ====================
 
+#[cfg(feature = "gui")]
+struct SharedTexture {
+    view: wgpu::TextureView,
+    // Downlevel adapters use a bit-preserving GPU copy when an alternate
+    // UNORM view of the sRGB target is unavailable.
+    copy: Option<wgpu::Texture>,
+}
+
+#[cfg(feature = "gui")]
+const PRESENT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
 /// Рендерер без окна: wgpu-устройство, текстура-таргет и пайплайны.
 ///
 /// Создаётся один раз на размер кадра, дальше [`OffscreenRenderer::render`]
@@ -451,6 +462,8 @@ pub struct OffscreenRenderer {
     sample_count: u32,
     color: wgpu::Texture,
     color_view: wgpu::TextureView,
+    #[cfg(feature = "gui")]
+    shared: Option<SharedTexture>,
     msaa_view: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
     uniform: wgpu::Buffer,
@@ -477,16 +490,8 @@ impl OffscreenRenderer {
 
         let instance = make_instance();
         let adapter = pick_adapter(&instance)?;
-        let info = adapter.get_info();
         let limits = adapter.limits();
-        if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
-            return Err(CadError::InvalidParameter(format!(
-                "viewport size {width}x{height} превышает предел адаптера {}",
-                limits.max_texture_dimension_2d
-            )));
-        }
-        let adapter_label = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
-
+        Self::validate_target(width, height, &limits)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("qubite-viewport-device"),
             required_features: wgpu::Features::empty(),
@@ -494,13 +499,75 @@ impl OffscreenRenderer {
             ..Default::default()
         }))
         .map_err(|err| CadError::Viewport(format!("wgpu request_device: {err}")))?;
+        Self::with_device(width, height, &adapter, device, queue, false)
+    }
 
-        // MSAA 4× как в прототипе; если адаптер не умеет — рисуем в 1×.
-        let sample_count = if adapter
-            .get_texture_format_features(COLOR_FORMAT)
-            .flags
-            .sample_count_supported(MSAA_SAMPLES)
+    /// Build a target on eframe's own device/queue, not another GPU device.
+    #[cfg(feature = "gui")]
+    pub(crate) fn new_shared(
+        width: u32,
+        height: u32,
+        state: &eframe::egui_wgpu::RenderState,
+    ) -> Result<Self, CadError> {
+        Self::with_device(
+            width,
+            height,
+            &state.adapter,
+            state.device.clone(),
+            state.queue.clone(),
+            true,
+        )
+    }
+
+    #[cfg(all(feature = "gui", test))]
+    pub(crate) fn test_readback_on_state(
+        width: u32,
+        height: u32,
+        state: &eframe::egui_wgpu::RenderState,
+    ) -> Result<Self, CadError> {
+        Self::with_device(
+            width,
+            height,
+            &state.adapter,
+            state.device.clone(),
+            state.queue.clone(),
+            false,
+        )
+    }
+
+    fn validate_target(width: u32, height: u32, limits: &wgpu::Limits) -> Result<(), CadError> {
+        if width == 0
+            || height == 0
+            || width > limits.max_texture_dimension_2d
+            || height > limits.max_texture_dimension_2d
         {
+            return Err(CadError::InvalidParameter(format!(
+                "viewport size {width}x{height}: требуется 1..={}",
+                limits.max_texture_dimension_2d
+            )));
+        }
+        Ok(())
+    }
+
+    fn with_device(
+        width: u32,
+        height: u32,
+        adapter: &wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        #[cfg_attr(not(feature = "gui"), allow(unused_variables))] share: bool,
+    ) -> Result<Self, CadError> {
+        Self::validate_target(width, height, &device.limits())?;
+        let info = adapter.get_info();
+        let adapter_label = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+
+        // Both attachments in the same pass must support the sample count.
+        let sample_count = if [COLOR_FORMAT, DEPTH_FORMAT].into_iter().all(|format| {
+            adapter
+                .get_texture_format_features(format)
+                .flags
+                .sample_count_supported(MSAA_SAMPLES)
+        }) {
             MSAA_SAMPLES
         } else {
             1
@@ -511,6 +578,38 @@ impl OffscreenRenderer {
             height,
             depth_or_array_layers: 1,
         };
+        let color_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        #[cfg(feature = "gui")]
+        let alias = share
+            && adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+        #[cfg(feature = "gui")]
+        let (color_usage, view_formats) = if alias {
+            (
+                color_usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                &[PRESENT_FORMAT][..],
+            )
+        } else {
+            (color_usage, &[][..])
+        };
+        #[cfg(not(feature = "gui"))]
+        let view_formats = &[];
+        #[cfg(feature = "gui")]
+        if share {
+            let present = adapter.get_texture_format_features(PRESENT_FORMAT);
+            let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            if !present.allowed_usages.contains(needed)
+                || !present
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+            {
+                return Err(CadError::Viewport(
+                    "адаптер не поддерживает текстуру для предпросмотра egui".to_string(),
+                ));
+            }
+        }
         let color = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewport-color"),
             size: extent,
@@ -518,8 +617,34 @@ impl OffscreenRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: COLOR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            usage: color_usage,
+            view_formats,
+        });
+        #[cfg(feature = "gui")]
+        let shared = share.then(|| {
+            let copy = (!alias).then(|| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("viewport-present-copy"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: PRESENT_FORMAT,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            });
+            // The alternate format keeps sRGB bytes unchanged when sampled.
+            let view = copy
+                .as_ref()
+                .unwrap_or(&color)
+                .create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("viewport-egui-unorm"),
+                    format: Some(PRESENT_FORMAT),
+                    usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+                    ..Default::default()
+                });
+            SharedTexture { view, copy }
         });
         let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
         let msaa_view = (sample_count > 1).then(|| {
@@ -684,6 +809,8 @@ impl OffscreenRenderer {
             sample_count,
             color,
             color_view,
+            #[cfg(feature = "gui")]
+            shared,
             msaa_view,
             depth_view,
             uniform,
@@ -701,6 +828,40 @@ impl OffscreenRenderer {
     ///   число нормалей не совпадает с числом вершин;
     /// - [`CadError::Viewport`] — ошибка wgpu (валидация, `map_async`, чтение).
     pub fn render(&mut self, mesh: &MeshData, cam: &Camera) -> Result<Vec<u8>, CadError> {
+        let encoder = self.encode_frame(mesh, cam)?;
+        self.read_rgba(encoder)
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn presentation_view(&self) -> Option<&wgpu::TextureView> {
+        Some(&self.shared.as_ref()?.view)
+    }
+
+    /// Same CAD pipeline as PNG/render(), but it never maps a buffer,
+    /// allocates a CPU frame, or waits for GPU completion.
+    #[cfg(feature = "gui")]
+    pub(crate) fn submit_shared(&self, mesh: &MeshData, cam: &Camera) -> Result<(), CadError> {
+        let presentation = self
+            .shared
+            .as_ref()
+            .ok_or_else(|| CadError::Viewport("у вьюпорта нет текстуры для egui".to_string()))?;
+        let mut encoder = self.encode_frame(mesh, cam)?;
+        if let Some(copy) = &presentation.copy {
+            encoder.copy_texture_to_texture(
+                self.color.as_image_copy(),
+                copy.as_image_copy(),
+                self.color.size(),
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    fn encode_frame(
+        &self,
+        mesh: &MeshData,
+        cam: &Camera,
+    ) -> Result<wgpu::CommandEncoder, CadError> {
         if mesh.is_empty() || !mesh.indices.len().is_multiple_of(3) {
             return Err(CadError::InvalidParameter(format!(
                 "mesh: ожидается непустая сетка с числом индексов, кратным 3; \
@@ -759,14 +920,6 @@ impl OffscreenRenderer {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
-        let bytes_per_row = padded_bytes_per_row(self.width);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("viewport-readback"),
-            size: u64::from(bytes_per_row) * u64::from(self.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -815,6 +968,18 @@ impl OffscreenRenderer {
             pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
         }
+
+        Ok(encoder)
+    }
+
+    fn read_rgba(&self, mut encoder: wgpu::CommandEncoder) -> Result<Vec<u8>, CadError> {
+        let bytes_per_row = padded_bytes_per_row(self.width);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-readback"),
+            size: u64::from(bytes_per_row) * u64::from(self.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {

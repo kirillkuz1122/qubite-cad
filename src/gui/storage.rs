@@ -313,11 +313,19 @@ pub enum UnsavedDecision {
 }
 
 /// Отложенное действие, которое ждёт решения о несохранённых правках.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum PendingAction {
     Open(PathBuf),
+    Reload(PathBuf),
+    ImportStep(PathBuf),
+    CreateTemplate {
+        id: String,
+        params: BTreeMap<String, f64>,
+        variants: BTreeMap<String, String>,
+    },
     OpenExample(String),
     NewPart,
+    NewEmptyProject,
     Close,
 }
 
@@ -325,7 +333,9 @@ impl PendingAction {
     fn verb(&self) -> &'static str {
         match self {
             Self::Open(_) | Self::OpenExample(_) => "открыть",
-            Self::NewPart => "создать",
+            Self::Reload(_) => "перезагрузить",
+            Self::ImportStep(_) => "импортировать",
+            Self::CreateTemplate { .. } | Self::NewPart | Self::NewEmptyProject => "создать",
             Self::Close => "выйти",
         }
     }
@@ -397,6 +407,51 @@ impl QcApp {
         self.load_part(path)
     }
 
+    pub(super) fn request_reload(&mut self) -> Result<(), CadError> {
+        let Some(path) = self.part_path.clone() else {
+            return self.fail(CadError::InvalidParameter(
+                "сначала сохраните документ перед перечитыванием с диска".into(),
+            ));
+        };
+        let label = format!("перезагрузка файла «{}»", path.display());
+        self.request_replacement(PendingAction::Reload(path), label)
+    }
+
+    pub(super) fn request_import_step(&mut self, path: PathBuf) -> Result<(), CadError> {
+        let label = format!("импорт STEP «{}»", path.display());
+        self.request_replacement(PendingAction::ImportStep(path), label)
+    }
+
+    pub(super) fn request_template_create(
+        &mut self,
+        id: String,
+        params: BTreeMap<String, f64>,
+        variants: BTreeMap<String, String>,
+    ) {
+        let label = format!("создание из шаблона «{id}»");
+        let _ = self.request_replacement(
+            PendingAction::CreateTemplate {
+                id,
+                params,
+                variants,
+            },
+            label,
+        );
+    }
+
+    fn request_replacement(
+        &mut self,
+        action: PendingAction,
+        label: String,
+    ) -> Result<(), CadError> {
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(action, label);
+            Ok(())
+        } else {
+            self.execute_pending(action)
+        }
+    }
+
     /// Запрос открыть встроенный пример с той же защитой несохранённого.
     ///
     /// # Errors
@@ -435,6 +490,54 @@ impl QcApp {
         self.new_part()
     }
 
+    pub(super) fn request_new_studio_project(&mut self) {
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(
+                PendingAction::NewEmptyProject,
+                "создание пустого проекта".into(),
+            );
+        } else {
+            self.clear_studio_project();
+        }
+    }
+
+    fn clear_studio_project(&mut self) {
+        self.cancel_studio_operation();
+        self.part = None;
+        self.part_path = None;
+        self.last_report = None;
+        self.statuses.clear();
+        self.failed_at = None;
+        self.mesh = None;
+        self.stats = None;
+        self.section_enabled = false;
+        self.section_mesh = None;
+        self.sketch = None;
+        self.plate_clear();
+        self.undo_stack.clear();
+        self.eval_cache.clear();
+        self.camera = Camera::new();
+        self.frame_camera = None;
+        self.studio.tab = StudioTab::Model;
+        self.studio.view = Some(ViewPreset::Iso);
+        self.studio.body_selected = false;
+        self.studio.picked_point = None;
+        self.editor = FeatureEditor::new();
+        self.rename_edit = None;
+        self.confirm_delete = None;
+        self.pending_restore = None;
+        self.path_input = "part.json".into();
+        self.save_path = "part.json".into();
+        self.step_path = "part.step".into();
+        self.stl_path = "part.stl".into();
+        self.threemf_path = "part.3mf".into();
+        self.slice_output = "part.gcode".into();
+        self.dialog = Dialog::None;
+        self.reset_edit_baseline();
+        self.dirty = true;
+        self.status = Status::Empty;
+    }
+
     /// Запрос закрыть окно: при несохранённых правках ставит диалог
     /// подтверждения, иначе разрешает выход.
     pub fn request_close(&mut self) {
@@ -457,11 +560,8 @@ impl QcApp {
         self.pending_unsaved = Some(PendingUnsaved { action, label });
     }
 
-    /// Принимает решение в диалоге несохранённых изменений и выполняет
-    /// отложенное действие (открытие/пример/новая деталь/закрытие).
-    ///
-    /// При `Save` деталь сохраняется в текущий путь (или `save_path` для
-    /// несохранённой); ошибка сохранения оставляет диалог открытым.
+    /// Принимает решение в диалоге несохранённых изменений. При выборе
+    /// сохранения у документа без имени сначала запрашивается путь.
     ///
     /// # Errors
     /// Ошибка сохранения текущей детали или отложенного действия.
@@ -473,35 +573,48 @@ impl QcApp {
             UnsavedDecision::Cancel => Ok(()),
             UnsavedDecision::Discard => self.execute_pending(pending.action),
             UnsavedDecision::Save => {
-                let target = self.part_path.clone().or_else(|| {
-                    let text = self.save_path.trim();
-                    (!text.is_empty()).then(|| PathBuf::from(text))
-                });
-                let Some(target) = target else {
+                let Some(target) = self.part_path.clone() else {
                     self.pending_unsaved = Some(pending);
-                    return self.fail(CadError::InvalidParameter(
-                        "путь сохранения part.json пуст".to_string(),
-                    ));
+                    self.open_save_as();
+                    return Ok(());
                 };
-                match self.save_part(&target) {
-                    Ok(()) => {
-                        self.path_input = target.display().to_string();
-                        self.save_path = target.display().to_string();
-                        self.execute_pending(pending.action)
-                    }
-                    Err(err) => {
-                        self.pending_unsaved = Some(pending);
-                        self.status = Status::Error(err.to_string());
-                        Err(err)
-                    }
+                if let Err(err) = self.save_part(&target) {
+                    self.pending_unsaved = Some(pending);
+                    return self.fail(err);
                 }
+                self.execute_pending(pending.action)
             }
         }
     }
 
     fn execute_pending(&mut self, action: PendingAction) -> Result<(), CadError> {
         match action {
-            PendingAction::Open(path) => self.load_part(&path),
+            PendingAction::Open(path) | PendingAction::Reload(path) => self.load_part(&path),
+            PendingAction::ImportStep(path) => {
+                if let Err(err) = self.import_step_file(&path) {
+                    return self.fail(err);
+                }
+                self.dialog = Dialog::None;
+                Ok(())
+            }
+            PendingAction::CreateTemplate {
+                id,
+                params,
+                variants,
+            } => match self.template_create_confirmed(&id, &params, &variants) {
+                Ok(paths) => {
+                    self.templates.message =
+                        Some(format!("Шаблон «{id}» создан: {} частей", paths.len()));
+                    self.templates.error = None;
+                    self.dialog = Dialog::None;
+                    Ok(())
+                }
+                Err(err) => {
+                    self.templates.message = None;
+                    self.templates.error = Some(err.clone());
+                    self.fail(CadError::InvalidParameter(err))
+                }
+            },
             PendingAction::OpenExample(name) => {
                 let Some(path) = example_path(&name) else {
                     return self.fail(CadError::InvalidParameter(format!(
@@ -511,11 +624,109 @@ impl QcApp {
                 self.load_part(&path)
             }
             PendingAction::NewPart => self.new_part(),
+            PendingAction::NewEmptyProject => {
+                self.clear_studio_project();
+                Ok(())
+            }
             PendingAction::Close => {
                 self.close_approved = true;
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn open_save_as(&mut self) {
+        self.save_as_path = self
+            .part_path
+            .as_ref()
+            .map_or_else(|| self.save_path.clone(), |path| path.display().to_string());
+        self.save_as_error = None;
+        self.overwrite_save_as = None;
+        self.dialog = Dialog::SaveAs;
+    }
+
+    pub(super) fn save_as_open(&self) -> bool {
+        matches!(self.dialog, Dialog::SaveAs | Dialog::OverwriteSaveAs)
+    }
+
+    pub(super) fn save_default(&mut self) {
+        if let Some(path) = self.part_path.clone() {
+            if let Err(err) = self.save_part(&path) {
+                let _ = self.fail(err);
+            }
+        } else {
+            self.open_save_as();
+        }
+    }
+
+    pub(super) fn submit_save_as(&mut self, overwrite: bool) {
+        let target = if overwrite {
+            let Some(path) = self.overwrite_save_as.take() else {
+                return;
+            };
+            path
+        } else {
+            PathBuf::from(self.save_as_path.trim())
+        };
+        let outcome = self.try_save_as(&target, overwrite);
+        match outcome {
+            Ok(false) => {} // Для другого существующего файла спрашиваем явно.
+            Ok(true) => {
+                self.dialog = Dialog::None;
+                self.save_as_error = None;
+                if let Some(pending) = self.pending_unsaved.take() {
+                    let _ = self.execute_pending(pending.action);
+                }
+            }
+            Err(err) => {
+                self.save_as_error = Some(err.to_string());
+                self.status = Status::Error(err.to_string());
+                self.dialog = Dialog::SaveAs;
+            }
+        }
+    }
+
+    fn try_save_as(&mut self, target: &Path, overwrite: bool) -> Result<bool, CadError> {
+        if target.as_os_str().is_empty() {
+            return Err(CadError::InvalidParameter(
+                "путь сохранения part.json пуст".into(),
+            ));
+        }
+        let same_target = self.part_path.clone().filter(|current| {
+            current == target
+                || (fs::canonicalize(current)
+                    .ok()
+                    .zip(fs::canonicalize(target).ok())
+                    .is_some_and(|(a, b)| a == b))
+        });
+        if let Some(current) = same_target {
+            self.save_part(&current)?;
+        } else {
+            match fs::symlink_metadata(target) {
+                Ok(metadata) if !metadata.file_type().is_file() => {
+                    return Err(CadError::InvalidParameter(format!(
+                        "путь «{}» не является обычным файлом",
+                        target.display()
+                    )));
+                }
+                Ok(_) if !overwrite => {
+                    self.overwrite_save_as = Some(target.to_path_buf());
+                    self.dialog = Dialog::OverwriteSaveAs;
+                    return Ok(false);
+                }
+                Ok(_) => self.save_part(target)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.write_saved_part(target, false)?;
+                }
+                Err(source) => {
+                    return Err(CadError::Io {
+                        path: target.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Существующие файлы из списка недавних (новые сверху).

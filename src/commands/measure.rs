@@ -119,7 +119,12 @@ pub(crate) fn evaluate_through(part: &Part, through: Option<usize>) -> Result<So
                     "through: индекс {last} вне диапазона фич (всего {len})"
                 )));
             }
-            part.evaluate_prefix(last + 1)
+            // `evaluate_prefix` отдаёт последнее удачное тело даже при сбое
+            // следующей фичи. CLI-отчёт/печать должны оценивать весь выбранный
+            // диапазон строго, а не выдавать предыдущий результат за итог.
+            let mut selected = part.clone();
+            selected.rollback = Some(last + 1);
+            selected.evaluate()
         }
         None => part.evaluate(),
     }

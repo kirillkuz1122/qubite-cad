@@ -117,7 +117,13 @@ pub struct NativeContext {
 pub enum NativeCommand {
     StartSketch,
     FinishSketch,
+    BoxDialog,
+    CylinderDialog,
+    SphereDialog,
+    ConeDialog,
     HoleDialog,
+    CircularPatternDialog,
+    Measure,
     FilletAll,
     ChamferAll,
     CheckPrint,
@@ -133,6 +139,9 @@ impl NativeCommand {
         match self {
             Self::StartSketch => !ctx.sketch_active,
             Self::FinishSketch => ctx.sketch_active,
+            Self::BoxDialog | Self::CylinderDialog | Self::SphereDialog | Self::ConeDialog => {
+                !ctx.sketch_active
+            }
             _ => ctx.has_solid && !ctx.sketch_active,
         }
     }
@@ -447,7 +456,7 @@ const COMMANDS: &[CommandDefinition] = &[
         "Блок",
         Needs::Document,
         Ty::Box,
-        None,
+        Some(Native::BoxDialog),
         &[
             field(
                 "size",
@@ -464,7 +473,7 @@ const COMMANDS: &[CommandDefinition] = &[
         "Цилиндр",
         Needs::Document,
         Ty::Cylinder,
-        None,
+        Some(Native::CylinderDialog),
         &[RADIUS, HEIGHT, AT, MODE],
     ),
     feature(
@@ -472,7 +481,7 @@ const COMMANDS: &[CommandDefinition] = &[
         "Сфера",
         Needs::Document,
         Ty::Sphere,
-        None,
+        Some(Native::SphereDialog),
         &[RADIUS, AT, MODE],
     ),
     feature(
@@ -480,7 +489,7 @@ const COMMANDS: &[CommandDefinition] = &[
         "Конус",
         Needs::Document,
         Ty::Cone,
-        None,
+        Some(Native::ConeDialog),
         &[RADIUS, HEIGHT, AT, MODE],
     ),
     feature(
@@ -543,7 +552,7 @@ const COMMANDS: &[CommandDefinition] = &[
         "Круговой массив",
         Needs::SolidAndPreviousFeature,
         Ty::CircularPattern,
-        None,
+        Some(Native::CircularPatternDialog),
         &[
             field("of", Kind::FeatureIndex, true, None),
             field("count", Kind::Count, false, None),
@@ -563,7 +572,7 @@ const COMMANDS: &[CommandDefinition] = &[
         Needs::Solid,
         &["measure"],
         Some("measure"),
-        None,
+        Some(Native::Measure),
         &[field(
             "density_g_cm3",
             Kind::Number,

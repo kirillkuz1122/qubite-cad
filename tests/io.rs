@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cadrum::{Solid, Step};
+use cadrum::Solid;
 
 use qubite_cad::error::CadError;
 use qubite_cad::io::{export_step, export_stl};
@@ -48,8 +48,7 @@ fn export_step_writes_parseable_file() {
 
     // Файл должен читаться обратно и содержать непустой список тел.
     let mut reader = std::fs::File::open(&path).expect("reopen step file");
-    let solids =
-        Solid::read_step(&mut reader, Step::default()).expect("step file does not read back");
+    let solids = qubite_cad::io::read_step(&mut reader).expect("step file does not read back");
     assert!(!solids.is_empty(), "step file contains no solids");
     assert_eq!(solids.len(), 1);
     assert!(
@@ -57,6 +56,31 @@ fn export_step_writes_parseable_file() {
         "volume changed after STEP round-trip: {}",
         solids[0].volume()
     );
+}
+
+#[test]
+fn parallel_step_roundtrips_preserve_independent_geometry() {
+    let dir = scratch_dir("step-parallel");
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for i in 1..=4 {
+            let path = dir.join(format!("body-{i}.step"));
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let side = f64::from(i);
+                let body = make_box([side; 3], [0.0; 3]).unwrap();
+                for _ in 0..3 {
+                    export_step(&body, &path).unwrap();
+                    let mut reader = std::fs::File::open(&path).unwrap();
+                    let bodies = qubite_cad::io::read_step(&mut reader).unwrap();
+                    assert_eq!(bodies.len(), 1);
+                    assert!((bodies[0].volume() - side.powi(3)).abs() <= 1e-8);
+                }
+            });
+        }
+    });
+    assert!(temp_entries(&dir).is_empty());
 }
 
 #[test]

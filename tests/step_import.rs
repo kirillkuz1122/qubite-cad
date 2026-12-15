@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 use qubite_cad::Solid;
 use qubite_cad::cadrum::DVec3;
@@ -13,16 +12,6 @@ use qubite_cad::io::{export_step, export_stl};
 use qubite_cad::part::Part;
 
 const BIN: &str = env!("CARGO_BIN_EXE_qubite-cad");
-
-/// OCCT STEP reader/writer не любит одновременных вызовов из потоков одного
-/// процесса — тесты импорта выполняем по очереди.
-static STEP_LOCK: Mutex<()> = Mutex::new(());
-
-fn step_lock() -> MutexGuard<'static, ()> {
-    STEP_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -92,7 +81,6 @@ fn parse_stdout_json(output: &std::process::Output) -> serde_json::Value {
 
 #[test]
 fn step_import_cube_matches_original_volume_and_bbox() {
-    let _guard = step_lock();
     let dir = temp_dir("cube");
     let step = cube_step(&dir, "block.stp");
     let json = part_json(vec![step_feature(&step.to_string_lossy(), "add")]);
@@ -115,7 +103,6 @@ fn step_import_cube_matches_original_volume_and_bbox() {
 
 #[test]
 fn step_import_supports_features_on_top_and_export() {
-    let _guard = step_lock();
     let dir = temp_dir("cut");
     let step = cube_step(&dir, "block.stp");
     let json = part_json(vec![
@@ -152,7 +139,6 @@ fn step_import_supports_features_on_top_and_export() {
 
 #[test]
 fn step_import_errors_are_clean() {
-    let _guard = step_lock();
     let dir = temp_dir("errors");
 
     let missing = dir.join("missing.stp");
@@ -196,7 +182,6 @@ fn step_import_errors_are_clean() {
 
 #[test]
 fn step_path_is_relative_to_part_json_directory() {
-    let _guard = step_lock();
     let root = temp_dir("relative");
     let dir = root.join("out").join("dir");
     fs::create_dir_all(&dir).expect("создать каталог part.json");
@@ -244,7 +229,6 @@ fn step_path_is_relative_to_part_json_directory() {
 
 #[test]
 fn qc_import_creates_part_json_and_copies_step() {
-    let _guard = step_lock();
     let root = temp_dir("cli");
     let src_dir = root.join("src");
     fs::create_dir_all(&src_dir).expect("создать src");
@@ -315,7 +299,6 @@ fn qc_import_creates_part_json_and_copies_step() {
 
 #[test]
 fn qc_import_refuses_different_step_overwrite_and_allows_identical() {
-    let _guard = step_lock();
     let root = temp_dir("overwrite");
     let src_a = root.join("a");
     let src_b = root.join("b");
@@ -383,4 +366,93 @@ fn qc_import_refuses_different_step_overwrite_and_allows_identical() {
         original
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rebase_preserves_relative_step_after_changing_expression_parameters() {
+    use qubite_cad::part::ParamValue;
+    let root = temp_dir("rebase-expression");
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let step = cube_step(&source, "plate.step");
+    let input = source.join("part.json");
+    let feature = serde_json::json!({
+        "id": 11, "type": "step", "path": "plate.step", "scale": "ratio"
+    });
+    let text = serde_json::json!({
+        "schema_version": 2, "name": "Assembly fixture", "units": "mm",
+        "parameters": {"ratio": 1},
+        "features": [feature]
+    })
+    .to_string();
+    fs::write(&input, &text).unwrap();
+    let original = Part::from_file(&input).unwrap();
+    let original_volume = original.evaluate().unwrap().volume();
+    let target = root.join("folder-that-does-not-exist").join("models");
+    let mut relocated = original.clone();
+    relocated.rebase_step_paths(&target);
+    fs::create_dir_all(&target).unwrap();
+    relocated
+        .set_parameters(std::collections::BTreeMap::from([(
+            "ratio".into(),
+            ParamValue::Number(2.0),
+        )]))
+        .unwrap();
+    let out = target.join("part.json");
+    fs::write(&out, relocated.to_json().unwrap()).unwrap();
+    let restored = Part::from_file(&out).unwrap();
+    assert!((restored.evaluate().unwrap().volume() - original_volume * 8.0).abs() <= 1e-6);
+    let value = restored.to_value().unwrap();
+    assert_eq!(value["features"][0]["scale"], "ratio");
+    let resolved = target.join(value["features"][0]["path"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(resolved).unwrap(),
+        fs::canonicalize(step).unwrap()
+    );
+    assert_eq!(
+        original.to_value().unwrap()["features"][0]["path"],
+        "plate.step"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rebase_does_not_flatten_a_parent_after_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("rebase-symlink");
+    let source = root.join("source");
+    let supplier = root.join("supplier");
+    let destination = root.join("storage").join("deep");
+    for dir in [&source, &supplier.join("subdir"), &destination] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let body = cube_step(&supplier, "body.step");
+    // A different local part with the same basename proves a wrong path
+    // can't pass simply because either path happened to exist.
+    qubite_cad::io::export_step(
+        &Solid::cube(DVec3::ZERO, DVec3::splat(1.0)),
+        &source.join("body.step"),
+    )
+    .unwrap();
+    symlink(supplier.join("subdir"), source.join("linked")).unwrap();
+    let alias = root.join("shortcut");
+    symlink(&destination, &alias).unwrap();
+    let input = source.join("part.json");
+    fs::write(
+        &input,
+        part_json(vec![step_feature("linked/../body.step", "add")]),
+    )
+    .unwrap();
+    let mut part = Part::from_file(&input).unwrap();
+    let expected = part.evaluate().unwrap().volume();
+    let dest = alias.join("not-created");
+    part.rebase_step_paths(&dest);
+    fs::create_dir_all(&dest).unwrap();
+    let value = part.to_value().unwrap();
+    let path = dest.join(value["features"][0]["path"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(path).unwrap(),
+        fs::canonicalize(body).unwrap()
+    );
+    assert!((part.evaluate().unwrap().volume() - expected).abs() <= 1e-6);
 }
