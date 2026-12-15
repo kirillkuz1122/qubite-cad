@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use qubite_cad::Solid;
 use qubite_cad::error::CadError;
-use qubite_cad::part::{Feature, FeatureKind, MAX_PATTERN_COUNT, MAX_TEXT_LEN, Mode, Part};
+use qubite_cad::part::{Axis, Feature, FeatureKind, MAX_PATTERN_COUNT, MAX_TEXT_LEN, Mode, Part};
 use serde_json::{Map, Value, json};
 
 /// Коды доменных ошибок (см. `docs/ideas/mcp-server.md`, §2).
@@ -1387,6 +1387,48 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
             }
             optional_number(obj, "offset", BASE)?;
         }
+        "circular_pattern" => {
+            required_uint(obj, "of", BASE)?;
+            if let Some(count) = optional_uint(obj, "count", BASE)? {
+                if count < 2 {
+                    return Err(ToolError::new(E_ARG, "count: ожидается не меньше 2")
+                        .with_path(format!("{BASE}/count")));
+                }
+                if count > u64::from(MAX_PATTERN_COUNT) {
+                    return Err(ToolError::new(
+                        E_LIMIT,
+                        format!("count: допустимо 2..={MAX_PATTERN_COUNT}, получено {count}"),
+                    )
+                    .with_path(format!("{BASE}/count")));
+                }
+            }
+            if let Some(axis) = obj.get("axis") {
+                let valid = matches!(axis.as_str(), Some("x" | "y" | "z"));
+                if !valid {
+                    return Err(ToolError::new(E_ARG, "axis: допустимо x, y или z")
+                        .with_path(format!("{BASE}/axis")));
+                }
+            }
+            optional_at(obj, BASE)?;
+            let angle = obj
+                .get("angle_deg")
+                .or_else(|| obj.get("angle"))
+                .filter(|value| !value.is_null());
+            if let Some(raw) = angle {
+                let path = format!("{BASE}/angle_deg");
+                let Some(num) = finite_number(raw) else {
+                    return Err(ToolError::new(E_ARG, "angle_deg: ожидается конечное число")
+                        .with_path(path));
+                };
+                if !(0.0 < num && num <= 360.0) {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!("angle_deg: ожидается число в (0, 360], получено {num}"),
+                    )
+                    .with_path(path));
+                }
+            }
+        }
         other => {
             return Err(ToolError::new(
                 E_SCHEMA,
@@ -1394,7 +1436,7 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
                      extrude, sketch_extrude, revolve, loft, sweep, coil, thread, scale, split, \
                      offset, step, text, rib, fillet_all, chamfer_all, hole, shell, fillet_edges, \
-                     chamfer_edges, linear_pattern, mirror"
+                     chamfer_edges, linear_pattern, mirror, circular_pattern"
                 ),
             )
             .with_path(format!("{BASE}/type")));
@@ -1441,6 +1483,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::FilletEdges { .. } => "fillet_edges",
         FeatureKind::ChamferEdges { .. } => "chamfer_edges",
         FeatureKind::LinearPattern { .. } => "linear_pattern",
+        FeatureKind::CircularPattern { .. } => "circular_pattern",
         FeatureKind::Mirror { .. } => "mirror",
         FeatureKind::Text { .. } => "text",
         FeatureKind::Rib { .. } => "rib",
@@ -1474,6 +1517,7 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::FilletEdges { .. }
         | FeatureKind::ChamferEdges { .. }
         | FeatureKind::LinearPattern { .. }
+        | FeatureKind::CircularPattern { .. }
         | FeatureKind::Mirror { .. }
         | FeatureKind::Scale { .. }
         | FeatureKind::Split { .. }
@@ -1660,6 +1704,22 @@ pub fn feature_summary(feature: &Feature) -> String {
             num(*dx),
             num(*dy),
             num(*dz)
+        ),
+        FeatureKind::CircularPattern {
+            of,
+            count,
+            axis,
+            at,
+            angle_deg,
+        } => format!(
+            "circular_pattern of=#{of} ×{count} ось={} угол={}° @ {}",
+            match axis {
+                Axis::X => "x",
+                Axis::Y => "y",
+                Axis::Z => "z",
+            },
+            num(*angle_deg),
+            vec3_text(*at)
         ),
         FeatureKind::Mirror { of, plane, offset } => {
             format!("mirror of=#{of} {plane} off={}", num(*offset))

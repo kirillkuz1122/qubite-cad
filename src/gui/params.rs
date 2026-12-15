@@ -261,6 +261,10 @@ pub(crate) struct FeatureEditor {
     count: String,
     /// Черновики шага `dx`/`dy`/`dz` для `LinearPattern`.
     step: [String; 3],
+    /// Черновик `angle_deg` для `CircularPattern`.
+    angle: String,
+    /// Черновик `axis` для `CircularPattern`.
+    circular_axis: String,
     /// Черновик `plane` для `Mirror`.
     mirror_plane: String,
     /// Черновик `offset` для `Mirror`.
@@ -286,6 +290,8 @@ impl FeatureEditor {
             of: "0".to_string(),
             count: "2".to_string(),
             step: std::array::from_fn(|_| "0".to_string()),
+            angle: "360".to_string(),
+            circular_axis: "z".to_string(),
             mirror_plane: "yz".to_string(),
             offset: "0".to_string(),
             mode: Mode::Add,
@@ -417,6 +423,24 @@ impl FeatureEditor {
                     source_text(source, "dy", None, dy),
                     source_text(source, "dz", None, dz),
                 ];
+            }
+            FeatureKind::CircularPattern {
+                of,
+                count,
+                axis,
+                at,
+                angle_deg,
+            } => {
+                self.of = of.to_string();
+                self.count = count.to_string();
+                self.circular_axis = match axis {
+                    crate::part::Axis::X => "x",
+                    crate::part::Axis::Y => "y",
+                    crate::part::Axis::Z => "z",
+                }
+                .to_string();
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
+                self.angle = source_text(source, "angle_deg", None, angle_deg);
             }
             FeatureKind::Mirror { of, plane, offset } => {
                 self.of = of.to_string();
@@ -579,6 +603,13 @@ impl FeatureEditor {
                 dy: parser.float("dy", JsonPath::Scalar("dy"), &self.step[1])?,
                 dz: parser.float("dz", JsonPath::Scalar("dz"), &self.step[2])?,
                 count: parser.uint("count", &self.count)?,
+            },
+            FeatureKind::CircularPattern { .. } => FeatureKind::CircularPattern {
+                of: parser.uint("of", &self.of)? as usize,
+                count: parser.uint("count", &self.count)?,
+                axis: parse_axis(&self.circular_axis)?,
+                at,
+                angle_deg: parser.float("angle_deg", JsonPath::Scalar("angle_deg"), &self.angle)?,
             },
             FeatureKind::Mirror { .. } => FeatureKind::Mirror {
                 of: parser.uint("of", &self.of)? as usize,
@@ -1049,6 +1080,10 @@ fn feature_field_path(kind: &FeatureKind, key: &str) -> Result<JsonPath, CadErro
             "dz" => Some(JsonPath::Scalar("dz")),
             _ => None,
         },
+        FeatureKind::CircularPattern { .. } => match key.as_str() {
+            "angle_deg" | "angle" | "a" => Some(JsonPath::Scalar("angle_deg")),
+            _ => at(&key),
+        },
         FeatureKind::Mirror { .. } => match key.as_str() {
             "offset" => Some(JsonPath::Scalar("offset")),
             _ => None,
@@ -1103,6 +1138,18 @@ fn parse_uint(field: &str, raw: &str) -> Result<u32, CadError> {
             "{field}: ожидается целое неотрицательное число, получено «{text}»"
         ))
     })
+}
+
+/// Ось вращения кругового массива из текстового поля редактора.
+fn parse_axis(raw: &str) -> Result<crate::part::Axis, CadError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x" => Ok(crate::part::Axis::X),
+        "y" => Ok(crate::part::Axis::Y),
+        "z" => Ok(crate::part::Axis::Z),
+        other => Err(CadError::InvalidParameter(format!(
+            "axis: ожидается x, y или z, получено «{other}»"
+        ))),
+    }
 }
 
 /// Пустая строка/`xy` → `None` (плоскость XY по умолчанию), иначе строка.
@@ -1213,6 +1260,12 @@ pub(crate) fn feature_editor_ui(
                     number_row(ui, "dy", &mut editor.step[1]);
                     number_row(ui, "dz", &mut editor.step[2]);
                 }
+                FeatureKind::CircularPattern { .. } => {
+                    number_row(ui, "of (индекс)", &mut editor.of);
+                    number_row(ui, "count", &mut editor.count);
+                    number_row(ui, "axis (x/y/z)", &mut editor.circular_axis);
+                    number_row(ui, "угол °", &mut editor.angle);
+                }
                 FeatureKind::Mirror { .. } => {
                     number_row(ui, "of (индекс)", &mut editor.of);
                     number_row(ui, "plane (yz/xz/xy)", &mut editor.mirror_plane);
@@ -1290,6 +1343,7 @@ pub(crate) fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::FilletEdges { .. } => "◜",
         FeatureKind::ChamferEdges { .. } => "◸",
         FeatureKind::LinearPattern { .. } => "⋯",
+        FeatureKind::CircularPattern { .. } => "◉",
         FeatureKind::Mirror { .. } => "⇄",
         FeatureKind::Step { .. } => "⬇",
         FeatureKind::Loft { .. } => "◫",
@@ -1410,6 +1464,26 @@ pub(crate) fn feature_params(feature: &Feature) -> String {
             count,
         } => (
             format!("of={of}, {count}×({dx:.2}, {dy:.2}, {dz:.2})"),
+            None,
+        ),
+        FeatureKind::CircularPattern {
+            of,
+            count,
+            axis,
+            at,
+            angle_deg,
+        } => (
+            format!(
+                "of={of}, {count}×{angle_deg:.2}° {} @ ({:.2}, {:.2}, {:.2})",
+                match axis {
+                    crate::part::Axis::X => "x",
+                    crate::part::Axis::Y => "y",
+                    crate::part::Axis::Z => "z",
+                },
+                at[0],
+                at[1],
+                at[2]
+            ),
             None,
         ),
         FeatureKind::Mirror { of, plane, offset } => {
