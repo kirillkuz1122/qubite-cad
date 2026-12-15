@@ -584,8 +584,8 @@ fn mcp_tools_cover_required_names() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("--dump-tools печатает JSON");
     let tools = value["tools"].as_array().expect("tools — массив");
     assert!(
-        tools.len() >= 23,
-        "ожидалось >=23 tools, получено {}",
+        tools.len() >= 24,
+        "ожидалось >=24 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools
@@ -948,13 +948,13 @@ fn mcp_edit_freeze_export_3mf_scenario() {
     let root = scratch_dir("edit");
     let mut client = Client::spawn(&root);
 
-    // tools/list: ровно 23 инструмента, включая apply_edits, set_parameters и import_step.
+    // tools/list: ровно 24 инструмента, включая apply_edits, set_parameters и import_step.
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
     assert_eq!(
         tools.len(),
-        23,
-        "ожидалось 23 tools, получено {}",
+        24,
+        "ожидалось 24 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools
@@ -2672,4 +2672,68 @@ fn save_preserves_distinction_between_prefix_and_active_geometry() {
     let hit = client.call("evaluate", json!({"part_id":id}));
     assert_eq!(structured(&hit)["cached"], true, "{hit}");
     client.shutdown();
+}
+
+#[test]
+fn assembly_edit_stdio_validates_and_reopens_a_transaction() {
+    let dir = scratch_dir("assembly");
+    let mut client = Client::spawn(&dir);
+    let list = client.request("tools/list", json!({}));
+    let tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "assembly_edit")
+        .unwrap();
+    assert_eq!(tool["inputSchema"]["properties"]["edits"]["maxItems"], 64);
+    let document: Value =
+        serde_json::from_str(include_str!("../examples/documents/wall-shelf.qcad.json")).unwrap();
+    let pose = json!({"translation_mm":[90, 0, -18], "rotation_xyzw":[0,0,0,1]});
+    let good = client.call(
+        "assembly_edit",
+        json!({"document": document, "edits": [
+            {"op":"insert","parent":1,"component":2,"name":"Spare shelf"},
+            {"op":"insert","parent":1,"component":3,"name":"Spare support"},
+            {"op":"set_pose","parent":1,"instance":5,"pose":pose},
+            {"op":"undo"},
+            {"op":"redo"}
+        ]}),
+    );
+    assert_eq!(structured(&good)["edits"][1]["instance"], 5);
+    let saved = &structured(&good)["document"];
+    assert_eq!(saved["next_instance_id"], 6);
+    let reopened = client.call("assembly_edit", json!({"document": saved}));
+    assert_eq!(
+        structured(&reopened)["assembly"]["occurrences"][4]["path"],
+        json!([5])
+    );
+    assert_eq!(
+        structured(&reopened)["assembly"]["occurrences"][4]["world_pose"]["translation_mm"],
+        json!([90.0, 0.0, -18.0])
+    );
+    let rejected = client.call(
+        "assembly_edit",
+        json!({"document": saved, "edits": [
+            {"op":"insert","parent":1,"component":2,"name":"Discard"},
+            {"op":"set_pose","parent":1,"instance":999,"pose":pose}
+        ]}),
+    );
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(rejected.to_string().contains("assembly edit 1"));
+    assert!(rejected.to_string().contains("E_MODEL"));
+    let malformed = client.call(
+        "assembly_edit",
+        json!({"document": saved, "path":"forbidden.qcad.json"}),
+    );
+    assert_eq!(malformed["isError"], true);
+    assert!(malformed.to_string().contains("E_SCHEMA"));
+    let too_many = client.call(
+        "assembly_edit",
+        json!({"document": saved, "edits": vec![json!({"op":"undo"}); 65]}),
+    );
+    assert_eq!(too_many["isError"], true);
+    assert!(too_many.to_string().contains("E_LIMIT"));
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+    drop(client);
+    fs::remove_dir_all(dir).unwrap();
 }

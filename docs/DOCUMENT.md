@@ -28,3 +28,44 @@ Document::from_file распознаёт отдельно сохранённый
 - Редактор сборки должен менять определения и размещения по ID. Выбор в дереве сцены хранит путь экземпляра, а редактирование общей детали сохраняет её ID и сообщает, что изменение затронет все её экземпляры.
 - Действия пользователя со ссылками на геометрию не должны сохранять индекс грани OCCT (он не стабилен при перестроении). Для устойчивой ссылки потребуется отдельная реализованная система происхождения топологии: локальный ID фичи, класс сущности, семантическая роль и разрешение в текущей ревизии, с явной ошибкой неоднозначности. Текущий документ стабилизирует **определения, экземпляры и существующие ID фич**, но не отдельные грани, рёбра и вершины.
 - Сопряжения и решатель ограничений сборки, контекстное проектирование деталей, изменение действующего файла с контролем его ревизии, переносимый архив ассетов и проектные UI/CLI/MCP-адаптеры не входят в этот слой. Их следует проверять поверх него отдельно и не объявлять реализованными.
+
+## Assembly authoring
+
+Use `qc --json assembly examples/documents/wall-shelf.qcad.json` to discover
+component definition IDs, each assembly's local instances, the next instance ID,
+and root-relative leaf occurrence paths/transforms. A placement is not a new
+part definition. Editing an instance inside a reused subassembly changes the
+definition-local placement and therefore all occurrences of that subassembly.
+
+```sh
+qc --json assembly examples/documents/wall-shelf.qcad.json --out edited.qcad.json --edits '[
+  {"op":"insert","parent":1,"component":2,"name":"Extra shelf"},
+  {"op":"insert","parent":1,"component":3,"name":"Extra support"},
+  {"op":"set_pose","parent":1,"instance":5,
+   "pose":{"translation_mm":[90,0,-18],"rotation_xyzw":[0,0,0,1]}},
+  {"op":"undo"},
+  {"op":"redo"}
+]'
+qc --json assembly edited.qcad.json
+```
+
+Local placement operations are `insert` (identity pose if omitted) and
+`set_pose` (both parent definition and stable instance IDs required), plus
+`undo`/`redo`. Up to 64 edits per transaction. An invalid edit cancels the
+whole batch; errors include its zero-based index. Undoing an insertion does not
+reuse its ID, even after saving/reopening, and redo restores the original ID.
+A new edit clears redo. Undo history is **not** persisted. CLI invocations and
+MCP calls each start a new session. Repository-local Rust clients can use
+`AssemblySession` to preserve up to 64 changes across multiple transactions.
+The CLI publishes only to a new file, never overwriting the input or another
+file. Skip both `--edits` and `--out` for inspection alone.
+
+For an agent, call MCP `assembly_edit` with `{"document": <parsed .qcad.json>,
+"edits": [ ... ]}`. Omit `edits` for read-only inspection. The tool returns the
+new `document` object, `assembly` inspection, and per-edit results with IDs.
+Keep the document's original directory if persisting MCP JSON with relative
+STEP references; for a different directory use the file-aware CLI, which
+rebases references. MCP does not accept paths or touch the filesystem and may
+reject snapshots/responses beyond its model size budget. Neither transport
+builds geometry, computes collisions or solves joints; these are rigid
+placement transforms only.
