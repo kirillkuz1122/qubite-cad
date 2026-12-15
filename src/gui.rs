@@ -411,6 +411,147 @@ pub fn remove_autosave(autosave_path: &Path) -> bool {
     }
 }
 
+/// Максимум файлов в списке недавних.
+pub const RECENT_FILES_LIMIT: usize = 10;
+
+/// Путь к списку недавних файлов: `~/.config/qubite-cad/recent.json`
+/// (с учётом `QUBITE_CAD_CONFIG_DIR`/`QC_CONFIG_DIR`/`XDG_CONFIG_HOME`).
+pub fn recent_files_path() -> PathBuf {
+    slicer::config_dir().join("recent.json")
+}
+
+/// Список недавно открытых/сохранённых файлов (до [`RECENT_FILES_LIMIT`],
+/// новые сверху, без дублей). Хранится в JSON `{"version":1,"files":[...]}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentFiles {
+    path: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+impl RecentFiles {
+    /// Загружает список из `path`; отсутствующий или битый файл — пустой
+    /// список. Дубли и лишние записи сверх лимита отбрасываются.
+    pub fn load(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let files = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .map(|value| {
+                let array = value.as_array().cloned().or_else(|| {
+                    value
+                        .get("files")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                });
+                array
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .filter(|text| !text.is_empty())
+                            .map(PathBuf::from)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut unique = Vec::new();
+        for file in files {
+            if !unique.contains(&file) {
+                unique.push(file);
+            }
+            if unique.len() == RECENT_FILES_LIMIT {
+                break;
+            }
+        }
+        Self {
+            path,
+            files: unique,
+        }
+    }
+
+    /// Загружает список из пути по умолчанию [`recent_files_path`].
+    pub fn open_default() -> Self {
+        Self::load(recent_files_path())
+    }
+
+    /// Путь файла списка.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Все сохранённые записи (включая отсутствующие на диске файлы).
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// Только существующие на диске файлы — для показа в меню и на стартовом
+    /// экране.
+    pub fn existing(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|path| path.is_file())
+            .cloned()
+            .collect()
+    }
+
+    /// Добавляет путь в начало списка (дубль переносится наверх, лишние
+    /// записи сверх лимита отбрасываются). Возвращает `true`, если путь
+    /// непустой.
+    pub fn add(&mut self, path: &Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        let normalized = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.files.retain(|entry| entry != &normalized);
+        self.files.insert(0, normalized);
+        self.files.truncate(RECENT_FILES_LIMIT);
+        true
+    }
+
+    /// Атомарно пишет список в JSON.
+    ///
+    /// # Errors
+    /// [`CadError::Io`] — ошибка каталога/записи; [`CadError::Json`] —
+    /// сериализация.
+    pub fn save(&self) -> Result<(), CadError> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|source| CadError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "files": files,
+        }))
+        .map_err(CadError::Json)?;
+        atomic::write_bytes(&self.path, text.as_bytes()).map_err(|source| CadError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+}
+
+/// Добавляет путь в список недавних по умолчанию и сохраняет его.
+///
+/// # Errors
+/// Ошибки записи `recent.json` (см. [`RecentFiles::save`]).
+pub fn recent_files_add(path: &Path) -> Result<(), CadError> {
+    let mut recent = RecentFiles::open_default();
+    recent.add(path);
+    recent.save()
+}
+
+/// Существующие файлы из списка недавних по умолчанию (новые сверху).
+pub fn recent_files_get() -> Vec<PathBuf> {
+    RecentFiles::open_default().existing()
+}
+
 /// Человекочитаемое время автосохранения (UTC): `YYYY-MM-DD HH:MM UTC`.
 fn format_autosave_time(time: SystemTime) -> String {
     let seconds = time
@@ -1950,6 +2091,8 @@ enum PanelAction {
     CheckPrint,
     SetView(ViewPreset),
     OpenExample(&'static str),
+    /// Открыть конкретный файл из списка недавних.
+    OpenRecent(usize),
     /// Открыть мастер отверстий под стандартный крепёж.
     HoleWizardDialog,
     /// Создать отверстие по параметрам мастера.
@@ -2600,6 +2743,43 @@ impl Default for HoleWizard {
     }
 }
 
+/// Решение пользователя в диалоге несохранённых изменений.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsavedDecision {
+    /// Сохранить текущую деталь и выполнить отложенное действие.
+    Save,
+    /// Не сохранять и выполнить отложенное действие.
+    Discard,
+    /// Отменить действие, оставить всё как есть.
+    Cancel,
+}
+
+/// Отложенное действие, которое ждёт решения о несохранённых правках.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingAction {
+    Open(PathBuf),
+    OpenExample(String),
+    NewPart,
+    Close,
+}
+
+impl PendingAction {
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::Open(_) | Self::OpenExample(_) => "открыть",
+            Self::NewPart => "создать",
+            Self::Close => "выйти",
+        }
+    }
+}
+
+/// Запрос действия при наличии несохранённых правок.
+#[derive(Debug, Clone)]
+struct PendingUnsaved {
+    action: PendingAction,
+    label: String,
+}
+
 /// Предложение восстановления из автосохранения (баннер сверху окна).
 #[derive(Debug, Clone)]
 struct PendingRestore {
@@ -2702,6 +2882,18 @@ pub struct QcApp {
     import_path: String,
     /// Состояние окна «Параметры».
     params_editor: ParametersEditor,
+    /// Есть несохранённые правки текущей детали (для индикатора и защиты).
+    unsaved: bool,
+    /// Действие, ждущее подтверждения из-за несохранённых правок.
+    pending_unsaved: Option<PendingUnsaved>,
+    /// Выход подтверждён (после «Сохранить и выйти» / «Не сохранять»).
+    close_approved: bool,
+    /// Команда закрытия окна уже отправлена.
+    close_sent: bool,
+    /// Список недавних файлов.
+    recent: RecentFiles,
+    /// Последний установленный заголовок окна.
+    last_title: String,
 }
 
 impl QcApp {
@@ -2767,6 +2959,12 @@ impl QcApp {
             hole_error: None,
             import_path: "part.step".to_string(),
             params_editor: ParametersEditor::default(),
+            unsaved: false,
+            pending_unsaved: None,
+            close_approved: false,
+            close_sent: false,
+            recent: RecentFiles::open_default(),
+            last_title: String::new(),
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
@@ -2783,17 +2981,211 @@ impl QcApp {
 
     /// Отмечает изменение детали (для автосохранения и dirty-статуса).
     fn mark_changed(&mut self) {
+        self.unsaved = true;
         self.change_seq = self.change_seq.saturating_add(1);
         self.last_change_time = self.now_secs();
     }
 
     /// Сбрасывает базу автосохранения после загрузки/создания детали.
     fn reset_edit_baseline(&mut self) {
+        self.unsaved = false;
         self.change_seq = 0;
         self.autosaved_seq = 0;
         let now = self.now_secs();
         self.last_change_time = now;
         self.last_autosave_time = now;
+    }
+
+    /// Заголовок окна: имя файла и пометка несохранённых правок.
+    pub fn window_title(&self) -> String {
+        if self.part.is_none() {
+            return WINDOW_TITLE.to_string();
+        }
+        let name = self
+            .part_path
+            .as_deref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Без имени");
+        if self.has_unsaved_changes() {
+            format!("Qubite CAD — {name} * (не сохранено)")
+        } else {
+            format!("Qubite CAD — {name}")
+        }
+    }
+
+    /// Есть ли несохранённые правки текущей детали.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.part.is_some() && self.unsaved
+    }
+
+    /// Описание отложенного действия, ждущего подтверждения из-за
+    /// несохранённых правок (`None`, если диалог не показан).
+    pub fn pending_unsaved(&self) -> Option<&str> {
+        self.pending_unsaved
+            .as_ref()
+            .map(|pending| pending.label.as_str())
+    }
+
+    /// Запрос открыть файл: при несохранённых правках действие откладывается
+    /// до [`QcApp::confirm_unsaved`], иначе файл открывается сразу.
+    ///
+    /// # Errors
+    /// Ошибки [`QcApp::load_part`], если открытие выполняется сразу.
+    pub fn request_open(&mut self, path: &Path) -> Result<(), CadError> {
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(
+                PendingAction::Open(path.to_path_buf()),
+                format!("открытие файла «{}»", path.display()),
+            );
+            return Ok(());
+        }
+        self.load_part(path)
+    }
+
+    /// Запрос открыть встроенный пример с той же защитой несохранённого.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`] для неизвестного/отсутствующего
+    /// примера; иначе — ошибки загрузки файла.
+    pub fn request_open_example(&mut self, name: &str) -> Result<(), CadError> {
+        if !EXAMPLE_PARTS.contains(&name) {
+            return self.fail(CadError::InvalidParameter(format!(
+                "неизвестный встроенный пример «{name}»"
+            )));
+        }
+        let Some(path) = example_path(name) else {
+            return self.fail(CadError::InvalidParameter(format!(
+                "пример «{name}» не найден: нет examples/parts/{name}.json"
+            )));
+        };
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(
+                PendingAction::OpenExample(name.to_string()),
+                format!("открытие примера «{name}»"),
+            );
+            return Ok(());
+        }
+        self.load_part(&path)
+    }
+
+    /// Запрос создать новую деталь: при несохранённых правках ждёт решения.
+    ///
+    /// # Errors
+    /// Ошибки [`QcApp::new_part`], если создание выполняется сразу.
+    pub fn request_new_part(&mut self) -> Result<(), CadError> {
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(PendingAction::NewPart, "создание новой детали".to_string());
+            return Ok(());
+        }
+        self.new_part()
+    }
+
+    /// Запрос закрыть окно: при несохранённых правках ставит диалог
+    /// подтверждения, иначе разрешает выход.
+    pub fn request_close(&mut self) {
+        if self.close_approved {
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(PendingAction::Close, "закрытие окна".to_string());
+        } else {
+            self.close_approved = true;
+        }
+    }
+
+    /// Выход подтверждён (можно слать `ViewportCommand::Close`).
+    pub fn close_approved(&self) -> bool {
+        self.close_approved
+    }
+
+    fn set_pending_unsaved(&mut self, action: PendingAction, label: String) {
+        self.pending_unsaved = Some(PendingUnsaved { action, label });
+    }
+
+    /// Принимает решение в диалоге несохранённых изменений и выполняет
+    /// отложенное действие (открытие/пример/новая деталь/закрытие).
+    ///
+    /// При `Save` деталь сохраняется в текущий путь (или `save_path` для
+    /// несохранённой); ошибка сохранения оставляет диалог открытым.
+    ///
+    /// # Errors
+    /// Ошибка сохранения текущей детали или отложенного действия.
+    pub fn confirm_unsaved(&mut self, decision: UnsavedDecision) -> Result<(), CadError> {
+        let Some(pending) = self.pending_unsaved.take() else {
+            return Ok(());
+        };
+        match decision {
+            UnsavedDecision::Cancel => Ok(()),
+            UnsavedDecision::Discard => self.execute_pending(pending.action),
+            UnsavedDecision::Save => {
+                let target = self.part_path.clone().or_else(|| {
+                    let text = self.save_path.trim();
+                    (!text.is_empty()).then(|| PathBuf::from(text))
+                });
+                let Some(target) = target else {
+                    self.pending_unsaved = Some(pending);
+                    return self.fail(CadError::InvalidParameter(
+                        "путь сохранения part.json пуст".to_string(),
+                    ));
+                };
+                match self.save_part(&target) {
+                    Ok(()) => {
+                        self.path_input = target.display().to_string();
+                        self.save_path = target.display().to_string();
+                        self.execute_pending(pending.action)
+                    }
+                    Err(err) => {
+                        self.pending_unsaved = Some(pending);
+                        self.status = Status::Error(err.to_string());
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_pending(&mut self, action: PendingAction) -> Result<(), CadError> {
+        match action {
+            PendingAction::Open(path) => self.load_part(&path),
+            PendingAction::OpenExample(name) => {
+                let Some(path) = example_path(&name) else {
+                    return self.fail(CadError::InvalidParameter(format!(
+                        "пример «{name}» не найден: нет examples/parts/{name}.json"
+                    )));
+                };
+                self.load_part(&path)
+            }
+            PendingAction::NewPart => self.new_part(),
+            PendingAction::Close => {
+                self.close_approved = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Существующие файлы из списка недавних (новые сверху).
+    pub fn recent_files(&self) -> Vec<PathBuf> {
+        self.recent.existing()
+    }
+
+    /// Все записи списка недавних (включая отсутствующие файлы).
+    pub fn recent_files_all(&self) -> &[PathBuf] {
+        self.recent.entries()
+    }
+
+    /// Подменяет путь хранения списка недавних (для тестов/изоляции).
+    pub fn set_recent_path(&mut self, path: PathBuf) {
+        self.recent = RecentFiles::load(path);
+    }
+
+    /// Запоминает путь в списке недавних и сохраняет его (ошибки не ломают
+    /// открытие/сохранение детали).
+    fn remember_recent(&mut self, path: &Path) {
+        if self.recent.add(path) {
+            let _ = self.recent.save();
+        }
     }
 
     /// Заполняет пути экспорта/сохранения по пути `part.json`.
@@ -2863,6 +3255,7 @@ impl QcApp {
         self.set_paths_for(path);
         self.part_path = Some(path.to_path_buf());
         self.check_restore_for(path);
+        self.remember_recent(path);
         Ok(())
     }
 
@@ -3698,11 +4091,13 @@ impl QcApp {
     /// [`CadError::InvalidParameter`], если деталь не загружена;
     /// [`CadError::Json`] — значения не сериализуются;
     /// [`CadError::Io`] — ошибка записи файла.
-    pub fn save_part(&self, path: &Path) -> Result<(), CadError> {
-        let part = self.part.as_ref().ok_or_else(|| {
-            CadError::InvalidParameter("нет загруженной детали — сохранять нечего".to_string())
-        })?;
-        let json = part.to_json()?;
+    pub fn save_part(&mut self, path: &Path) -> Result<(), CadError> {
+        let json = {
+            let part = self.part.as_ref().ok_or_else(|| {
+                CadError::InvalidParameter("нет загруженной детали — сохранять нечего".to_string())
+            })?;
+            part.to_json()?
+        };
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -3718,6 +4113,11 @@ impl QcApp {
         })?;
         // Успешное сохранение делает автосохранение ненужным.
         let _ = remove_autosave(&autosave_path_for(path));
+        self.part_path = Some(path.to_path_buf());
+        self.unsaved = false;
+        self.autosaved_seq = self.change_seq;
+        self.last_autosave_time = self.now_secs();
+        self.remember_recent(path);
         Ok(())
     }
 
@@ -3947,23 +4347,14 @@ impl QcApp {
     }
 
     /// Открывает встроенный пример из `examples/parts/<name>.json`
-    /// (в текущем каталоге или рядом с бинарём).
+    /// (в текущем каталоге или рядом с бинарём). При несохранённых правках
+    /// запрос откладывается до подтверждения (см. [`QcApp::request_open_example`]).
     ///
     /// # Errors
     /// [`CadError::InvalidParameter`], если имя не из [`EXAMPLE_PARTS`] или
     /// файл примера не найден; иначе — ошибки загрузки файла.
     pub fn open_example(&mut self, name: &str) -> Result<(), CadError> {
-        if !EXAMPLE_PARTS.contains(&name) {
-            return self.fail(CadError::InvalidParameter(format!(
-                "неизвестный встроенный пример «{name}»"
-            )));
-        }
-        let Some(path) = example_path(name) else {
-            return self.fail(CadError::InvalidParameter(format!(
-                "пример «{name}» не найден: нет examples/parts/{name}.json"
-            )));
-        };
-        self.load_part(&path)
+        self.request_open_example(name)
     }
 
     /// Обрабатывает файлы, перетащенные в окно: первый `.json` открывается
@@ -3982,7 +4373,7 @@ impl QcApp {
         }
         match json_path {
             Some(path) => {
-                let _ = self.load_part(&path);
+                let _ = self.request_open(&path);
             }
             None => {
                 let shown = paths
@@ -4534,13 +4925,105 @@ impl QcApp {
 
     // ---- UI ----
 
+    /// Синхронизирует заголовок нативного окна с [`QcApp::window_title`].
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = self.window_title();
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+
+    /// Перехватывает запрос закрытия окна при несохранённых правках.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.close_approved {
+            return;
+        }
+        let requested = ctx.input(|input| input.viewport().close_requested());
+        if !requested {
+            return;
+        }
+        if self.pending_unsaved.is_some() || self.has_unsaved_changes() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.pending_unsaved.is_none() {
+                self.request_close();
+            }
+        }
+    }
+
+    /// Отправляет `Close`, когда выход подтверждён, ровно один раз.
+    fn flush_close(&mut self, ctx: &egui::Context) {
+        if self.close_approved && !self.close_sent {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.close_sent = true;
+        }
+    }
+
+    /// Модальное окно подтверждения несохранённых изменений.
+    fn unsaved_dialog_ui(&mut self, ctx: &egui::Context) -> Option<UnsavedDecision> {
+        let pending = self.pending_unsaved.as_ref()?;
+        let label = pending.label.clone();
+        let verb = pending.action.verb();
+        let part_name = self
+            .part
+            .as_ref()
+            .map(|part| part.name.clone())
+            .unwrap_or_else(|| "Деталь".to_string());
+        let mut decision = None;
+        egui::Window::new("Несохранённые изменения")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.label(format!("Деталь «{part_name}» изменена."));
+                ui.label(format!("Сохранить изменения перед действием «{label}»?"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(format!("Сохранить и {verb}")).clicked() {
+                        decision = Some(UnsavedDecision::Save);
+                    }
+                    if ui.button("Не сохранять").clicked() {
+                        decision = Some(UnsavedDecision::Discard);
+                    }
+                    if ui.button("Отмена").clicked() {
+                        decision = Some(UnsavedDecision::Cancel);
+                    }
+                });
+            });
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            decision = Some(UnsavedDecision::Cancel);
+        }
+        decision
+    }
+
     /// Строит всё окно: меню, тулбар, статус-бар, панель слева, вьюпорт или
     /// стартовый экран по центру и диалоговые окна.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let mut action = PanelAction::None;
+        self.sync_window_title(ui.ctx());
+        self.handle_close_request(ui.ctx());
         self.poll_slice();
-        self.poll_palette_open(ui.ctx());
         self.poll_autosave();
+
+        // Пока не принято решение о несохранённых правках, показываем только
+        // диалог: остальные действия не выполняются.
+        if self.pending_unsaved.is_some() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.weak("Ожидает подтверждения несохранённых изменений…");
+                });
+            });
+            if let Some(decision) = self.unsaved_dialog_ui(ui.ctx()) {
+                let _ = self.confirm_unsaved(decision);
+            }
+            if self.pending_unsaved.is_some() {
+                ui.ctx().request_repaint();
+            }
+            self.flush_close(ui.ctx());
+            return;
+        }
+        self.poll_palette_open(ui.ctx());
         if self.part.is_some() && self.change_seq != self.autosaved_seq {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -4666,6 +5149,10 @@ impl QcApp {
         // Действия выполняются после отрисовки, чтобы не держать заём на self
         // внутри виджетов. Статус нового действия виден со следующего кадра.
         self.run_action(action, ui.ctx());
+        if self.pending_unsaved.is_some() {
+            ui.ctx().request_repaint();
+        }
+        self.flush_close(ui.ctx());
         if self.slice_rx.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -4690,6 +5177,32 @@ impl QcApp {
                     action = PanelAction::OpenDialog;
                     ui.close();
                 }
+                if ui.button("Новая деталь").clicked() {
+                    action = PanelAction::NewPart;
+                    ui.close();
+                }
+                ui.menu_button("Недавние", |ui| {
+                    ui.set_min_width(320.0);
+                    let recent = self.recent.existing();
+                    if recent.is_empty() {
+                        ui.weak("Нет недавних файлов");
+                    }
+                    for (index, path) in recent.iter().enumerate() {
+                        let label = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .map(|name| name.to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if ui
+                            .button(label)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            action = PanelAction::OpenRecent(index);
+                            ui.close();
+                        }
+                    }
+                });
                 if ui
                     .add_enabled(has_part, egui::Button::new("Сохранить  Ctrl+S"))
                     .clicked()
@@ -5056,6 +5569,9 @@ impl QcApp {
                         egui::RichText::new(format!("{} · фич {}", part.name, part.features.len()))
                             .strong(),
                     );
+                    if self.has_unsaved_changes() {
+                        ui.colored_label(egui::Color32::from_rgb(255, 190, 70), "* (не сохранено)");
+                    }
                 }
                 None => {
                     ui.weak("Деталь не загружена");
@@ -5176,6 +5692,22 @@ impl QcApp {
                         ui.end_row();
                     }
                 });
+            let recent = self.recent.existing();
+            if !recent.is_empty() {
+                ui.add_space(16.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Недавние файлы").strong());
+                ui.add_space(6.0);
+                for (index, path) in recent.iter().enumerate() {
+                    let label = path.display().to_string();
+                    if ui
+                        .add_sized([360.0, 28.0], egui::Button::new(label))
+                        .clicked()
+                    {
+                        action = PanelAction::OpenRecent(index);
+                    }
+                }
+            }
         });
         action
     }
@@ -5779,7 +6311,7 @@ impl QcApp {
             PanelAction::None => {}
             PanelAction::Load => {
                 let path = PathBuf::from(self.path_input.trim());
-                let _ = self.load_part(&path);
+                let _ = self.request_open(&path);
             }
             PanelAction::Save => {
                 let path = PathBuf::from(self.save_path.trim());
@@ -5908,7 +6440,7 @@ impl QcApp {
                 let _ = self.delete_selected_feature();
             }
             PanelAction::NewPart => {
-                let _ = self.new_part();
+                let _ = self.request_new_part();
             }
             PanelAction::OpenDialog => self.dialog = Dialog::Open,
             PanelAction::SaveAsDialog => self.dialog = Dialog::SaveAs,
@@ -5921,6 +6453,12 @@ impl QcApp {
             PanelAction::SetView(view) => self.set_view(view),
             PanelAction::OpenExample(name) => {
                 let _ = self.open_example(name);
+            }
+            PanelAction::OpenRecent(index) => {
+                let path = self.recent.existing().get(index).cloned();
+                if let Some(path) = path {
+                    let _ = self.request_open(&path);
+                }
             }
             PanelAction::HoleWizardDialog => {
                 self.hole_error = None;
@@ -5982,7 +6520,12 @@ impl QcApp {
             PanelAction::RestoreAutosave => self.restore_pending_autosave(),
             PanelAction::DiscardAutosave => self.discard_pending_autosave(),
             PanelAction::Quit => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if self.has_unsaved_changes() {
+                    self.request_close();
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.close_sent = true;
+                }
             }
         }
     }

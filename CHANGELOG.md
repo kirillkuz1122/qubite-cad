@@ -3,6 +3,11 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+### Added
+- **GUI: защита несохранённого и недавние файлы:** в заголовке окна и статус-баре индикатор `* (не сохранено)`; при закрытии окна, открытии файла/примера или создании новой детали с несохранёнными правками — диалог «Сохранить и …» / «Не сохранять» / «Отмена» (`QcApp::request_open`, `request_new_part`, `request_close`, `confirm_unsaved`, `UnsavedDecision`); список недавних файлов до 10 в `~/.config/qubite-cad/recent.json` (`RecentFiles`, `recent_files_add/get`) с фильтром отсутствующих в меню «Файл → Недавние» и на стартовом экране; тесты в `tests/gui.rs`, `docs/USAGE.md` §1.5.
+
 ## [0.12.0] — 2026-12-15
 
 ### Added

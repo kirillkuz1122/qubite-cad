@@ -9,11 +9,11 @@ use std::time::{Duration, SystemTime};
 
 use qubite_cad::expr::ParamValue;
 use qubite_cad::gui::{
-    AUTOSAVE_INTERVAL_SECS, EXAMPLE_PARTS, PALETTE_COMMANDS, PaletteCommand, QcApp, Shortcut,
-    SketchEditor, SketchEntity, SketchTool, SnapKind, Status, UNDO_LIMIT, ViewPreset,
-    autosave_cache_dir, autosave_path_for, bolt_hole_feature, clip_triangles_by_z,
-    default_section_z, load_autosave, needs_autosave, palette_filter, resolve_shortcut,
-    should_restore, write_autosave,
+    AUTOSAVE_INTERVAL_SECS, EXAMPLE_PARTS, PALETTE_COMMANDS, PaletteCommand, QcApp,
+    RECENT_FILES_LIMIT, RecentFiles, Shortcut, SketchEditor, SketchEntity, SketchTool, SnapKind,
+    Status, UNDO_LIMIT, UnsavedDecision, ViewPreset, autosave_cache_dir, autosave_path_for,
+    bolt_hole_feature, clip_triangles_by_z, default_section_z, load_autosave, needs_autosave,
+    palette_filter, resolve_shortcut, should_restore, write_autosave,
 };
 use qubite_cad::part::{FeatureKind, Mode, Part, Profile};
 
@@ -1787,4 +1787,274 @@ fn gui_params_and_expression_ui_pass_does_not_panic() {
     app.select_feature(Some(0))
         .expect("ошибка ввода не ломает выбор");
     app.ui_pass();
+}
+
+// ==================== Защита несохранённого и недавние файлы ====================
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[test]
+fn window_title_marks_unsaved_and_clears_after_save() {
+    let dir = scratch_dir("title");
+    let path = dir.join("cube.json");
+    std::fs::write(&path, CUBE_JSON).expect("записать cube.json");
+    let mut app = QcApp::new(None);
+    app.set_recent_path(dir.join("recent.json"));
+    app.load_part(&path).expect("куб загружается");
+
+    let clean = app.window_title();
+    assert!(clean.contains("cube.json"), "{clean}");
+    assert!(!clean.contains('*'), "{clean}");
+    assert!(!clean.contains("не сохранено"), "{clean}");
+    assert!(!app.has_unsaved_changes());
+
+    app.set_feature_param(0, "size_x", 12.0)
+        .expect("правка размера");
+    assert!(app.has_unsaved_changes());
+    let dirty = app.window_title();
+    assert!(dirty.contains("cube.json"), "{dirty}");
+    assert!(dirty.contains('*'), "{dirty}");
+    assert!(dirty.contains("не сохранено"), "{dirty}");
+
+    app.save_part(&path).expect("сохранение");
+    assert!(!app.has_unsaved_changes());
+    let saved = app.window_title();
+    assert!(saved.contains("cube.json"), "{saved}");
+    assert!(!saved.contains('*'), "{saved}");
+    assert!(!saved.contains("не сохранено"), "{saved}");
+
+    // Новая деталь без файла: имя «Без имени» и звёздочка до сохранения.
+    let mut fresh = QcApp::new(None);
+    fresh.request_new_part().expect("новая деталь");
+    assert!(fresh.has_unsaved_changes());
+    let untitled = fresh.window_title();
+    assert!(untitled.contains("Без имени"), "{untitled}");
+    assert!(untitled.contains('*'), "{untitled}");
+}
+
+#[test]
+fn request_open_cancel_keeps_part_and_discard_switches() {
+    let dir = scratch_dir("pending-open");
+    let a = dir.join("a.json");
+    let b = dir.join("b.json");
+    std::fs::write(&a, CUBE_JSON).expect("записать a.json");
+    std::fs::write(&b, CYLINDER_JSON).expect("записать b.json");
+    let mut app = QcApp::new(None);
+    app.set_recent_path(dir.join("recent.json"));
+    app.load_part(&a).expect("a загружается");
+    app.set_feature_param(0, "size_x", 12.0).expect("правка a");
+    assert!(app.has_unsaved_changes());
+
+    app.request_open(&b).expect("запрос открытия b");
+    let pending = app.pending_unsaved().expect("диалог подтверждения");
+    assert!(pending.contains("b.json"), "{pending}");
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("куб"));
+    assert!(app.has_unsaved_changes());
+
+    app.confirm_unsaved(UnsavedDecision::Cancel)
+        .expect("отмена");
+    assert!(app.pending_unsaved().is_none());
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("куб"));
+    assert!(app.has_unsaved_changes());
+    assert!(app.window_title().contains('*'));
+
+    app.request_open(&b).expect("повторный запрос b");
+    assert!(app.pending_unsaved().is_some());
+    app.confirm_unsaved(UnsavedDecision::Discard)
+        .expect("не сохранять");
+    assert!(app.pending_unsaved().is_none());
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("цилиндр"));
+    assert!(!app.has_unsaved_changes());
+    assert!(!app.window_title().contains('*'));
+    assert_eq!(app.recent_files().first(), Some(&canonical(&b)));
+}
+
+#[test]
+fn request_open_save_writes_current_and_switches() {
+    let dir = scratch_dir("pending-save");
+    let a = dir.join("a.json");
+    let b = dir.join("b.json");
+    std::fs::write(&a, CUBE_JSON).expect("записать a.json");
+    std::fs::write(&b, CYLINDER_JSON).expect("записать b.json");
+    let recent_path = dir.join("recent.json");
+    let mut app = QcApp::new(None);
+    app.set_recent_path(recent_path.clone());
+    app.load_part(&a).expect("a загружается");
+    app.set_feature_param(0, "size_z", 30.0).expect("правка a");
+
+    app.request_open(&b).expect("запрос открытия b");
+    assert!(app.pending_unsaved().is_some());
+    app.confirm_unsaved(UnsavedDecision::Save)
+        .expect("сохранить и открыть");
+    assert!(app.pending_unsaved().is_none());
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("цилиндр"));
+    assert!(!app.has_unsaved_changes());
+
+    let saved = Part::from_file(&a).expect("a.json читается");
+    match &saved.features[0].kind {
+        FeatureKind::Box { size, .. } => {
+            assert!((size[2] - 30.0).abs() < 1e-12, "{size:?}");
+        }
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+    let recent = RecentFiles::load(recent_path);
+    assert_eq!(recent.entries().first(), Some(&canonical(&b)));
+    assert!(recent.entries().contains(&canonical(&a)));
+}
+
+#[test]
+fn unsaved_confirmation_guards_new_example_and_close() {
+    let dir = scratch_dir("pending-guards");
+    let a = dir.join("a.json");
+    std::fs::write(&a, CUBE_JSON).expect("записать a.json");
+    let mut app = QcApp::new(None);
+    app.set_recent_path(dir.join("recent.json"));
+    app.load_part(&a).expect("a загружается");
+    app.set_feature_param(0, "size_x", 15.0).expect("правка a");
+
+    app.request_new_part().expect("запрос новой детали");
+    assert!(app.pending_unsaved().is_some());
+    app.confirm_unsaved(UnsavedDecision::Cancel)
+        .expect("отмена");
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("куб"));
+    assert!(app.has_unsaved_changes());
+
+    app.open_example("cube").expect("запрос примера");
+    let pending = app.pending_unsaved().expect("подтверждение примера");
+    assert!(pending.contains("примера"), "{pending}");
+    app.confirm_unsaved(UnsavedDecision::Cancel)
+        .expect("отмена примера");
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("куб"));
+
+    app.request_new_part().expect("снова новая деталь");
+    app.confirm_unsaved(UnsavedDecision::Discard)
+        .expect("не сохранять");
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("Деталь"));
+    assert!(app.has_unsaved_changes(), "новая деталь ещё не сохранена");
+
+    app.request_close();
+    let pending = app.pending_unsaved().expect("подтверждение выхода");
+    assert!(pending.contains("закрытие"), "{pending}");
+    assert!(!app.close_approved());
+    app.confirm_unsaved(UnsavedDecision::Cancel)
+        .expect("отмена выхода");
+    assert!(!app.close_approved());
+    assert!(app.part().is_some());
+
+    app.request_close();
+    app.confirm_unsaved(UnsavedDecision::Discard)
+        .expect("не сохранять и выйти");
+    assert!(app.pending_unsaved().is_none());
+    assert!(app.close_approved());
+
+    let mut clean = QcApp::new(None);
+    clean.request_close();
+    assert!(clean.close_approved(), "без правок выход не спрашивает");
+}
+
+#[test]
+fn ui_pass_with_pending_draws_dialog_without_side_effects() {
+    let dir = scratch_dir("pending-ui");
+    let a = dir.join("a.json");
+    let b = dir.join("b.json");
+    std::fs::write(&a, CUBE_JSON).expect("записать a.json");
+    std::fs::write(&b, CYLINDER_JSON).expect("записать b.json");
+    let mut app = QcApp::new(None);
+    app.set_recent_path(dir.join("recent.json"));
+    app.load_part(&a).expect("a загружается");
+    app.set_feature_param(0, "size_x", 14.0).expect("правка a");
+    app.request_open(&b).expect("запрос открытия b");
+    assert!(app.pending_unsaved().is_some());
+
+    app.ui_pass();
+    assert!(app.pending_unsaved().is_some(), "диалог ждёт решения");
+    assert_eq!(app.part().map(|part| part.name.as_str()), Some("куб"));
+
+    app.confirm_unsaved(UnsavedDecision::Cancel)
+        .expect("отмена");
+    app.ui_pass();
+    assert!(app.pending_unsaved().is_none());
+}
+
+#[test]
+fn recent_files_limit_dedupe_save_load_and_missing_filter() {
+    let dir = scratch_dir("recent-files");
+    let config_dir = dir.join("config");
+    let recent_path = config_dir.join("recent.json");
+    let mut files = Vec::new();
+    for index in 0..12 {
+        let path = dir.join(format!("part-{index:02}.json"));
+        std::fs::write(&path, CUBE_JSON).expect("записать файл");
+        files.push(path);
+    }
+
+    let mut recent = RecentFiles::load(&recent_path);
+    assert!(recent.entries().is_empty(), "файла ещё нет");
+    assert!(!recent.add(Path::new("")), "пустой путь не добавляется");
+    for file in &files {
+        assert!(recent.add(file));
+    }
+    assert_eq!(recent.entries().len(), RECENT_FILES_LIMIT);
+    assert_eq!(recent.entries().first(), Some(&canonical(&files[11])));
+    assert_eq!(recent.entries().last(), Some(&canonical(&files[2])));
+
+    // Дубль переносится наверх и не увеличивает список.
+    assert!(recent.add(&files[5]));
+    assert_eq!(recent.entries().len(), RECENT_FILES_LIMIT);
+    assert_eq!(recent.entries().first(), Some(&canonical(&files[5])));
+    assert_eq!(
+        recent
+            .entries()
+            .iter()
+            .filter(|entry| **entry == canonical(&files[5]))
+            .count(),
+        1
+    );
+
+    recent.save().expect("recent.json записан");
+    let names: Vec<String> = std::fs::read_dir(&config_dir)
+        .expect("read_dir")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["recent.json".to_string()],
+        "атомарная запись не оставляет временных файлов"
+    );
+    let reloaded = RecentFiles::load(&recent_path);
+    assert_eq!(reloaded.entries(), recent.entries());
+
+    // Отсутствующие файлы отфильтровываются для показа.
+    std::fs::remove_file(&files[5]).expect("удалить файл");
+    let existing = recent.existing();
+    assert_eq!(existing.len(), RECENT_FILES_LIMIT - 1);
+    assert!(!existing.contains(&canonical(&files[5])));
+    assert!(
+        recent.entries().contains(&canonical(&files[5])),
+        "все записи списка сохраняются"
+    );
+}
+
+#[test]
+fn app_recent_files_remember_open_and_save_and_filter_missing() {
+    let dir = scratch_dir("app-recent");
+    let a = dir.join("a.json");
+    let b = dir.join("b.json");
+    std::fs::write(&a, CUBE_JSON).expect("записать a.json");
+    let recent_path = dir.join("recent.json");
+    let mut app = QcApp::new(None);
+    app.set_recent_path(recent_path.clone());
+    app.load_part(&a).expect("a загружается");
+    assert_eq!(app.recent_files(), vec![canonical(&a)]);
+
+    app.save_part(&b).expect("сохранение как b.json");
+    let expected = vec![canonical(&b), canonical(&a)];
+    assert_eq!(app.recent_files(), expected);
+    assert_eq!(RecentFiles::load(&recent_path).entries(), expected);
+
+    std::fs::remove_file(&a).expect("удалить a.json");
+    assert_eq!(app.recent_files(), vec![canonical(&b)]);
+    assert_eq!(app.recent_files_all(), expected.as_slice());
 }
