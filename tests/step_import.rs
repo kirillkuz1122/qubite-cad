@@ -367,3 +367,92 @@ fn qc_import_refuses_different_step_overwrite_and_allows_identical() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rebase_preserves_relative_step_after_changing_expression_parameters() {
+    use qubite_cad::part::ParamValue;
+    let root = temp_dir("rebase-expression");
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let step = cube_step(&source, "plate.step");
+    let input = source.join("part.json");
+    let feature = serde_json::json!({
+        "id": 11, "type": "step", "path": "plate.step", "scale": "ratio"
+    });
+    let text = serde_json::json!({
+        "schema_version": 2, "name": "Assembly fixture", "units": "mm",
+        "parameters": {"ratio": 1},
+        "features": [feature]
+    })
+    .to_string();
+    fs::write(&input, &text).unwrap();
+    let original = Part::from_file(&input).unwrap();
+    let original_volume = original.evaluate().unwrap().volume();
+    let target = root.join("folder-that-does-not-exist").join("models");
+    let mut relocated = original.clone();
+    relocated.rebase_step_paths(&target);
+    fs::create_dir_all(&target).unwrap();
+    relocated
+        .set_parameters(std::collections::BTreeMap::from([(
+            "ratio".into(),
+            ParamValue::Number(2.0),
+        )]))
+        .unwrap();
+    let out = target.join("part.json");
+    fs::write(&out, relocated.to_json().unwrap()).unwrap();
+    let restored = Part::from_file(&out).unwrap();
+    assert!((restored.evaluate().unwrap().volume() - original_volume * 8.0).abs() <= 1e-6);
+    let value = restored.to_value().unwrap();
+    assert_eq!(value["features"][0]["scale"], "ratio");
+    let resolved = target.join(value["features"][0]["path"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(resolved).unwrap(),
+        fs::canonicalize(step).unwrap()
+    );
+    assert_eq!(
+        original.to_value().unwrap()["features"][0]["path"],
+        "plate.step"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rebase_does_not_flatten_a_parent_after_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("rebase-symlink");
+    let source = root.join("source");
+    let supplier = root.join("supplier");
+    let destination = root.join("storage").join("deep");
+    for dir in [&source, &supplier.join("subdir"), &destination] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let body = cube_step(&supplier, "body.step");
+    // A different local part with the same basename proves a wrong path
+    // can't pass simply because either path happened to exist.
+    qubite_cad::io::export_step(
+        &Solid::cube(DVec3::ZERO, DVec3::splat(1.0)),
+        &source.join("body.step"),
+    )
+    .unwrap();
+    symlink(supplier.join("subdir"), source.join("linked")).unwrap();
+    let alias = root.join("shortcut");
+    symlink(&destination, &alias).unwrap();
+    let input = source.join("part.json");
+    fs::write(
+        &input,
+        part_json(vec![step_feature("linked/../body.step", "add")]),
+    )
+    .unwrap();
+    let mut part = Part::from_file(&input).unwrap();
+    let expected = part.evaluate().unwrap().volume();
+    let dest = alias.join("not-created");
+    part.rebase_step_paths(&dest);
+    fs::create_dir_all(&dest).unwrap();
+    let value = part.to_value().unwrap();
+    let path = dest.join(value["features"][0]["path"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(path).unwrap(),
+        fs::canonicalize(body).unwrap()
+    );
+    assert!((part.evaluate().unwrap().volume() - expected).abs() <= 1e-6);
+}

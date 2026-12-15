@@ -147,7 +147,7 @@ impl Document {
                 Some(base) => base.clone(),
                 None => std::env::current_dir().map_err(|e| io(Path::new("."), e))?,
             };
-            rebase(&mut part, &dst);
+            part.rebase_step_paths(&dst);
         }
         part.base_dir = None;
         Ok(part)
@@ -177,7 +177,7 @@ impl Document {
                         part.base_dir =
                             Some(std::env::current_dir().map_err(|e| io(Path::new("."), e))?);
                     }
-                    rebase(part, &target_base);
+                    part.rebase_step_paths(&target_base);
                 }
             }
         }
@@ -216,20 +216,6 @@ fn has_relative_step(part: &Part) -> bool {
             FeatureKind::Step { path, .. } if Path::new(path).is_relative()
         )
     })
-}
-
-fn rebase(part: &mut Part, directory: &Path) {
-    part.rebase_step_paths(directory);
-    // Expression source objects also contain literal fields. Updating path
-    // there prevents a later parameter edit from reverting the rebase.
-    for feature in &part.features {
-        if let FeatureKind::Step { path, .. } = &feature.kind
-            && let Some(source) = part.expression_sources.get_mut(&feature.id)
-            && let Some(obj) = source.as_object_mut()
-        {
-            obj.insert("path".into(), Value::String(path.clone()));
-        }
-    }
 }
 
 pub(super) mod part_json {
