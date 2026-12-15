@@ -400,6 +400,7 @@ fn wild_feature(rng: &mut Rng) -> Value {
         "chamfer_edges",
         "linear_pattern",
         "mirror",
+        "circular_pattern",
         "unknown_type",
         "box",
         "cylinder",
@@ -531,6 +532,20 @@ fn wild_feature(rng: &mut Rng) -> Value {
             obj.insert("dx".to_string(), wild_num(rng));
             obj.insert("dy".to_string(), wild_num(rng));
             obj.insert("dz".to_string(), wild_num(rng));
+            if !rng.chance(4) {
+                let count = wild_u32(rng);
+                obj.insert("count".to_string(), count);
+            }
+        }
+        "circular_pattern" => {
+            let of = wild_index(rng);
+            obj.insert("of".to_string(), of);
+            obj.insert(
+                "axis".to_string(),
+                json!(*rng.pick(&["x", "y", "z", "bogus"])),
+            );
+            obj.insert("angle_deg".to_string(), wild_num(rng));
+            obj.insert("at".to_string(), wild_arr3(rng));
             if !rng.chance(4) {
                 let count = wild_u32(rng);
                 obj.insert("count".to_string(), count);
@@ -759,6 +774,7 @@ fn bounded_feature(rng: &mut Rng, index: usize) -> Value {
         "chamfer_edges",
         "linear_pattern",
         "mirror",
+        "circular_pattern",
     ];
     let type_name = if index == 0 {
         *rng.pick(FIRST_TYPES)
@@ -784,6 +800,7 @@ fn bounded_feature(rng: &mut Rng, index: usize) -> Value {
             | "chamfer_edges"
             | "linear_pattern"
             | "mirror"
+            | "circular_pattern"
     );
     if has_mode {
         let mode = if index == 0 {
@@ -937,6 +954,28 @@ fn bounded_feature(rng: &mut Rng, index: usize) -> Value {
             obj.insert("dy".to_string(), json!(dy));
             obj.insert("dz".to_string(), json!(dz));
             obj.insert("count".to_string(), count);
+        }
+        "circular_pattern" => {
+            let of = match rng.below(12) {
+                0 if index > 0 => index,
+                1 if index > 0 => index + rng.below(4) + 1,
+                2 if index > 1 => rng.below(index),
+                _ => index.saturating_sub(1),
+            };
+            let count = match rng.below(10) {
+                0 => json!(0u32),
+                1 => json!(1u32),
+                2 | 3 => json!(4_000_000_000u64),
+                4 => json!(4u32),
+                _ => json!((2 + rng.below(2)) as u32),
+            };
+            let angle = *rng.pick(&[0.0, 420.0, 90.0, 180.0, 360.0]);
+            let at = bounded_at(rng);
+            obj.insert("of".to_string(), json!(of));
+            obj.insert("count".to_string(), count);
+            obj.insert("axis".to_string(), json!(*rng.pick(&["x", "y", "z"])));
+            obj.insert("angle_deg".to_string(), json!(angle));
+            obj.insert("at".to_string(), at);
         }
         "mirror" => {
             let of = match rng.below(12) {
@@ -1124,6 +1163,16 @@ fn is_eval_safe(part: &Part) -> bool {
             dx, dy, dz, count, ..
         } => {
             [dx, dy, dz].iter().all(|&&v| finite_in(v, -1000.0, 1000.0))
+                && (*count == 0 || *count <= 4 || *count > MAX_PATTERN_COUNT)
+        }
+        FeatureKind::CircularPattern {
+            count,
+            at,
+            angle_deg,
+            ..
+        } => {
+            at_safe(*at)
+                && finite_in(*angle_deg, 0.0, 361.0)
                 && (*count == 0 || *count <= 4 || *count > MAX_PATTERN_COUNT)
         }
         FeatureKind::Mirror { plane, offset, .. } => {
@@ -1423,8 +1472,8 @@ fn examples_roundtrip_preserves_volume() {
     assert!(!files.is_empty(), "в examples/parts нет JSON-примеров");
     assert_eq!(
         files.len(),
-        16,
-        "ожидаются все 16 примеров из examples/parts"
+        17,
+        "ожидаются все 17 примеров из examples/parts"
     );
 
     for path in files {

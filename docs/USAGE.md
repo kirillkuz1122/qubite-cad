@@ -782,7 +782,7 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 | Поле | Тип | Обяз. | По умолчанию | Смысл |
 |---|---|---|---|---|
 | `id` | int > 0 | v2: да | `index + 1` для v1 | стабильный идентификатор записи истории, уникален |
-| `type` | см. §4.3–4.6 (25 типов) | да | — | примитив, операция над телом или импорт |
+| `type` | см. §4.3–4.6 (26 типов) | да | — | примитив, операция над телом или импорт |
 | `mode` | `add`/`cut`/`intersect` | нет | `"add"` | как соединить с телом (у операций над телом поля нет) |
 | `name` | string | нет | — | подпись фичи; попадает в сообщения об ошибках и таймлайн |
 | `enabled` | bool | нет | `true` | `false` — фича подавлена (не строится и не проверяется) |
@@ -805,6 +805,7 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 | `chamfer_all` | `distance > 0` | фаска со всех рёбер текущего тела; без `mode` |
 | `fillet_edges` / `chamfer_edges` | `radius` / `distance`, `edges` (`indices`, `at`+`tol` или `dir`+`tol`) | скругление/фаска выбранных рёбер |
 | `linear_pattern` | `of` (0-based индекс фичи), `dx`, `dy`, `dz`, `count` | линейный массив того же инструмента |
+| `circular_pattern` | `of`, `count` (2…1000), `axis` (`x`/`y`/`z`), `at`, `angle_deg` (0…360] | круговой массив инструмента фичи `of` вокруг оси `axis` через `at` |
 | `mirror` | `of`, `plane` (`yz`/`xz`/`xy`), `offset` | зеркальная копия инструмента фичи `of` |
 
 `segments` — необязательное целое ≥ 3, **проверяется и игнорируется** (см. §7). В примерах он не
@@ -812,7 +813,8 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 
 Полный список типов: `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `revolve`,
 `loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`, `hole`, `shell`,
-`fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`, `mirror` (25 типов).
+`fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`, `circular_pattern`,
+`mirror` (26 типов).
 `loft`/`sweep`/`coil`/`thread` описаны в §4.5, `scale`/`split`/`offset` и `text`/`rib` — в §4.6;
 `text`, `rib`, `thread` через `qc feature add` задаются `--feature-json` (см. `qc feature add --help`).
 Неизвестный `type` — ошибка разбора JSON; неизвестные поля объектов `serde` игнорирует.
@@ -861,6 +863,19 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 ```json
 { "type": "coil", "mode": "add", "radius": 10, "wire_radius": 1.0, "pitch": 3.0,
   "turns": 6.0, "at": [0, 0, 0], "axis": "z", "handedness": "right" }
+```
+
+**`circular_pattern`** — круговой массив: инструмент фичи `of` (примитив или `hole`, 0-based
+индекс предыдущей фичи; режим берётся у неё же) копируется поворотом вокруг оси `axis`
+(`x`/`y`/`z`, по умолчанию `z`) через центр вращения `at` (`[0, 0, 0]` по умолчанию) на
+`k * шаг` для `k = 1..count − 1`. `count` — общее число вхождений вместе с исходным
+(`2…1000`). `angle_deg` — полный угол распределения `(0, 360]` (по умолчанию 360): при 360°
+шаг = `360 / count` (равномерно по кругу), при меньшем угле шаг = `angle_deg / (count − 1)`
+(последняя копия на полном угле). Поворот — против часовой стрелки при взгляде с конца оси.
+`at` (центр вращения) не путать с `at` исходной фичи `of` — он остаётся у исходного инструмента.
+
+```json
+{ "type": "circular_pattern", "of": 2, "count": 6, "axis": "z", "at": [0, 0, 0], "angle_deg": 360 }
 ```
 
 ### 4.6 Операции над телом, резьба, текст и ребро
@@ -1190,8 +1205,8 @@ z от −1.90 до 19.90 вместо ±11 и −1…19).
   `fixed_point`). `plate` в `loft`/`sweep` не поддержан. Направление —
   [`docs/research/sketch-design.md`](research/sketch-design.md).
 - `scale` только равномерный (неравномерных `factors` нет); `split` только плоскостью и с сохранением
-  одной стороны (`keep`: `positive`/`negative`); `offset` смещает все грани сразу. `linear_pattern` и
-  `mirror` повторяют инструмент предыдущей фичи `of`. См. §4.6.
+  одной стороны (`keep`: `positive`/`negative`); `offset` смещает все грани сразу. `linear_pattern`,
+  `circular_pattern` и `mirror` повторяют инструмент предыдущей фичи `of`. См. §4.6.
 - Результат каждой булевой операции должен быть **одним связным телом**. Разность, разрезающая деталь
   на две части, и объединение непересекающихся тел возвращают ошибку, а не два тела.
 
@@ -1220,9 +1235,9 @@ z от −1.90 до 19.90 вместо ±11 и −1…19).
    тело (без записи файлов); `--strict` считает предупреждения (пустое имя, маркер `rollback`)
    ошибками, `--json` даёт машинный отчёт `{ok, verdict, problems}`.
 5. **История и массивы.** Одна деталь — один `part.json`; вместо ручного копирования фич есть
-   `linear_pattern` и `mirror` (повторяют инструмент предыдущей фичи `of`).
+   `linear_pattern`, `circular_pattern` и `mirror` (повторяют инструмент предыдущей фичи `of`).
 6. **Первая фича — `add`** (и не операция над телом: `fillet_all`/`chamfer_all`/`shell`/`scale`/
-   `split`/`offset`/`linear_pattern`/`mirror` не могут быть первой), иначе `E010`.
+   `split`/`offset`/`linear_pattern`/`circular_pattern`/`mirror` не могут быть первой), иначе `E010`.
 
 ### 8.1 Быстрая проверка без `qc`
 

@@ -204,7 +204,7 @@ fn mcp_tools_table_matches_tool_names() {
 fn mcp_feature_types_match_feature_kind() {
     let expected = feature_kind_names();
     let (documented, declared) = mcp_feature_types();
-    assert_eq!(expected.len(), 25, "FeatureKind: {expected:?}");
+    assert_eq!(expected.len(), 26, "FeatureKind: {expected:?}");
     assert_eq!(
         documented.len(),
         expected.len(),

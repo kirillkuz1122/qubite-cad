@@ -71,7 +71,7 @@ mcp_servers:
 Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`,
 `revolve`, `loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`,
 `hole`, `shell`, `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`,
-`mirror` (25 типов).
+`circular_pattern`, `mirror` (26 типов).
 Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`),
 `coil` (`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) и `thread`
 (`kind: external|internal`, `standard` или `diameter`+`pitch`, `length`, `at?`, `axis?`,

@@ -1441,6 +1441,98 @@ fn mcp_error_on_last_feature_reports_feature_index() {
 }
 
 #[test]
+fn mcp_circular_pattern_scenario_and_validation() {
+    let root = scratch_dir("circular");
+    let mut client = Client::spawn(&root);
+    let created = client.call("new_part", json!({ "name": "circular" }));
+    assert_eq!(created["isError"], false, "new_part: {created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    for feature in [
+        json!({ "type": "box", "size": [100, 100, 10], "at": [0, 0, 0], "mode": "add" }),
+        json!({ "type": "hole", "radius": 2, "at": [20, 0, 0] }),
+    ] {
+        let added = client.call(
+            "add_feature",
+            json!({ "part_id": part_id, "feature": feature, "check": true }),
+        );
+        assert_eq!(added["isError"], false, "add {feature}: {added}");
+    }
+
+    let pattern = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": {
+                "type": "circular_pattern", "of": 1, "count": 4,
+                "axis": "z", "at": [0, 0, 0], "angle_deg": 360
+            },
+            "check": true
+        }),
+    );
+    assert_eq!(pattern["isError"], false, "circular_pattern: {pattern}");
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(listed["isError"], false, "list_features: {listed}");
+    assert_eq!(
+        feature_types(&listed),
+        vec![
+            "box".to_string(),
+            "hole".to_string(),
+            "circular_pattern".to_string()
+        ]
+    );
+
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(evaluated["isError"], false, "evaluate: {evaluated}");
+    let volume = structured(&evaluated)["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume_mm3");
+    let expected = 100_000.0 - 4.0 * std::f64::consts::PI * 4.0 * 10.0;
+    assert!(
+        (volume - expected).abs() <= expected * 1e-5,
+        "объём {volume} != {expected}"
+    );
+
+    // Валидация MCP: count < 2, угол вне (0, 360], плохая ось.
+    let bad_cases = [
+        (
+            json!({ "type": "circular_pattern", "of": 1, "count": 1 }),
+            "E_ARG",
+        ),
+        (
+            json!({ "type": "circular_pattern", "of": 1, "count": 2, "angle_deg": 400 }),
+            "E_ARG",
+        ),
+        (
+            json!({ "type": "circular_pattern", "of": 1, "count": 2, "axis": "w" }),
+            "E_ARG",
+        ),
+        (
+            json!({ "type": "circular_pattern", "of": 1, "count": 1001 }),
+            "E_LIMIT",
+        ),
+    ];
+    for (feature, code) in bad_cases {
+        let response = client.call(
+            "add_feature",
+            json!({ "part_id": part_id, "feature": feature }),
+        );
+        assert_eq!(response["isError"], true, "должно быть ошибкой: {response}");
+        assert_eq!(
+            structured(&response)["error"]["code"],
+            code,
+            "код ошибки для {feature}: {response}"
+        );
+    }
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn mcp_limits_reject_huge_pattern_sketch_and_feature_count() {
     let root = scratch_dir("limits");
     let mut client = Client::spawn(&root);

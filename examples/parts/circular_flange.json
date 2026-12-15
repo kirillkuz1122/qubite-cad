@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "circular_flange",
+  "units": "mm",
+  "material": { "density_g_cm3": 7.85 },
+  "features": [
+    { "type": "cylinder", "mode": "add", "name": "disc", "radius": 40.0, "height": 10.0, "at": [0.0, 0.0, 0.0] },
+    { "type": "cylinder", "mode": "cut", "name": "bore", "radius": 10.0, "height": 12.0, "at": [0.0, 0.0, -1.0] },
+    { "type": "cylinder", "mode": "cut", "name": "bolt_hole", "radius": 3.0, "height": 12.0, "at": [30.0, 0.0, -1.0] },
+    { "type": "circular_pattern", "name": "bolt_circle", "of": 2, "count": 6, "axis": "z", "at": [0.0, 0.0, 0.0], "angle_deg": 360.0 }
+  ]
+}
