@@ -163,10 +163,14 @@ pub enum Command {
     /// Диагностика и безопасная починка part.json (id, rollback, schema, выражения, step.path).
     Repair(RepairArgs),
     /// Показать стабильные команды моделирования и их привязки.
-    Catalog {
-        /// Необязательный ID команды, например solid.extrude.
-        id: Option<String>,
-    },
+    Catalog(CatalogArgs),
+}
+
+/// Аргументы чтения каталога.
+#[derive(Debug, clap::Args)]
+pub struct CatalogArgs {
+    /// Необязательный ID команды, например solid.extrude.
+    id: Option<String>,
 }
 
 /// Точка входа бинаря: разбор аргументов, выполнение команды, код возврата.
@@ -211,7 +215,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::Diff(_)) => "diff",
         Some(Command::Doctor(_)) => "doctor",
         Some(Command::Repair(_)) => "repair",
-        Some(Command::Catalog { .. }) => "catalog",
+        Some(Command::Catalog(_)) => "catalog",
     }
 }
 
@@ -251,7 +255,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Diff(args)) => commands::diff::run(cli, args),
         Some(Command::Doctor(args)) => commands::doctor::run(cli, args),
         Some(Command::Repair(args)) => commands::repair::run(cli, args),
-        Some(Command::Catalog { id }) => run_catalog(cli, id.as_deref()),
+        Some(Command::Catalog(args)) => run_catalog(cli, args.id.as_deref()),
         None => commands::demo::run(cli, &DemoArgs::default()),
     };
     if cli.verbose {
