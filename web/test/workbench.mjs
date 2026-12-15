@@ -8,21 +8,45 @@ import path from 'node:path';
 import { parseSTL } from '../stl.mjs';
 
 const require=createRequire(import.meta.url);
-const { chromium }=require('playwright');
-const { PNG }=require('pngjs');
+const serveOnly=process.argv.includes('--serve');
 const worker=process.env.QUBITE_WEB_COMMAND && path.resolve(process.env.QUBITE_WEB_COMMAND);
 assert.ok(worker,'QUBITE_WEB_COMMAND must point to compiled web_command.');
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'qubite-web-kernel-'));
 const docsRoot=new URL('../',import.meta.url);
-const staticFiles=new Set(['workbench.mjs','workbench.css','render.mjs','stl.mjs','test/host.html','test/host.mjs']);
+const staticFiles=new Set(['workbench.mjs','qubite-host.mjs','workbench.css','render.mjs','stl.mjs','test/host.html','test/host.mjs']);
 for(const asset of await fs.readdir(new URL('assets/',docsRoot)))staticFiles.add('assets/'+asset);
-let authority={status:'available',flags:{read:true,write:true}}, active=false, calls=0;
+let authority={status:'available',flags:{read:true,write:true}}, active=false, calls=0, project=null, saveCount=0, holdSave=null;
 function json(res,code,body){res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(body));}
 const server=createServer(async(req,res)=>{
-  const rawPage=req.url.split('?')[0], file=['/','/cad'].includes(rawPage)?'test/host.html':rawPage.slice(1);
+  const rawPage=req.url.split('?')[0], file=['/','/cad','/module'].includes(rawPage)?'test/host.html':rawPage.slice(1);
   const local='127.0.0.1:'+server.address().port;
   if(req.headers.host!==local){json(res,403,{error:'Host not allowed'});return;}
   if(req.method==='GET'&&rawPage==='/fixture-grant'){json(res,200,authority);return;}
+  if(rawPage==='/fixture-project'){
+    const read=()=>authority.status==='available'&&authority.flags.read;
+    const write=()=>read()&&authority.flags.write;
+    if(req.method==='GET'){
+      return read()?json(res,200,project):json(res,403,{error:'Project read not granted.'});
+    }
+    if(req.method!=='PUT'||req.headers.origin!=='http://'+local||!req.headers['content-type']?.startsWith('application/json')||!write()){
+      json(res,403,{error:'Project write not granted.'});return;
+    }
+    let body;
+    try{
+      const chunks=[];let total=0;
+      for await(const chunk of req){total+=chunk.length;if(total<=96*1024)chunks.push(chunk);}
+      if(total>96*1024){json(res,413,{error:'Project too large.'});return;}
+      body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if(typeof body.document!=='string'||JSON.parse(body.document).format!=='qubite-cad-document')throw Error('Invalid project.');
+    }catch{json(res,400,{error:'Invalid project.'});return;}
+    if(holdSave)await holdSave;
+    if(res.destroyed)return;
+    if(!write()){json(res,403,{error:'Project write not granted.'});return;}
+    if(body.expectedRevision!==(project?.revision??null)){json(res,409,{error:'Проект изменился в другой вкладке.'});return;}
+    const revision=String(++saveCount);
+    project={document:body.document,revision};
+    json(res,200,{revision});return;
+  }
   if(req.method==='POST'&&rawPage==='/fixture-kernel'){
     if(req.headers.origin!=='http://'+local || !req.headers['content-type']?.startsWith('application/json')){
       json(res,403,{error:'Request outside fixture.'});return;
@@ -69,6 +93,13 @@ function direct(job){
 }
 let browser;
 try {
+  if(serveOnly){
+    console.log(base+'/module');
+    console.log('Synthetic host; no persistent storage. Ctrl+C to stop.');
+    await new Promise(resolve=>{process.once('SIGINT',resolve);process.once('SIGTERM',resolve);});
+  }else{
+  const { chromium,firefox }=require('playwright');
+  const { PNG }=require('pngjs');
   const profile={type:'polygon',points:[[-30,-15],[30,-15],[30,15],[-30,15]]};
   assert.match(direct({version:1,action:{id:'solid.extrude',profile,height:7,path:'/tmp/sample'}}).error,/не распознана/);
   assert.match(direct({version:1,action:{id:'solid.extrude',profile:{...profile,points:[[-15,0],[30,-15],[30,15],[-30,15]]},height:7}}).error,/контур XY/);
@@ -76,7 +107,9 @@ try {
   const outsideProject=JSON.stringify({schema_version:1,name:'external',units:'mm',
     features:[{type:'step',path:'/tmp/test.step'}]});
   assert.match(direct({version:1,action:{id:'document.open'},document:outsideProject}).error,/внешних ресурсов/);
-  browser=await chromium.launch({executablePath:process.env.CHROMIUM||undefined,args:['--enable-unsafe-swiftshader','--use-angle=swiftshader']});
+  const useFirefox=process.env.QUBITE_TEST_BROWSER==='firefox';
+  browser=await (useFirefox?firefox:chromium).launch({executablePath:process.env.QUBITE_TEST_BROWSER_PATH||process.env.CHROMIUM||undefined,
+    args:useFirefox?[]:['--enable-unsafe-swiftshader','--use-angle=swiftshader']});
   const page=await browser.newPage({viewport:{width:1440,height:900}});
   const failures=[],external=[];
   page.on('pageerror',e=>failures.push(String(e)));
@@ -181,7 +214,85 @@ try {
   if(process.env.QUBITE_WEB_MOBILE_SCREENSHOT)await mobile.screenshot({path:process.env.QUBITE_WEB_MOBILE_SCREENSHOT});
   await mobile.goBack();await mobile.getByText('Оболочка Qubite · тест').waitFor();
   assert.equal(await mobile.locator('.cad-workbench').count(),0);
-  console.log(JSON.stringify({volumeMm3,dimensions:[60,35,14],updateMs,realKernelCalls:calls,mobileWidth:360,hostBack:'pass',policy:'fixture checks deny without spawning worker',externalRequests:external.length}));
+  const host=await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'});
+  const hostRequests=[], hostErrors=[];
+  host.on('request',req=>{if(!req.url().startsWith(base+'/'))hostRequests.push(req.url());});
+  host.on('pageerror',err=>hostErrors.push(err.message));
+  await host.goto(base);
+  await host.getByText('Открыть модуль Qubite CAD').click();
+  await host.getByText('Новый проект Qubite.').waitFor();
+  assert.equal(await host.locator('iframe,input[type=file]').count(),0);
+  assert.equal(await host.getByRole('button',{name:'Скачать STL'}).count(),0);
+  const surface=host.locator('.cad-workbench');
+  await host.evaluate(()=>{document.documentElement.dataset.theme='light';document.documentElement.style.setProperty('--q-bg','#abcdef');});
+  assert.equal(await surface.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(171, 205, 239)');
+  assert.equal(await host.locator('[data-action=save]').evaluate(el=>{
+    el.style.transition='all 5s';return getComputedStyle(el).transitionDuration;
+  }),'0s');
+  await host.getByRole('button',{name:'Выдавить',exact:true}).click();
+  await host.getByRole('button',{name:'Применить'}).click();
+  await host.getByText('Геометрия готова.',{exact:false}).waitFor();
+  const saveButton=host.getByRole('button',{name:'Сохранить проект'});
+  assert.equal(await host.locator('#route').getAttribute('data-dirty'),'true');
+  await saveButton.click();
+  await host.getByText('Проект сохранён в Qubite.').waitFor();
+  assert.equal(await host.locator('#route').getAttribute('data-dirty'),'false');
+  assert.equal(project.revision,'1');
+  assert.equal(JSON.parse(project.document).format,'qubite-cad-document');
+  await host.goBack();await host.getByText('Оболочка Qubite · тест').waitFor();
+  assert.equal(await surface.count(),0);
+  await host.getByText('Открыть модуль Qubite CAD').click();
+  await host.getByText('Проект открыт из Qubite.').waitFor();
+  await host.getByText('10 мм',{exact:true}).waitFor();
+  await host.getByRole('button',{name:'Выдавить',exact:true}).click();
+  await host.getByLabel('Высота Z, мм').fill('13');
+  await host.getByRole('button',{name:'Применить'}).click();
+  await host.getByText('13 мм',{exact:true}).waitFor();
+  project={...project,revision:'concurrent'};
+  await saveButton.click();
+  await host.getByText('Проект изменился в другой вкладке.').waitFor();
+  assert.equal(await host.locator('#route').getAttribute('data-dirty'),'true');
+  let release;
+  holdSave=new Promise(r=>release=r);
+  const pendingRequest=host.waitForRequest(r=>r.method()==='PUT'&&r.url().endsWith('/fixture-project'));
+  const aborted=host.waitForEvent('requestfailed',{predicate:r=>r.method()==='PUT'&&r.url().endsWith('/fixture-project')});
+  await saveButton.click();
+  await pendingRequest;
+  authority={status:'available',flags:{read:true,write:false}};
+  await host.evaluate(()=>window.fixtureRefreshAccess());
+  await aborted;
+  release();holdSave=null;
+  assert.equal(await saveButton.isDisabled(),true);
+  assert.equal(project.revision,'concurrent');
+  assert.equal(saveCount,1);
+  assert.equal(await host.locator('#route').getAttribute('data-dirty'),'true');
+  const denySave=await host.evaluate(()=>fetch('/fixture-project',{
+    method:'PUT',headers:{'Content-Type':'application/json'},body:'{}',
+  }).then(r=>r.status));
+  assert.equal(denySave,403);
+  authority={status:'locked',flags:{read:false,write:false}};
+  await host.evaluate(()=>window.fixtureRefreshAccess());
+  assert.equal(await surface.count(),0);
+  assert.equal(await host.locator('#route').getAttribute('data-dirty'),'false');
+  assert.deepEqual(hostErrors,[]);assert.deepEqual(hostRequests,[]);
+
+  authority={status:'available',flags:{read:true,write:true}};
+  await mobile.goto(base);
+  await mobile.getByText('Открыть модуль Qubite CAD').click();
+  await mobile.getByText('Проект открыт из Qubite.').waitFor();
+  await mobile.emulateMedia({reducedMotion:'no-preference'});
+  assert.equal(await mobile.locator('[data-action=save]').evaluate(el=>{
+    document.documentElement.dataset.reducedMotion='true';
+    el.style.transition='all 5s';
+    return getComputedStyle(el).transitionDuration;
+  }),'0s');
+
+  assert.ok(await mobile.evaluate(()=>document.documentElement.scrollWidth===innerWidth));
+  assert.ok(await mobile.locator('canvas').evaluate(el=>el.getBoundingClientRect().left>48));
+  await mobile.goBack();await mobile.getByText('Оболочка Qubite · тест').waitFor();
+  assert.equal(await mobile.locator('.cad-workbench').count(),0);
+  console.log(JSON.stringify({volumeMm3,dimensions:[60,35,14],updateMs,realKernelCalls:calls,mobileWidth:360,hostBack:'pass',adapterSaved:true,revisionConflict:true,revocationAborted:true,themeAndMotion:true,policy:'fixture checks deny without spawning worker',externalRequests:external.length}));
+  }
 }finally{
   await browser?.close();
   await new Promise(r=>server.close(r));

@@ -7,7 +7,7 @@ const fileCap=86*1024;
 const ico=(name)=>`<img width="16" height="16" src="${new URL(name+'.svg',ICONS)}" alt="">`;
 const button=(key,label,name,cls='')=>`<button type="button" class="${cls}" data-action="${key}" aria-label="${label}" title="${label}">${ico(name)}<span>${label}</span></button>`;
 
-export function mountCadWorkbench(host, { request, access=ACCESS, reserveEdge=true, onDirtyChange=()=>{} }={}) {
+export function mountCadWorkbench(host, { request, access=ACCESS, reserveEdge=true, onDirtyChange=()=>{}, project=null, allowLocalFiles=true }={}) {
   if(typeof request!=='function') throw new TypeError('CAD transport is required.');
   host.classList.add('cad-host');
   if(reserveEdge) host.classList.add('cad-back-edge');
@@ -19,7 +19,7 @@ export function mountCadWorkbench(host, { request, access=ACCESS, reserveEdge=tr
       host.textContent=authority?.status==='preparing'?'Модуль CAD ещё готовится.':'У этой учётной записи нет доступа к CAD.';
       return;
     }
-    if(!session) session=createWorkbench(host,request,()=>authority?.flags?.write===true,onDirtyChange);
+    if(!session) session=createWorkbench(host,request,()=>authority?.flags?.write===true,onDirtyChange,project,allowLocalFiles);
     else session.permissionChanged();
   }
   refresh();
@@ -33,17 +33,17 @@ export function mountCadWorkbench(host, { request, access=ACCESS, reserveEdge=tr
   };
 }
 
-function createWorkbench(host, request, canWrite, onDirtyChange) {
+function createWorkbench(host, request, canWrite, onDirtyChange, project, allowLocalFiles) {
   host.innerHTML=`
     <div class="cad-workbench">
       <header class="cad-bar">
         <strong class="cad-brand">● &nbsp;qubite / CAD</strong>
         <div class="cad-document">${ico('file')}<span data-field="name">Новый проект</span></div>
         <div class="cad-top-actions">
-          ${button('open','Открыть','upload','compact')}
+          ${allowLocalFiles?button('open','Открыть','upload','compact'):''}
           ${button('undo','Отменить','undo2','compact')}
           ${button('redo','Повторить','redo2','compact')}
-          ${button('save','Сохранить JSON','save','compact')}
+          ${button('save',project?'Сохранить проект':'Сохранить JSON','save','compact')}
           ${button('palette','Команды','search')}
         </div>
       </header>
@@ -51,7 +51,7 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
       <div class="cad-ribbon" aria-label="Инструменты CAD">
         <div class="cad-group">${button('extrude','Выдавить','arrow-up-from-line')}<small>СОЗДАТЬ</small></div>
         <div class="cad-group">${button('measure','Габариты','ruler')}<small>ПРОВЕРИТЬ</small></div>
-        <div class="cad-group">${button('export','Скачать STL','upload')}<small>ДАННЫЕ</small></div>
+        ${allowLocalFiles?`<div class="cad-group">${button('export','Скачать STL','upload')}<small>ДАННЫЕ</small></div>`:''}
       </div>
       <div class="cad-panes">
         <section class="cad-tree" aria-label="Дерево проекта">
@@ -109,10 +109,10 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
       <footer class="cad-status"><span role="status" data-field="status">Подключаю CAD-ядро…</span><span>мм · QUBITE CAD</span></footer>
       <div class="cad-palette" hidden>
         <label>Поиск команд<input type="search" placeholder="Например, выдавить"></label>
-        <div>${button('launch-extrude','Выдавить','arrow-up-from-line')}${button('launch-export','Скачать STL','upload')}</div>
+        <div>${button('launch-extrude','Выдавить','arrow-up-from-line')}${allowLocalFiles?button('launch-export','Скачать STL','upload'):''}</div>
         <button type="button" data-action="palette">Закрыть</button>
       </div>
-      <input type="file" accept=".json,application/json" hidden>
+      ${allowLocalFiles?'<input type="file" accept=".json,application/json" hidden>':''}
     </div>`;
   const $=s=>host.querySelector(s), field=k=>$('[data-field='+k+']'), action=k=>$('[data-action='+k+']');
   const canvas=$('canvas'), form=$('form'), palette=$('.cad-palette'), inspector=$('.cad-inspector');
@@ -120,7 +120,7 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
   let renderer;
   try {renderer=createRenderer(canvas);} catch {renderer=null;}
   let result=null, selected=null, commandReady=false, working=false, edit=null, saved=null, mode='orbit';
-  let pending=null, epoch=0, lastDirty=false;
+  let pending=null, pendingWrite=false, epoch=0, lastDirty=false, revision=null, projectReady=!project;
   function reportDirty(){
     const dirty=(result?.document??null)!==saved;
     if(dirty!==lastDirty){lastDirty=dirty;onDirtyChange(dirty);}
@@ -184,12 +184,14 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
   function controls(){
     const writable=canWrite();
     const editable=!result || Boolean(result.history.find(f=>f.id===selected)?.rectangle);
-    action('extrude').disabled=!(writable && commandReady && !working && editable);
+    action('extrude').disabled=!(writable && commandReady && projectReady && !working && editable);
     action('launch-extrude').disabled=action('extrude').disabled;
-    action('export').disabled=!result||working;
-    action('launch-export').disabled=action('export').disabled;
-    action('save').disabled=!result||working;
-    action('open').disabled=working;
+    if(allowLocalFiles){
+      action('export').disabled=!result||working;
+      action('launch-export').disabled=action('export').disabled;
+      action('open').disabled=working;
+    }
+    action('save').disabled=!result||working||Boolean(project&&(!writable||result.document===saved));
     action('undo').disabled=!writable||!undo.length||working;
     action('redo').disabled=!writable||!redo.length||working;
     action('measure').disabled=!result;
@@ -269,18 +271,47 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
     if(!was&&next)renderer?.preset('iso');
     render();
   }
-  async function send(command, doc, {write=false, featureId=null, onSuccess}={}) {
+  async function run({write=false,busy,onSuccess}, job) {
     if(working || (write&&!canWrite()) || signal.aborted) return;
     working=true;const generation=++epoch;
-    pending=new AbortController();
-    controls();note('Пересчитываю геометрию…');
+    pending=new AbortController();pendingWrite=write;
+    controls();note(busy);
     try {
-      const data=await request({version:1,action:command,document:doc,feature_id:featureId},{signal:pending.signal});
+      const data=await job(pending.signal);
       if(signal.aborted||generation!==epoch||(write&&!canWrite()))return;
-      if(data.error)throw Error(data.error);
-      onSuccess(decode(data));
+      onSuccess(data);
     } catch(e) {if(!signal.aborted&&generation===epoch)note(e.message||'Операция CAD не выполнена.',true);}
-    finally {if(generation===epoch){working=false;pending=null;controls();}}
+    finally {if(!signal.aborted&&generation===epoch){working=false;pending=null;pendingWrite=false;controls();}}
+  }
+  async function evaluate(command, doc, featureId, signal) {
+    const data=await request({version:1,action:command,document:doc,feature_id:featureId},{signal});
+    if(data.error)throw Error(data.error);
+    return decode(data);
+  }
+  function send(command, doc, {write=false, featureId=null, onSuccess}={}) {
+    return run({write,busy:'Пересчитываю геометрию…',onSuccess},
+      signal=>evaluate(command,doc,featureId,signal));
+  }
+  const validRevision=value=>typeof value==='string'&&value.length>0&&value.length<=128;
+  function loadHostProject(){
+    return run({busy:'Открываю проект…',onSuccess(value){
+      projectReady=true;
+      if(value){revision=value.revision;saved=value.next.document;show(value.next);note('Проект открыт из Qubite.');}
+      else note('Новый проект Qubite.');
+    }},async signal=>{
+      const state=await project.load({signal});
+      if(state===null)return null;
+      if(typeof state?.document!=='string'||!validRevision(state.revision))throw Error('Хост вернул неверную версию проекта.');
+      signal.throwIfAborted();
+      return {revision:state.revision,next:await evaluate({id:'document.open'},state.document,null,signal)};
+    });
+  }
+  function saveHostProject(){
+    const document=result.document;
+    return run({write:true,busy:'Сохраняю проект…',onSuccess(next){
+      if(!validRevision(next?.revision))throw Error('Хост не подтвердил версию проекта.');
+      revision=next.revision;saved=document;reportDirty();note('Проект сохранён в Qubite.');
+    }},signal=>project.save({document,expectedRevision:revision},{signal}));
   }
   function begin(){
     if(action('extrude').disabled)return;
@@ -321,7 +352,7 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
       case 'cancel':edit=null;render();break;
       case 'undo':if(canWrite()&&undo.length){redo.push(result);show(undo.pop());note('Отмена.');}break;
       case 'redo':if(canWrite()&&redo.length){undo.push(result);show(redo.pop());note('Повтор.');}break;
-      case 'save':if(result){download(result.document,'part.qcad.json','application/json');saved=result.document;reportDirty();note('Проект выгружен.');}break;
+      case 'save':if(result){if(project)void saveHostProject();else{download(result.document,'part.qcad.json','application/json');saved=result.document;reportDirty();note('Проект выгружен.');}}break;
       case 'launch-export':palette.hidden=true;action('export').click();break;
       case 'export':if(result)download(result.bytes,'part.stl','model/stl');break;
       case 'orbit':case 'pan':mode=b.dataset.action;controls();break;
@@ -363,7 +394,7 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
       },
     });
   },{signal});
-  $('input[type=file]').addEventListener('change',async e=>{
+  $('input[type=file]')?.addEventListener('change',async e=>{
     const input=e.target,file=input.files[0];input.value='';
     if(!file)return;
     if(file.size>fileCap){note('Проект больше допуска web worker.',true);return;}
@@ -418,13 +449,13 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
       commandReady=d?.version===1&&d.commands?.some(c=>c.id==='solid.extrude');
       note(commandReady?'Локальная рабочая область готова.':'Выдавливание недоступно в текущем ядре.',!commandReady);
     }catch{if(!signal.aborted)note('Не удалось подключиться к CAD-ядру.',true);}
-    if(!signal.aborted)controls();
+    if(!signal.aborted){controls();if(project)await loadHostProject();}
   })();
   return {
     permissionChanged(){
       if(!canWrite()){
         edit=null;
-        if(pending){++epoch;pending.abort();pending=null;working=false;}
+        if(pendingWrite&&pending){++epoch;pending.abort();pending=null;pendingWrite=false;working=false;}
         note('Только просмотр.');
       }
       render();
