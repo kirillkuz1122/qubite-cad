@@ -106,6 +106,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc report <part.json> [--material ID] [--density Г/СМ3] [--out FILE.md\|-\|FILE.json] [--json]` | отчёт о детали в Markdown или JSON |
 | `qc diff <a.json> <b.json> [--exit-code] [--json]` | сравнить две детали: объём, масса, габариты, фичи, параметры |
 | `qc doctor [--json] [--fix]` | диагностика окружения и установки: версия, права, конфиг, glibc, диск, примеры и шаблоны; exit 5 при FAIL |
+| `qc repair <part.json> [--write] [--json] [--strict]` | диагностика модели и безопасная починка `part.json` (дубли `id`, `rollback`/`next_feature_id`, миграция v1→v2, битые выражения, осиротевшие `step.path`) с бэкапом `<file>.bak` (см. §2.8) |
 
 Правила, которые чаще всего нужны на практике:
 
@@ -126,7 +127,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `2` | модель неверна: JSON, схема, параметры, пустое тело; `qc validate --strict` с предупреждениями; ошибка разбора аргументов CLI (clap) | читать сообщение, править JSON или команду (`qc <команда> --help`) |
 | `3` | сбой ядра: булева операция выродилась, ошибка импорта/проверки STEP | править геометрию (см. §8) |
 | `4` | ошибка ввода-вывода: нет файла, нет прав, диск | проверить путь и права |
-| `5` | провал проверки: `qc check-print` (вердикт `fail`); preflight перед `qc slice`/`qc print` (сетка, стол, профили); `qc print --strict` при `status: "no_slicer"`; `qc batch`/`qc csv`: есть детали или строки с ошибками; `qc doctor`: есть проверка со статусом `fail`; `qc plate`: детали не влезают в стол | смотреть `errors`/`error`/`problems` в выводе, править модель, профили или CSV; для `doctor` — подсказки в строках `[FAIL]` |
+| `5` | провал проверки: `qc check-print` (вердикт `fail`); preflight перед `qc slice`/`qc print` (сетка, стол, профили); `qc print --strict` при `status: "no_slicer"`; `qc batch`/`qc csv`: есть детали или строки с ошибками; `qc doctor`: есть проверка со статусом `fail`; `qc plate`: детали не влезают в стол; `qc repair`: остались проблемы модели (без `--write` или неустранимые/при `--strict`) | смотреть `errors`/`error`/`problems` в выводе, править модель, профили или CSV; для `doctor` — подсказки в строках `[FAIL]`, для `repair` — список проблем и `fixed` |
 | `6` | `qc slice`/`qc print`: OrcaSlicer не найден (у `slice`), вернул ошибку или сработал таймаут; у `qc print` при этом статус `error` в `report.json` | установить OrcaSlicer / указать `--orca` или `QC_ORCA_SLICER`, проверить профили и лог |
 | `130` | прервано Ctrl+C | — |
 
@@ -456,6 +457,61 @@ qc rollback part.json 2
 qc rollback part.json --end
 qc params list part.json
 qc params set part.json width=120 --geometry
+```
+
+### 2.8 Починка модели: `qc repair`
+
+`qc repair <part.json> [--write] [--json] [--strict]` — аналог `qc doctor` для файла модели:
+читает сырой JSON (даже если `Part::from_json` его не принимает), находит нарушения инвариантов
+и по `--write` применяет только безопасные починки. Без `--write` команда только печатает отчёт
+и ничего не меняет.
+
+Диагностируются:
+
+- дубли `id` фич, `id <= 0`/отсутствующий `id` в v2;
+- `next_feature_id == 0` или `<= max(id)`;
+- `rollback` больше числа фич или отрицательный;
+- устаревшая `schema_version: 1` (нужна миграция в v2);
+- битые выражения в `parameters` и числовых полях фич (синтаксис, неизвестный параметр, цикл) —
+  через публичные средства `expr`/`Part`, без паники;
+- осиротевшие `step.path` (файла нет рядом с `part.json` или по абсолютному пути);
+- недопустимые параметры фич (`invalid_feature`), пустое `name`, неизвестные поля верхнего
+  уровня (предупреждения).
+
+`--write` безопасно чинит: переназначает дубли/невалидные `id` новыми последовательными,
+ставит `next_feature_id = max(id) + 1`, приводит `rollback` к `min(rollback, len)` (отрицательный —
+к `0`), мигрирует `schema_version: 1 → 2` (с `id`, `enabled`, `next_feature_id` как в
+`Part::from_json`). Перед записью создаётся резервная копия `<file>.bak`, запись атомарная; после
+починки файл проверяется через `Part::from_json`. Битые выражения, отсутствующие STEP-файлы и
+недопустимые параметры фич **не** чинятся молча — они остаются в списке проблем, а команда
+возвращает код `5` (безопасные починки при этом применяются и бэкап создаётся).
+
+`--json` печатает отчёт:
+
+```json
+{
+  "ok": false,
+  "problems": [
+    {"code": "step_path", "severity": "error", "message": "файл STEP не найден: …", "path": "/features[0].path"}
+  ],
+  "fixed": ["features[1]: id 1 → 2", "next_feature_id: 0 → 3"]
+}
+```
+
+- `ok` — `true`, если не осталось ошибок (`warning` допустимы без `--strict`);
+- `problems` — оставшиеся проблемы `{code, severity, message, path}` (`severity`: `error` или
+  `warning`; `--strict` превращает предупреждения в ошибки);
+- `fixed` — список применённых починок (пуст без `--write` или когда чинить нечего).
+
+Коды возврата: `0` — проблем нет или все найденные исправлены; `5` — есть проблемы без
+`--write`, остались неустранимые проблемы после `--write` или есть предупреждения при `--strict`.
+Ошибка разбора JSON — код `2`, отсутствие файла — `4`.
+
+```bash
+qc repair part.json
+qc repair part.json --json
+qc repair part.json --write
+qc repair part.json --write --strict --json
 ```
 
 ---

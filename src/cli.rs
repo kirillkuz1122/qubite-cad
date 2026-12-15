@@ -17,7 +17,8 @@
 //! - `set-material` — задать/сменить/убрать материал детали в `part.json`;
 //! - `report` — отчёт о детали в Markdown или JSON;
 //! - `diff` — сравнение двух деталей;
-//! - `doctor` — диагностика окружения и установки.
+//! - `doctor` — диагностика окружения и установки;
+//! - `repair` — диагностика и безопасная починка `part.json`.
 //!
 //! Без подкоманды выполняется `demo` с параметрами по умолчанию.
 //!
@@ -62,6 +63,7 @@ pub use crate::commands::{
     params::{ParamsArgs, ParamsCommand},
     plate::PlateArgs,
     print::PrintArgs,
+    repair::RepairArgs,
     report::ReportArgs,
     rollback::RollbackArgs,
     set_material::SetMaterialArgs,
@@ -149,6 +151,8 @@ pub enum Command {
     Diff(DiffArgs),
     /// Диагностика окружения и установки: версия, права, конфиг, glibc, диск.
     Doctor(DoctorArgs),
+    /// Диагностика и безопасная починка part.json (id, rollback, schema, выражения, step.path).
+    Repair(RepairArgs),
 }
 
 /// Точка входа бинаря: разбор аргументов, выполнение команды, код возврата.
@@ -190,6 +194,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::Report(_)) => "report",
         Some(Command::Diff(_)) => "diff",
         Some(Command::Doctor(_)) => "doctor",
+        Some(Command::Repair(_)) => "repair",
     }
 }
 
@@ -226,6 +231,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Report(args)) => commands::report::run(cli, args),
         Some(Command::Diff(args)) => commands::diff::run(cli, args),
         Some(Command::Doctor(args)) => commands::doctor::run(cli, args),
+        Some(Command::Repair(args)) => commands::repair::run(cli, args),
         None => commands::demo::run(cli, &DemoArgs::default()),
     };
     if cli.verbose {
