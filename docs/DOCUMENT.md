@@ -89,3 +89,23 @@ A failed body build or viewport-size limit leaves the previous complete scene
 in place and shows an error. This native slice supports up to 64 leaf
 placements and 500,000 combined preview vertices; larger documents can still
 be inspected with the CLI.
+
+### Native part-document exchange
+
+A canonical `.qcad.json` project with exactly one root part and no document
+parameter bindings opens in the regular desktop Part workspace. The document
+wrapper, component and feature IDs, local parameter expressions, and exact
+sketch frames remain in the file. The viewport requires a complete initial
+build; invalid geometry does not replace the currently open model. Projects
+with multiple definitions or document parameter bindings are not editable in
+this Part workflow. Assembly-root projects still open in the Assembly workspace.
+
+**Save** updates the open canonical file atomically and refuses if it has
+changed on disk. **Save As** can create a fresh `.qcad.json` copy, retaining
+the wrapper and resolving existing relative STEP links to the same assets.
+It cannot overwrite another document or flatten the project to `part.json`.
+This exchange workflow does not use legacy part autosave/recovery. Plain
+`part.json` files continue to use their existing storage format.
+
+Independently verify the saved geometry with `qc --json measure edited.qcad.json`.
+This is a read-only check for the same singleton part-document scope.
