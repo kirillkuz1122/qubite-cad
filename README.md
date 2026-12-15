@@ -14,7 +14,7 @@
 - **Материал как поле модели:** блок `material` (`id`, переопределения плотности/цены) — типизированное поле `Part`, переживает все сохранения; `qc set-material <part.json> <ID|none> [--density] [--price] [--clear]`, `--material` в `qc measure`/`report`/`print`/`export`, наследование в `qc csv` и масса/цена по материалу каждой детали в `qc batch`.
 - **Таймлайн:** `qc timeline`, `qc feature add|edit|remove|move|enable|disable|rename|duplicate`, `qc rollback N`; в GUI — список истории с подавлением, переименованием, удалением и маркером отката.
 - **Шаблоны и плита:** каталог шаблонов печати (`qc template list|info|expand|check`: `enclosure`, `gridfinity-box`) и сборка нескольких разных деталей в один 3MF на столе (`qc plate`).
-- **Инспекция и отчёты:** `qc measure`, `qc materials`, `qc report` (Markdown/JSON), `qc diff` (объём, масса, габариты, фичи, параметры).
+- **Инспекция и отчёты:** `qc measure`, `qc materials`, `qc report` (Markdown/JSON), `qc diff` (объём, масса, габариты, фичи, параметры), `qc drawing` (2D-чертёж в SVG: три ортографических вида и изометрия на листе A4 с рамкой и штампом, скрытые линии `--hidden`, масштаб `--scale`, `--json`).
 - **Пакетная обработка:** `qc batch` (таблица/JSON/CSV/Markdown-отчёт по каталогу деталей) и `qc csv` (N вариантов из `part.json` и CSV-таблицы параметров).
 - **Печать:** 3MF (`-f 3mf`, `--parts`, `--place-on-bed`), точная тесселяция с нормализацией сетки (сварка вершин, удаление вырожденных и дубликатов, согласованный обход — замкнутый манифолд в STL/3MF, объём сходится с B-rep < 0.5 %), `qc check-print` (манифолд, объём, габариты, стол; `--dfm` — нависания, рекомендация ориентации, оценка тонких стенок), `qc profile list/set` — мастер профилей OrcaSlicer (поиск профилей, выбор принтера/процесса/филамента и стола → `slicer.json`, выбор в GUI), preflight перед `qc slice` (сетка/стол/профили), `qc slice` через OrcaSlicer CLI, `qc print` — печатный пакет одной командой (3MF + G-code + `report.json` с SHA-256, временем, пластиком и ценой), `qc gcode-info` (слои, время, пластик, цена).
 - **GUI:** окно на eframe/egui — правка параметров фич, скетчер, мастер отверстий, палитра команд, undo/redo, автосохранение и восстановление после краша, разрез вьюпорта по `z = const`, плита (несколько деталей на столе: автораскладка, показ и экспорт 3MF), 3D-вьюпорт и экспорт STEP/STL.
@@ -93,11 +93,12 @@ git push origin master --tags    # CI + Release: tar.gz, .deb, SHA256SUMS (Ubunt
 | `part` | Параметрическая модель детали (JSON, параметры/выражения) → тело |
 | `expr`, `history` | Движок выражений и операции над историей фич |
 | `sketch`, `template` | 2D-скетчер с ограничениями и шаблоны печати |
+| `drawing` | 2D-чертёж в SVG: ортографические виды, скрытые линии, A4 и штамп |
 | `slicer`, `gcode` | Поиск OrcaSlicer, нарезка и разбор G-code |
 | `viewport` | Offscreen-рендер без окна: камера, сетка из `Solid`, PNG (feature `viewport`) |
 | `gui` | Окно eframe/egui: панель детали, 3D-вьюпорт, экспорт (feature `gui`) |
 | `error` | Единый тип ошибок |
-| `cli` | Командный интерфейс `qc` (clap): 24 подкоманды (см. `qc --help`) |
+| `cli` | Командный интерфейс `qc` (clap): 27 подкоманд (см. `qc --help`) |
 
 ## Использование
 
@@ -120,6 +121,7 @@ qc validate --strict --geometry --json examples/parts/cube.json
 qc params set part.json width=100
 qc set-material part.json petg --density 1.27
 qc measure examples/parts/cube.json --json
+qc drawing examples/parts/flange.json --hidden -o out/flange.svg
 qc template list
 qc template expand enclosure --param length=120 -o out/enclosure
 ```

@@ -24,6 +24,7 @@ pub mod csv;
 pub mod demo;
 pub mod diff;
 pub mod doctor;
+pub mod drawing;
 pub mod export;
 pub mod feature;
 pub mod gcode_info;
