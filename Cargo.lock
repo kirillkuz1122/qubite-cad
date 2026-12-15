@@ -2236,7 +2236,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qubite-cad"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "bytemuck",
  "cadrum",
