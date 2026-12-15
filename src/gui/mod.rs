@@ -8,10 +8,10 @@
 //! центральная панель с 3D-вьюпортом (орбита, зум, F — вписать).
 //!
 //! # Почему не каждый кадр
-//! На headless-сервере рендер идёт через lavapipe/llvmpipe и один кадр
-//! 640×480 стоит ~200–400 мс. Поэтому [`OffscreenRenderer::render`] вызывается
-//! только когда картинка устарела (загрузка детали, движение камеры, ресайз),
-//! с троттлингом [`MIN_RENDER_INTERVAL`], а не на каждый кадр egui.
+//! В родном окне кадр сразу доступен egui как текстура на его wgpu-устройстве.
+//! При неподдерживаемом адаптере и в headless-режиме используется прежняя
+//! синхронная отрисовка с чтением пикселей. Кадр обновляется только после
+//! изменений, а не на каждый проход GUI.
 //!
 //! # eframe 0.38: метод trait-а называется `ui`
 //! В 0.38 `eframe::App::update(&mut self, ctx, frame)` заменён на
@@ -20,9 +20,8 @@
 //! [`egui::CentralPanel::show`].
 //!
 //! # Текстура
-//! Кадр из [`OffscreenRenderer`] — RGBA8; он заливается в **одну**
-//! [`egui::TextureHandle`], созданную при первом кадре и обновляемую через
-//! [`egui::TextureHandle::set`], а не пересоздаваемую каждый кадр.
+//! Синхронный путь по-прежнему обновляет единственную [`egui::TextureHandle`];
+//! обычное нативное окно не создаёт CPU-копию кадра.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -60,6 +59,7 @@ mod params;
 use params::*;
 mod storage;
 pub use storage::*;
+mod direct_viewport;
 mod render;
 use render::*;
 
@@ -603,6 +603,8 @@ pub struct QcApp {
     stats: Option<ModelStats>,
     /// Offscreen-рендерер; `None`, пока не было первого кадра или нет адаптера.
     renderer: Option<OffscreenRenderer>,
+    /// Native wgpu presentation; None uses the headless/readback fallback.
+    direct_viewport: Option<direct_viewport::DirectViewport>,
     texture: Option<egui::TextureHandle>,
     status: Status,
     last_frame: Option<Duration>,
@@ -736,6 +738,7 @@ impl QcApp {
             camera: Camera::new(),
             stats: None,
             renderer: None,
+            direct_viewport: None,
             texture: None,
             status: Status::Empty,
             last_frame: None,
@@ -2138,7 +2141,16 @@ impl QcApp {
         eframe::run_native(
             WINDOW_TITLE,
             options,
-            Box::new(move |_cc| Ok(Box::new(QcApp::new(initial)) as Box<dyn eframe::App>)),
+            Box::new(move |cc| {
+                let mut app = QcApp::new(initial);
+                if std::env::var("QUBITE_CAD_VIEWPORT_READBACK").as_deref() != Ok("1") {
+                    app.direct_viewport = cc
+                        .wgpu_render_state
+                        .clone()
+                        .map(direct_viewport::DirectViewport::new);
+                }
+                Ok(Box::new(app) as Box<dyn eframe::App>)
+            }),
         )
     }
 
@@ -2166,7 +2178,8 @@ impl QcApp {
         &self.status
     }
 
-    /// Длительность последнего отрисованного кадра.
+    /// Время, затраченное UI-потоком на последний кадр; в нативном
+    /// режиме это отправка кадра, а не ожидание GPU.
     pub fn last_frame(&self) -> Option<Duration> {
         self.last_frame
     }
@@ -2203,9 +2216,10 @@ impl QcApp {
 
     /// Описание wgpu-адаптера вьюпорта (если рендерер уже создан).
     pub fn adapter_info(&self) -> Option<&str> {
-        self.renderer
+        self.direct_viewport
             .as_ref()
-            .map(|renderer| renderer.adapter_info())
+            .and_then(direct_viewport::DirectViewport::adapter_info)
+            .or_else(|| self.renderer.as_ref().map(OffscreenRenderer::adapter_info))
     }
 
     /// Показан ли баннер о найденном автосохранении.
@@ -2839,7 +2853,12 @@ impl QcApp {
                 ));
                 if let Some(frame) = self.last_frame {
                     ui.separator();
-                    ui.weak(format!("кадр {} мс", frame.as_millis()));
+                    let label = if self.direct_viewport.is_some() {
+                        "CPU кадра"
+                    } else {
+                        "кадр"
+                    };
+                    ui.weak(format!("{label} {} мс", frame.as_millis()));
                 }
                 if let Some(info) = self.adapter_info() {
                     ui.separator();

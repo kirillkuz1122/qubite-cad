@@ -1,7 +1,7 @@
 //! Рендер 3D-вьюпорта: отрисовка кадра, целевой размер таргета
 //! и допуск тесселяции.
 
-use super::*;
+use super::{direct_viewport::Present, *};
 
 impl QcApp {
     pub(crate) fn viewport_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
@@ -51,10 +51,14 @@ impl QcApp {
 
         self.render_if_needed(ui.ctx(), rect);
 
-        match &self.texture {
-            Some(texture) => {
-                ui.painter()
-                    .image(texture.id(), rect, FULL_UV, egui::Color32::WHITE);
+        let id = self
+            .direct_viewport
+            .as_ref()
+            .and_then(direct_viewport::DirectViewport::id)
+            .or_else(|| self.texture.as_ref().map(egui::TextureHandle::id));
+        match id {
+            Some(id) => {
+                ui.painter().image(id, rect, FULL_UV, egui::Color32::WHITE);
             }
             None => {
                 ui.painter().rect_filled(
@@ -97,33 +101,16 @@ impl QcApp {
     /// текстуру. Троттлит рендер по времени, чтобы software-растеризация не
     /// блокировала UI на каждом кадре egui.
     fn render_if_needed(&mut self, ctx: &egui::Context, rect: egui::Rect) {
-        if !self.dirty || (self.mesh.is_none() && self.plate_mesh.is_none()) {
+        if self.mesh.is_none() && self.plate_mesh.is_none() {
             self.dirty = false;
             return;
         }
-        if let Some(last) = self.last_render_at {
-            let elapsed = last.elapsed();
-            if elapsed < MIN_RENDER_INTERVAL {
-                ctx.request_repaint_after(MIN_RENDER_INTERVAL - elapsed);
-                return;
-            }
-        }
-
         let size = target_size(rect, ctx.pixels_per_point());
-        if self.renderer.is_none() || self.view_size != size {
-            match OffscreenRenderer::new(size.0, size.1) {
-                Ok(renderer) => {
-                    self.renderer = Some(renderer);
-                    self.view_size = size;
-                }
-                Err(err) => {
-                    self.status = Status::Error(format!("вьюпорт не смог создать рендерер: {err}"));
-                    self.dirty = false;
-                    return;
-                }
-            }
+        let resized = self.view_size != (0, 0) && self.view_size != size;
+        if !self.dirty && !resized {
+            return;
         }
-
+        self.dirty = true;
         let mesh = if let Some(plate_mesh) = self.plate_mesh.as_ref() {
             Some(plate_mesh)
         } else if self.section_enabled {
@@ -138,6 +125,48 @@ impl QcApp {
             self.dirty = false;
             return;
         };
+        if let Some(viewport) = &mut self.direct_viewport {
+            match viewport.present(mesh, &self.camera, size) {
+                Ok(Present::Submitted(cpu)) => {
+                    self.last_frame = Some(cpu);
+                    self.view_size = size;
+                    self.dirty = false;
+                    return;
+                }
+                Ok(Present::Wait(delay)) => {
+                    ctx.request_repaint_after(delay);
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("Qubite CAD: прямой вывод вьюпорта недоступен: {error}");
+                    self.direct_viewport = None;
+                    self.view_size = (0, 0);
+                }
+            }
+        }
+        // Headless/unsupported adapter: retain the legacy CPU readback path.
+        if let Some(last) = self.last_render_at {
+            let elapsed = last.elapsed();
+            if elapsed < MIN_RENDER_INTERVAL {
+                ctx.request_repaint_after(MIN_RENDER_INTERVAL - elapsed);
+                return;
+            }
+        }
+
+        if self.renderer.is_none() || self.view_size != size {
+            match OffscreenRenderer::new(size.0, size.1) {
+                Ok(renderer) => {
+                    self.renderer = Some(renderer);
+                    self.view_size = size;
+                }
+                Err(err) => {
+                    self.status = Status::Error(format!("вьюпорт не смог создать рендерер: {err}"));
+                    self.dirty = false;
+                    return;
+                }
+            }
+        }
+
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
