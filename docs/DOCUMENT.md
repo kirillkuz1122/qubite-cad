@@ -69,3 +69,23 @@ rebases references. MCP does not accept paths or touch the filesystem and may
 reject snapshots/responses beyond its model size budget. Neither transport
 builds geometry, computes collisions or solves joints; these are rigid
 placement transforms only.
+
+### Native placement workspace
+
+Open an assembly-root `.qcad.json` in the desktop app (Open, drag-and-drop, or
+`qc-gui examples/documents/wall-shelf.qcad.json`). The viewport shows the
+complete set of built bodies, and rows identify leaf occurrences by their
+stable instance paths. Select a row to outline that placement and edit X/Y/Z
+in its parent frame. The existing quaternion is preserved. Use placement
+Undo/Redo or the corresponding shortcuts, then **Save a new copy** to an
+unused `.qcad.json` path. Reopen the copy to verify its placements; the
+original file is never overwritten. Relative STEP references are rebased by
+the document writer when saving into another directory. Open/reload/close
+use the usual unsaved-changes guard.
+
+This is a placement workspace: it does not author component definitions,
+rotate instances, resolve joints/collisions, or offer part printing/export.
+A failed body build or viewport-size limit leaves the previous complete scene
+in place and shows an error. This native slice supports up to 64 leaf
+placements and 500,000 combined preview vertices; larger documents can still
+be inspected with the CLI.

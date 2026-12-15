@@ -59,6 +59,7 @@ mod params;
 use params::*;
 mod storage;
 pub use storage::*;
+mod assembly;
 mod direct_viewport;
 mod render;
 use render::*;
@@ -661,6 +662,7 @@ impl UndoStack {
 /// Приложение eframe: 3D-вьюпорт + боковая панель детали.
 pub struct QcApp {
     part: Option<Part>,
+    assembly: Option<assembly::AssemblyWorkspace>,
     studio: StudioState,
     operation: Option<OperationDraft>,
     /// Камера отрисованного изображения, чтобы попадание при орбите не опережало кадр.
@@ -816,6 +818,7 @@ impl QcApp {
     pub fn new(initial: Option<PathBuf>) -> Self {
         let mut app = Self {
             part: None,
+            assembly: None,
             studio: StudioState::default(),
             operation: None,
             frame_camera: None,
@@ -1053,6 +1056,9 @@ impl QcApp {
     /// камеру. При ошибке статус становится [`Status::Error`], а уже
     /// показанная деталь остаётся на экране.
     pub fn load_part(&mut self, path: &Path) -> Result<(), CadError> {
+        if assembly::is_assembly_path(path) {
+            return self.open_assembly_file(path);
+        }
         let part = match Part::from_file(path) {
             Ok(part) => part,
             Err(err) => {
@@ -1119,6 +1125,7 @@ impl QcApp {
         self.studio.body_selected = false;
         self.studio.picked_point = None;
         self.eval_cache = cache;
+        self.assembly = None;
         self.part = Some(part);
         self.apply_report_parts(report, meshed);
         if let Some(stats) = self.stats {
@@ -2057,6 +2064,7 @@ impl QcApp {
             return PanelAction::None;
         };
         if self.part.is_none()
+            && self.assembly.is_none()
             && !matches!(shortcut, Shortcut::Open | Shortcut::Help | Shortcut::Quit)
         {
             return PanelAction::None;
@@ -2312,7 +2320,9 @@ impl QcApp {
             self.flush_close(ui.ctx());
             return;
         }
-        self.poll_palette_open(ui.ctx());
+        if self.assembly.is_none() {
+            self.poll_palette_open(ui.ctx());
+        }
         if self.part.is_some() && self.change_seq != self.autosaved_seq {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -2334,6 +2344,11 @@ impl QcApp {
             && !dropped.is_empty()
         {
             self.handle_dropped_paths(&dropped);
+        }
+
+        if self.assembly.is_some() {
+            self.draw_assembly(ui);
+            return;
         }
 
         egui::Panel::top("qc-top-menu")
@@ -2802,9 +2817,9 @@ impl QcApp {
         match dialog {
             Dialog::None => {}
             Dialog::Open => {
-                window("Открыть part.json").show(ctx, |ui| {
+                window("Открыть файл CAD").show(ctx, |ui| {
                     ui.set_min_width(420.0);
-                    ui.label("Путь к файлу детали:");
+                    ui.label("Путь к файлу детали или сборки .qcad.json:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.path_input)
                             .desired_width(400.0)
@@ -2826,7 +2841,11 @@ impl QcApp {
                 egui::Modal::new(egui::Id::unique("qc-save-as")).show(ctx, |ui| {
                     ui.set_min_width(420.0);
                     ui.heading("Сохранить как");
-                    ui.label("Путь для сохранения part.json:");
+                    ui.label(if self.assembly.is_some() {
+                        "Путь к новой копии .qcad.json:"
+                    } else {
+                        "Путь для сохранения part.json:"
+                    });
                     ui.add(
                         egui::TextEdit::singleline(&mut self.save_as_path)
                             .desired_width(400.0)
