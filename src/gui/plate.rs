@@ -233,7 +233,10 @@ impl QcApp {
                 [max[0] as f32, max[1] as f32, max[2] as f32],
             ));
         }
-        self.stats.map(|stats| stats.bbox)
+        self.assembly
+            .as_ref()
+            .and_then(|assembly| assembly.bounds)
+            .or_else(|| self.stats.map(|stats| stats.bbox))
     }
 
     /// Пересобирает сводную сетку плиты и вписывает камеру в её габарит.

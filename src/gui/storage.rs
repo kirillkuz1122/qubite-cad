@@ -361,7 +361,7 @@ pub(crate) struct PendingRestore {
 impl QcApp {
     /// Заголовок окна: имя файла и пометка несохранённых правок.
     pub fn window_title(&self) -> String {
-        if self.part.is_none() {
+        if self.part.is_none() && self.assembly.is_none() {
             return WINDOW_TITLE.to_string();
         }
         let name = self
@@ -380,7 +380,7 @@ impl QcApp {
 
     /// Есть ли несохранённые правки текущей детали.
     pub fn has_unsaved_changes(&self) -> bool {
-        self.part.is_some() && self.unsaved
+        (self.part.is_some() || self.assembly.is_some()) && self.unsaved
     }
 
     /// Описание отложенного действия, ждущего подтверждения из-за
@@ -501,7 +501,8 @@ impl QcApp {
         }
     }
 
-    fn clear_studio_project(&mut self) {
+    pub(super) fn clear_studio_project(&mut self) {
+        self.assembly = None;
         self.cancel_studio_operation();
         self.part = None;
         self.part_path = None;
@@ -573,6 +574,11 @@ impl QcApp {
             UnsavedDecision::Cancel => Ok(()),
             UnsavedDecision::Discard => self.execute_pending(pending.action),
             UnsavedDecision::Save => {
+                if self.assembly.is_some() {
+                    self.pending_unsaved = Some(pending);
+                    self.open_save_as();
+                    return Ok(());
+                }
                 let Some(target) = self.part_path.clone() else {
                     self.pending_unsaved = Some(pending);
                     self.open_save_as();
@@ -636,10 +642,18 @@ impl QcApp {
     }
 
     pub(super) fn open_save_as(&mut self) {
-        self.save_as_path = self
-            .part_path
-            .as_ref()
-            .map_or_else(|| self.save_path.clone(), |path| path.display().to_string());
+        self.save_as_path = if self.assembly.is_some() {
+            self.part_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new("assembly.qcad.json"))
+                .with_file_name("assembly-copy.qcad.json")
+                .display()
+                .to_string()
+        } else {
+            self.part_path
+                .as_ref()
+                .map_or_else(|| self.save_path.clone(), |path| path.display().to_string())
+        };
         self.save_as_error = None;
         self.overwrite_save_as = None;
         self.dialog = Dialog::SaveAs;
@@ -650,6 +664,10 @@ impl QcApp {
     }
 
     pub(super) fn save_default(&mut self) {
+        if self.assembly.is_some() {
+            self.open_save_as();
+            return;
+        }
         if let Some(path) = self.part_path.clone() {
             if let Err(err) = self.save_part(&path) {
                 let _ = self.fail(err);
@@ -668,7 +686,11 @@ impl QcApp {
         } else {
             PathBuf::from(self.save_as_path.trim())
         };
-        let outcome = self.try_save_as(&target, overwrite);
+        let outcome = if self.assembly.is_some() {
+            self.save_assembly_copy(&target).map(|()| true)
+        } else {
+            self.try_save_as(&target, overwrite)
+        };
         match outcome {
             Ok(false) => {} // Для другого существующего файла спрашиваем явно.
             Ok(true) => {
@@ -849,6 +871,11 @@ impl QcApp {
             .part
             .as_ref()
             .map(|part| part.name.clone())
+            .or_else(|| {
+                self.assembly
+                    .as_ref()
+                    .map(|assembly| assembly.document().name().to_string())
+            })
             .unwrap_or_else(|| "Деталь".to_string());
         let mut decision = None;
         egui::Window::new("Несохранённые изменения")
@@ -857,7 +884,7 @@ impl QcApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_min_width(440.0);
-                ui.label(format!("Деталь «{part_name}» изменена."));
+                ui.label(format!("Документ «{part_name}» изменён."));
                 ui.label(format!("Сохранить изменения перед действием «{label}»?"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {

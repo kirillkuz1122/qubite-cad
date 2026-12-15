@@ -15,7 +15,12 @@ impl QcApp {
             .and_then(OperationDraft::preview_mesh)
             .is_some();
         let show_plate = self.studio.tab == StudioTab::Print && self.plate_mesh.is_some();
-        if self.part.is_none() && !show_plate && !preview && self.operation.is_none() {
+        if self.part.is_none()
+            && self.assembly.is_none()
+            && !show_plate
+            && !preview
+            && self.operation.is_none()
+        {
             self.frame_camera = None;
             return self.studio_start_canvas(ui);
         }
@@ -79,7 +84,8 @@ impl QcApp {
                         self.dirty = true;
                     }
                 }
-                if !preview
+                if self.assembly.is_none()
+                    && !preview
                     && self.operation.is_none()
                     && !show_plate
                     && !shift
@@ -156,6 +162,31 @@ impl QcApp {
             {
                 painter.circle_stroke(point, 5.0, egui::Stroke::new(1.5, colors.accent));
                 painter.circle_filled(point, 2.0, colors.accent);
+            }
+        }
+
+        if let Some((lo, hi)) = self
+            .assembly
+            .as_ref()
+            .and_then(assembly::AssemblyWorkspace::selected_bounds)
+            && self.frame_camera.is_some()
+        {
+            let corners: Vec<_> = (0..8)
+                .map(|mask| {
+                    let p =
+                        std::array::from_fn(|i| if mask & (1 << i) == 0 { lo[i] } else { hi[i] });
+                    screen_point(cam, rect, aspect, p)
+                })
+                .collect();
+            for a in 0..8 {
+                for j in [1, 2, 4] {
+                    let b = a ^ j;
+                    if a < b
+                        && let (Some(a), Some(b)) = (corners[a], corners[b])
+                    {
+                        painter.line_segment([a, b], egui::Stroke::new(1.3, colors.accent));
+                    }
+                }
             }
         }
 
