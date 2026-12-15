@@ -33,6 +33,14 @@ impl QcApp {
                     {
                         action = PanelAction::OpenDialog;
                     }
+                    ui.add_space(8.0);
+                    if ui
+                        .add_sized([240.0, 30.0], egui::Button::new("Монтажный кронштейн…"))
+                        .on_hover_text("Г-образная деталь с двумя редактируемыми отверстиями")
+                        .clicked()
+                    {
+                        action = PanelAction::BracketDialog;
+                    }
                     ui.add_space(16.0);
                     ui.separator();
                     if ui.button("Быстрая заготовка: куб 20 мм").clicked() {

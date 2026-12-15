@@ -18,6 +18,7 @@ pub(crate) enum Dialog {
     HoleWizard,
     ImportStep,
     Params,
+    Bracket,
     /// Окно «Плита»: несколько деталей на столе, автораскладка, экспорт 3MF.
     Plate,
     /// Окно «Шаблоны печати»: карточки шаблонов с параметрами.
@@ -87,6 +88,8 @@ pub(crate) enum PanelAction {
     StartSketch,
     /// Начать первую деталь с пустого эскиза и контекстных подсказок.
     StartFirstPart,
+    BracketDialog,
+    ApplyBracket,
     /// Собрать профиль эскиза и создать фичу Extrude.
     SketchDone,
     /// Выйти из эскиза без создания фичи.
