@@ -24,6 +24,7 @@
 //! [`egui::TextureHandle`], созданную при первом кадре и обновляемую через
 //! [`egui::TextureHandle::set`], а не пересоздаваемую каждый кадр.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +34,7 @@ use eframe::egui;
 
 use crate::atomic;
 use crate::error::CadError;
+use crate::expr::{self, ParamValue};
 use crate::history::{self, HistoryCommand};
 use crate::io;
 use crate::part::{
@@ -1906,6 +1908,17 @@ enum Dialog {
     CheckPrint,
     HoleWizard,
     ImportStep,
+    Params,
+}
+
+/// Отложенное действие окна «Параметры».
+enum ParamsPending {
+    /// Изменить существующий параметр.
+    Set(String, String),
+    /// Добавить новый параметр.
+    Add(String, String),
+    /// Удалить параметр.
+    Remove(String),
 }
 
 /// Действие кнопки панели/меню/тулбара/диалога. Выполняется после построения
@@ -1941,6 +1954,8 @@ enum PanelAction {
     HoleWizardDialog,
     /// Создать отверстие по параметрам мастера.
     CreateHole,
+    /// Открыть окно «Параметры».
+    ParamsDialog,
     /// Открыть диалог импорта STEP.
     ImportStepDialog,
     /// Импортировать STEP из указанного пути.
@@ -1979,6 +1994,114 @@ enum TimelineAction {
     RollbackEnd,
     /// Переименовать фичу.
     Rename(usize, String),
+}
+
+/// Путь к числовому полю в JSON-описании фичи.
+#[derive(Debug, Clone, Copy)]
+enum JsonPath {
+    /// Скалярное поле верхнего уровня (например, `radius`).
+    Scalar(&'static str),
+    /// Элемент массива верхнего уровня (например, `size[1]`).
+    Item(&'static str, usize),
+}
+
+impl JsonPath {
+    fn slot_mut(self, value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
+        let obj = value.as_object_mut()?;
+        match self {
+            Self::Scalar(key) => Some(
+                obj.entry(key.to_string())
+                    .or_insert(serde_json::Value::Null),
+            ),
+            Self::Item(key, index) => {
+                let items = obj
+                    .entry(key.to_string())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                items.as_array_mut()?.get_mut(index)
+            }
+        }
+    }
+
+    fn set_number(self, value: &mut serde_json::Value, number: f64) -> bool {
+        let Some(number) = serde_json::Number::from_f64(number) else {
+            return false;
+        };
+        match self.slot_mut(value) {
+            Some(slot) => {
+                *slot = serde_json::Value::Number(number);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn set_string(self, value: &mut serde_json::Value, text: &str) -> bool {
+        match self.slot_mut(value) {
+            Some(slot) => {
+                *slot = serde_json::Value::String(text.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Разбор полей черновика фичи: числа и выражения; исходные строки выражений
+/// запоминаются вместе с JSON-путями для `expression_sources`.
+struct FieldParser<'a> {
+    env: &'a BTreeMap<String, f64>,
+    expressions: Vec<(JsonPath, String)>,
+}
+
+impl FieldParser<'_> {
+    fn float(&mut self, field: &str, path: JsonPath, raw: &str) -> Result<f64, CadError> {
+        self.float_opt(field, Some(path), raw)
+    }
+
+    fn float_opt(
+        &mut self,
+        field: &str,
+        path: Option<JsonPath>,
+        raw: &str,
+    ) -> Result<f64, CadError> {
+        let text = raw.trim();
+        if text.parse::<f64>().is_ok() {
+            return parse_number(field, raw);
+        }
+        let value = expr::evaluate(text, self.env)
+            .map_err(|err| CadError::InvalidParameter(format!("{field}: {err}")))?;
+        if !value.is_finite() {
+            return Err(CadError::InvalidParameter(format!(
+                "{field}: выражение «{text}» не является конечным числом"
+            )));
+        }
+        if let Some(path) = path {
+            self.expressions.push((path, text.to_string()));
+        }
+        Ok(value)
+    }
+
+    fn uint(&self, field: &str, raw: &str) -> Result<u32, CadError> {
+        parse_uint(field, raw)
+    }
+}
+
+/// Исходное выражение поля фичи из `source` (если оно там есть), иначе число.
+fn source_text(
+    source: Option<&serde_json::Value>,
+    key: &str,
+    index: Option<usize>,
+    number: f64,
+) -> String {
+    let value = source.and_then(|value| value.get(key));
+    let value = match index {
+        Some(index) => value.and_then(|value| value.get(index)),
+        None => value,
+    };
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format_value(number))
 }
 
 /// Черновик редактора выбранной фичи.
@@ -2051,15 +2174,16 @@ impl FeatureEditor {
     }
 
     /// Заполняет черновик значениями фичи (неизменяемые поля остаются как есть,
-    /// если фича `None`).
-    fn sync(&mut self, feature: Option<&Feature>) {
+    /// если фича `None`). `source` — исходный JSON фичи с выражениями: строки
+    /// показываются в полях вместо разрешённых чисел.
+    fn sync(&mut self, feature: Option<&Feature>, source: Option<&serde_json::Value>) {
         let Some(feature) = feature else {
             return;
         };
         match feature.kind.clone() {
             FeatureKind::Box { size, at, mode } => {
-                self.size = std::array::from_fn(|i| format_value(size[i]));
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.size = std::array::from_fn(|i| source_text(source, "size", Some(i), size[i]));
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Cylinder {
@@ -2069,16 +2193,16 @@ impl FeatureEditor {
                 mode,
                 ..
             } => {
-                self.radius = format_value(radius);
-                self.height = format_value(height);
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.radius = source_text(source, "radius", None, radius);
+                self.height = source_text(source, "height", None, height);
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Sphere {
                 radius, at, mode, ..
             } => {
-                self.radius = format_value(radius);
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.radius = source_text(source, "radius", None, radius);
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Cone {
@@ -2088,16 +2212,16 @@ impl FeatureEditor {
                 mode,
                 ..
             } => {
-                self.radius = format_value(radius);
-                self.height = format_value(height);
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.radius = source_text(source, "radius", None, radius);
+                self.height = source_text(source, "height", None, height);
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::SketchExtrude {
                 height, at, mode, ..
             } => {
-                self.height = format_value(height);
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.height = source_text(source, "height", None, height);
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Revolve {
@@ -2108,15 +2232,15 @@ impl FeatureEditor {
             } => {
                 // Угол живёт в поле `height`: отдельного поля в черновике нет,
                 // а в редакторе это единственный числовой параметр фичи.
-                self.height = format_value(angle_deg);
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.height = source_text(source, "angle_deg", None, angle_deg);
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::FilletAll { radius } => {
-                self.radius = format_value(radius);
+                self.radius = source_text(source, "radius", None, radius);
             }
             FeatureKind::ChamferAll { distance } => {
-                self.radius = format_value(distance);
+                self.radius = source_text(source, "distance", None, distance);
             }
             FeatureKind::Hole {
                 radius,
@@ -2124,9 +2248,11 @@ impl FeatureEditor {
                 at,
                 mode,
             } => {
-                self.radius = format_value(radius);
-                self.depth = depth.map(format_value).unwrap_or_default();
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.radius = source_text(source, "radius", None, radius);
+                self.depth = depth
+                    .map(|depth| source_text(source, "depth", None, depth))
+                    .unwrap_or_default();
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Extrude {
@@ -2137,25 +2263,25 @@ impl FeatureEditor {
                 mode,
                 ..
             } => {
-                self.height = format_value(height);
+                self.height = source_text(source, "height", None, height);
                 self.symmetric = symmetric;
                 self.on_plane = on_plane.unwrap_or_else(|| "xy".to_string());
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Shell {
                 thickness,
                 open_top,
             } => {
-                self.thickness = format_value(thickness);
+                self.thickness = source_text(source, "thickness", None, thickness);
                 self.open_top = open_top;
             }
             FeatureKind::FilletEdges { radius, edges } => {
-                self.radius = format_value(radius);
+                self.radius = source_text(source, "radius", None, radius);
                 self.edges = serde_json::to_string(&edges).unwrap_or_default();
             }
             FeatureKind::ChamferEdges { distance, edges } => {
-                self.radius = format_value(distance);
+                self.radius = source_text(source, "distance", None, distance);
                 self.edges = serde_json::to_string(&edges).unwrap_or_default();
             }
             FeatureKind::LinearPattern {
@@ -2167,15 +2293,19 @@ impl FeatureEditor {
             } => {
                 self.of = of.to_string();
                 self.count = count.to_string();
-                self.step = [format_value(dx), format_value(dy), format_value(dz)];
+                self.step = [
+                    source_text(source, "dx", None, dx),
+                    source_text(source, "dy", None, dy),
+                    source_text(source, "dz", None, dz),
+                ];
             }
             FeatureKind::Mirror { of, plane, offset } => {
                 self.of = of.to_string();
                 self.mirror_plane = plane;
-                self.offset = format_value(offset);
+                self.offset = source_text(source, "offset", None, offset);
             }
             FeatureKind::Step { at, mode, .. } => {
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Loft { mode, .. } => {
@@ -2187,8 +2317,8 @@ impl FeatureEditor {
             FeatureKind::Coil {
                 radius, at, mode, ..
             } => {
-                self.radius = format_value(radius);
-                self.at = std::array::from_fn(|i| format_value(at[i]));
+                self.radius = source_text(source, "radius", None, radius);
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
                 self.mode = mode;
             }
             FeatureKind::Scale { .. }
@@ -2201,56 +2331,76 @@ impl FeatureEditor {
     }
 
     /// Меняет выбранную фичу и подтягивает её параметры в черновик.
-    fn select(&mut self, index: Option<usize>, feature: Option<&Feature>) {
+    fn select(
+        &mut self,
+        index: Option<usize>,
+        feature: Option<&Feature>,
+        source: Option<&serde_json::Value>,
+    ) {
         self.selected = index;
         if feature.is_some() {
-            self.sync(feature);
+            self.sync(feature, source);
         }
     }
 
     /// Собирает новую фичу того же типа из полей черновика; `base` даёт
     /// неизменяемые поля (`segments`, `id`, `name`, `enabled`) и определяет
-    /// вариант `FeatureKind`.
-    fn parse(&self, base: &Feature) -> Result<Feature, CadError> {
+    /// вариант `FeatureKind`. В числовых полях допускаются числа и выражения:
+    /// они вычисляются по `env`, а исходные строки возвращаются вторым
+    /// элементом как JSON для `expression_sources`.
+    fn parse(
+        &self,
+        base: &Feature,
+        env: &BTreeMap<String, f64>,
+    ) -> Result<(Feature, Option<serde_json::Value>), CadError> {
+        let mut parser = FieldParser {
+            env,
+            expressions: Vec::new(),
+        };
+        let at_paths = [
+            feature_field_path(&base.kind, "at_x").ok(),
+            feature_field_path(&base.kind, "at_y").ok(),
+            feature_field_path(&base.kind, "at_z").ok(),
+        ];
         let at = [
-            parse_number("at.x", &self.at[0])?,
-            parse_number("at.y", &self.at[1])?,
-            parse_number("at.z", &self.at[2])?,
+            parser.float_opt("at.x", at_paths[0], &self.at[0])?,
+            parser.float_opt("at.y", at_paths[1], &self.at[1])?,
+            parser.float_opt("at.z", at_paths[2], &self.at[2])?,
         ];
         let mode = self.mode;
         let kind = match base.kind.clone() {
             FeatureKind::Box { .. } => FeatureKind::Box {
                 size: [
-                    parse_number("size.x", &self.size[0])?,
-                    parse_number("size.y", &self.size[1])?,
-                    parse_number("size.z", &self.size[2])?,
+                    parser.float("size.x", JsonPath::Item("size", 0), &self.size[0])?,
+                    parser.float("size.y", JsonPath::Item("size", 1), &self.size[1])?,
+                    parser.float("size.z", JsonPath::Item("size", 2), &self.size[2])?,
                 ],
                 at,
                 mode,
             },
             FeatureKind::Cylinder { segments, .. } => FeatureKind::Cylinder {
-                radius: parse_number("radius", &self.radius)?,
-                height: parse_number("height", &self.height)?,
+                radius: parser.float("radius", JsonPath::Scalar("radius"), &self.radius)?,
+                height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
                 segments,
                 at,
                 mode,
             },
             FeatureKind::Sphere { segments, .. } => FeatureKind::Sphere {
-                radius: parse_number("radius", &self.radius)?,
+                radius: parser.float("radius", JsonPath::Scalar("radius"), &self.radius)?,
                 segments,
                 at,
                 mode,
             },
             FeatureKind::Cone { segments, .. } => FeatureKind::Cone {
-                radius: parse_number("radius", &self.radius)?,
-                height: parse_number("height", &self.height)?,
+                radius: parser.float("radius", JsonPath::Scalar("radius"), &self.radius)?,
+                height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
                 segments,
                 at,
                 mode,
             },
             FeatureKind::Extrude { profile, .. } => FeatureKind::Extrude {
                 profile,
-                height: parse_number("height", &self.height)?,
+                height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
                 symmetric: self.symmetric,
                 on_plane: parse_optional_plane(&self.on_plane),
                 at,
@@ -2258,55 +2408,63 @@ impl FeatureEditor {
             },
             FeatureKind::SketchExtrude { sketch, .. } => FeatureKind::SketchExtrude {
                 sketch,
-                height: parse_number("height", &self.height)?,
+                height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
                 at,
                 mode,
             },
             FeatureKind::Revolve { profile, .. } => FeatureKind::Revolve {
                 profile,
-                angle_deg: parse_number("angle_deg", &self.height)?,
+                angle_deg: parser.float(
+                    "angle_deg",
+                    JsonPath::Scalar("angle_deg"),
+                    &self.height,
+                )?,
                 at,
                 mode,
             },
             FeatureKind::FilletAll { .. } => FeatureKind::FilletAll {
-                radius: parse_number("radius", &self.radius)?,
+                radius: parser.float("radius", JsonPath::Scalar("radius"), &self.radius)?,
             },
             FeatureKind::ChamferAll { .. } => FeatureKind::ChamferAll {
-                distance: parse_number("distance", &self.radius)?,
+                distance: parser.float("distance", JsonPath::Scalar("distance"), &self.radius)?,
             },
             FeatureKind::Hole { .. } => FeatureKind::Hole {
-                radius: parse_number("radius", &self.radius)?,
+                radius: parser.float("radius", JsonPath::Scalar("radius"), &self.radius)?,
                 depth: if self.depth.trim().is_empty() {
                     None
                 } else {
-                    Some(parse_number("depth", &self.depth)?)
+                    Some(parser.float("depth", JsonPath::Scalar("depth"), &self.depth)?)
                 },
                 at,
                 mode,
             },
             FeatureKind::Shell { .. } => FeatureKind::Shell {
-                thickness: parse_number("thickness", &self.thickness)?,
+                thickness: parser.float(
+                    "thickness",
+                    JsonPath::Scalar("thickness"),
+                    &self.thickness,
+                )?,
                 open_top: self.open_top,
             },
             FeatureKind::FilletEdges { .. } => FeatureKind::FilletEdges {
-                radius: parse_number("radius", &self.radius)?,
+                radius: parser.float("radius", JsonPath::Scalar("radius"), &self.radius)?,
                 edges: parse_edges(&self.edges)?,
             },
             FeatureKind::ChamferEdges { .. } => FeatureKind::ChamferEdges {
-                distance: parse_number("distance", &self.radius)?,
+                distance: parser.float("distance", JsonPath::Scalar("distance"), &self.radius)?,
                 edges: parse_edges(&self.edges)?,
             },
             FeatureKind::LinearPattern { .. } => FeatureKind::LinearPattern {
-                of: parse_uint("of", &self.of)? as usize,
-                dx: parse_number("dx", &self.step[0])?,
-                dy: parse_number("dy", &self.step[1])?,
-                dz: parse_number("dz", &self.step[2])?,
-                count: parse_uint("count", &self.count)?,
+                of: parser.uint("of", &self.of)? as usize,
+                dx: parser.float("dx", JsonPath::Scalar("dx"), &self.step[0])?,
+                dy: parser.float("dy", JsonPath::Scalar("dy"), &self.step[1])?,
+                dz: parser.float("dz", JsonPath::Scalar("dz"), &self.step[2])?,
+                count: parser.uint("count", &self.count)?,
             },
             FeatureKind::Mirror { .. } => FeatureKind::Mirror {
-                of: parse_uint("of", &self.of)? as usize,
+                of: parser.uint("of", &self.of)? as usize,
                 plane: self.mirror_plane.trim().to_string(),
-                offset: parse_number("offset", &self.offset)?,
+                offset: parser.float("offset", JsonPath::Scalar("offset"), &self.offset)?,
             },
             FeatureKind::Step { path, scale, .. } => FeatureKind::Step {
                 path,
@@ -2340,7 +2498,7 @@ impl FeatureEditor {
                 handedness,
                 ..
             } => FeatureKind::Coil {
-                radius: parse_number("radius", &self.radius)?,
+                radius: parser.float("radius", JsonPath::Scalar("radius"), &self.radius)?,
                 wire_radius,
                 pitch,
                 turns,
@@ -2364,14 +2522,55 @@ impl FeatureEditor {
                 base.kind.clone()
             }
         };
-        Ok(Feature {
+        let feature = Feature {
             id: base.id,
             name: base.name.clone(),
             enabled: base.enabled,
             folder: base.folder,
             kind,
-        })
+        };
+        let source = if parser.expressions.is_empty() {
+            None
+        } else {
+            let mut value = serde_json::to_value(&feature)
+                .map_err(|err| CadError::InvalidParameter(format!("сериализация фичи: {err}")))?;
+            for (path, text) in &parser.expressions {
+                if !path.set_string(&mut value, text) {
+                    return Err(CadError::InvalidParameter(format!(
+                        "поле фичи для выражения «{text}» не найдено"
+                    )));
+                }
+            }
+            Some(value)
+        };
+        Ok((feature, source))
     }
+}
+
+/// Черновик окна «Параметры»: строки таблицы и поля нового параметра.
+#[derive(Debug, Clone, Default)]
+struct ParameterRow {
+    /// Имя параметра.
+    name: String,
+    /// Текст выражения или числа (редактируется в поле).
+    expression: String,
+    /// Вычисленное значение, если выражение разрешилось.
+    resolved: Option<f64>,
+    /// Текст ошибки выражения, если есть.
+    error: Option<String>,
+}
+
+/// Состояние окна «Параметры» в [`QcApp`].
+#[derive(Debug, Clone, Default)]
+struct ParametersEditor {
+    /// Текущие параметры детали.
+    rows: Vec<ParameterRow>,
+    /// Имя нового параметра.
+    new_name: String,
+    /// Значение нового параметра (число или выражение).
+    new_value: String,
+    /// Текст последней ошибки окна.
+    error: Option<String>,
 }
 
 /// Состояние мастера отверстий.
@@ -2501,6 +2700,8 @@ pub struct QcApp {
     hole_error: Option<String>,
     /// Путь к STEP-файлу для импорта.
     import_path: String,
+    /// Состояние окна «Параметры».
+    params_editor: ParametersEditor,
 }
 
 impl QcApp {
@@ -2565,6 +2766,7 @@ impl QcApp {
             hole_wizard: HoleWizard::default(),
             hole_error: None,
             import_path: "part.step".to_string(),
+            params_editor: ParametersEditor::default(),
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
@@ -2779,7 +2981,16 @@ impl QcApp {
         let feature = selected
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
             .cloned();
-        self.editor.select(selected, feature.as_ref());
+        let source = feature
+            .as_ref()
+            .and_then(|feature| {
+                self.part
+                    .as_ref()
+                    .and_then(|part| part.feature_expression_source(feature.id))
+            })
+            .cloned();
+        self.editor
+            .select(selected, feature.as_ref(), source.as_ref());
     }
 
     /// Пересобирает деталь: тело строится до первой ошибки/маркера, статусы
@@ -2909,6 +3120,175 @@ impl QcApp {
         self.commit_part(part, &label)
     }
 
+    /// Устанавливает числовое поле фичи `index` из строки: число или выражение
+    /// (например, `width/2`). Выражение проверяется и сразу вычисляется, а его
+    /// исходная строка сохраняется в `expression_sources` (`to_json` пишет её
+    /// обратно в поле). Числовая строка заменяет выражение числом. При ошибке
+    /// (неизвестный параметр, синтаксис, недопустимое значение ядра) статус —
+    /// [`Status::Error`], а деталь не меняется.
+    ///
+    /// Ключи те же, что у [`QcApp::set_feature_param`].
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если нет детали, индекс/ключ неверны
+    /// или выражение не разрешается.
+    pub fn set_feature_expression(
+        &mut self,
+        index: usize,
+        key: &str,
+        raw: &str,
+    ) -> Result<(), CadError> {
+        let mut part = match self.part.clone() {
+            Some(part) => part,
+            None => {
+                return self.fail(CadError::InvalidParameter(
+                    "нет загруженной детали — загрузите part.json".to_string(),
+                ));
+            }
+        };
+        let Some(feature) = part.features.get(index).cloned() else {
+            return self.fail(CadError::InvalidParameter(format!(
+                "фича {index}: в детали {} фич(и)",
+                part.features.len()
+            )));
+        };
+        let path = match feature_field_path(&feature.kind, key) {
+            Ok(path) => path,
+            Err(err) => return self.fail(err),
+        };
+        let text = raw.trim();
+        if text.is_empty() {
+            return self.fail(CadError::InvalidParameter(format!(
+                "поле «{key}»: пустое значение"
+            )));
+        }
+        let mut value = part.feature_value_preserving_expressions(&feature);
+        if text.parse::<f64>().is_ok() {
+            let number = match parse_number(key, text) {
+                Ok(number) => number,
+                Err(err) => return self.fail(err),
+            };
+            if !path.set_number(&mut value, number) {
+                return self.fail(CadError::InvalidParameter(format!(
+                    "фича {index}: поле «{key}» не найдено"
+                )));
+            }
+        } else if !path.set_string(&mut value, text) {
+            return self.fail(CadError::InvalidParameter(format!(
+                "фича {index}: поле «{key}» не найдено"
+            )));
+        }
+        let base = format!("features[{index}]");
+        let resolved = match crate::part::resolve_feature_value(&value, &part.parameters, &base) {
+            Ok(resolved) => resolved,
+            Err(err) => return self.fail(err),
+        };
+        let resolved_feature: Feature = match serde_json::from_value(resolved.clone()) {
+            Ok(feature) => feature,
+            Err(err) => {
+                return self.fail(CadError::InvalidParameter(format!("{base}: {err}")));
+            }
+        };
+        if let Err(err) = validate_kind(&resolved_feature.kind) {
+            return self.fail(err);
+        }
+        let id = feature.id;
+        part.features[index] = resolved_feature;
+        if value == resolved {
+            part.clear_feature_expression_source(id);
+        } else {
+            part.set_feature_expression_source(id, value);
+        }
+        self.commit_part(part, &format!("изменить {key}"))
+    }
+
+    /// Добавляет или изменяет именованный параметр `name`: число или выражение.
+    /// После изменения пересчитываются выражения фич и тело детали.
+    /// При ошибке имени/выражения деталь не меняется, текст ошибки — в статусе
+    /// и в возвращаемом `Err`.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`] — нет детали, недопустимое имя, пустое/
+    /// битое выражение, цикл параметров или неизвестный параметр.
+    pub fn set_parameter(&mut self, name: &str, raw_value: &str) -> Result<(), CadError> {
+        let name = name.trim();
+        if let Err(err) = expr::validate_name(name) {
+            return self.fail(CadError::InvalidParameter(err.to_string()));
+        }
+        let value = match parse_parameter_value(raw_value) {
+            Ok(value) => value,
+            Err(err) => return self.fail(err),
+        };
+        let Some(mut part) = self.part.clone() else {
+            return self.fail(CadError::InvalidParameter(
+                "нет загруженной детали — загрузите part.json".to_string(),
+            ));
+        };
+        let mut params = part.parameters.clone();
+        params.insert(name.to_string(), value);
+        if let Err(err) = part.set_parameters(params) {
+            return self.fail(err);
+        }
+        self.commit_part(part, &format!("параметр {name}"))
+    }
+
+    /// Удаляет параметр `name`, если он не используется в выражениях других
+    /// параметров и фич (иначе пересчёт возвращает ошибку и параметр остаётся).
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`] — нет детали или параметра, либо после
+    /// удаления выражения перестают разрешаться.
+    pub fn remove_parameter(&mut self, name: &str) -> Result<(), CadError> {
+        let name = name.trim();
+        let Some(mut part) = self.part.clone() else {
+            return self.fail(CadError::InvalidParameter(
+                "нет загруженной детали — загрузите part.json".to_string(),
+            ));
+        };
+        if !part.parameters.contains_key(name) {
+            return self.fail(CadError::InvalidParameter(format!(
+                "параметр «{name}» не найден"
+            )));
+        }
+        let mut params = part.parameters.clone();
+        params.remove(name);
+        if let Err(err) = part.set_parameters(params) {
+            return self.fail(err);
+        }
+        self.commit_part(part, &format!("удалить параметр {name}"))
+    }
+
+    /// Открывает окно «Параметры» и перечитывает таблицу параметров детали.
+    pub fn open_parameters_dialog(&mut self) {
+        self.reload_parameters_editor();
+        self.dialog = Dialog::Params;
+    }
+
+    /// Перечитывает таблицу параметров детали в окно «Параметры».
+    fn reload_parameters_editor(&mut self) {
+        let mut rows = Vec::new();
+        if let Some(part) = &self.part {
+            let detailed = expr::resolve_parameters_detailed(&part.parameters);
+            for (name, value) in &part.parameters {
+                rows.push(ParameterRow {
+                    name: name.clone(),
+                    expression: match value {
+                        ParamValue::Number(number) => format_value(*number),
+                        ParamValue::Text(text) => text.clone(),
+                    },
+                    resolved: detailed.values.get(name).copied(),
+                    error: detailed
+                        .errors
+                        .get(name)
+                        .map(ToString::to_string)
+                        .or_else(|| detailed.fatal.as_ref().map(ToString::to_string)),
+                });
+            }
+        }
+        self.params_editor.rows = rows;
+        self.params_editor.error = None;
+    }
+
     /// Меняет режим применения фичи (`add`/`cut`/`intersect`) и пересобирает
     /// деталь. Недопустимый режим (например, `cut` у первой фичи) даёт ошибку,
     /// не меняя текущее тело.
@@ -2968,9 +3348,15 @@ impl QcApp {
                     self.part.as_ref().map_or(0, |part| part.features.len())
                 )));
             };
-            self.editor.select(Some(index), Some(&feature));
+            let source = self
+                .part
+                .as_ref()
+                .and_then(|part| part.feature_expression_source(feature.id))
+                .cloned();
+            self.editor
+                .select(Some(index), Some(&feature), source.as_ref());
         } else {
-            self.editor.select(None, None);
+            self.editor.select(None, None, None);
         }
         Ok(())
     }
@@ -2998,8 +3384,12 @@ impl QcApp {
                 part.features.len()
             )));
         };
-        let edited = match self.editor.parse(&base) {
-            Ok(feature) => feature,
+        let env = match part.resolved_parameters() {
+            Ok(env) => env,
+            Err(err) => return self.fail(err),
+        };
+        let (edited, source) = match self.editor.parse(&base, &env) {
+            Ok(parsed) => parsed,
             Err(err) => return self.fail(err),
         };
         if let Err(err) = validate_kind(&edited.kind) {
@@ -3007,7 +3397,10 @@ impl QcApp {
         }
         let id = edited.id;
         part.features[index] = edited;
-        part.clear_feature_expression_source(id);
+        match source {
+            Some(source) => part.set_feature_expression_source(id, source),
+            None => part.clear_feature_expression_source(id),
+        }
         self.commit_part(part, "изменить параметры фичи")
     }
 
@@ -3018,7 +3411,16 @@ impl QcApp {
         let feature = selected
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
             .cloned();
-        self.editor.select(selected, feature.as_ref());
+        let source = feature
+            .as_ref()
+            .and_then(|feature| {
+                self.part
+                    .as_ref()
+                    .and_then(|part| part.feature_expression_source(feature.id))
+            })
+            .cloned();
+        self.editor
+            .select(selected, feature.as_ref(), source.as_ref());
     }
 
     /// Вставляет фичу в активную часть истории: на позицию маркера `rollback`
@@ -4403,6 +4805,14 @@ impl QcApp {
                     action = PanelAction::DeleteSelected;
                     ui.close();
                 }
+                ui.separator();
+                if ui
+                    .add_enabled(has_part, egui::Button::new("Параметры…"))
+                    .clicked()
+                {
+                    action = PanelAction::ParamsDialog;
+                    ui.close();
+                }
             });
 
             ui.menu_button("Вид", |ui| {
@@ -5025,6 +5435,116 @@ impl QcApp {
                     });
                 });
             }
+            Dialog::Params => {
+                let mut pending: Option<ParamsPending> = None;
+                window("Параметры").show(ctx, |ui| {
+                    ui.set_min_width(540.0);
+                    if self.params_editor.rows.is_empty() {
+                        ui.weak("Параметров нет — добавьте ниже.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("qc-params-list")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("qc-params-grid")
+                                    .num_columns(4)
+                                    .spacing([8.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.strong("Имя");
+                                        ui.strong("Выражение / число");
+                                        ui.strong("Значение");
+                                        ui.label("");
+                                        ui.end_row();
+                                        for row in &mut self.params_editor.rows {
+                                            ui.monospace(&row.name);
+                                            let response = ui.add(
+                                                egui::TextEdit::singleline(&mut row.expression)
+                                                    .id_salt(("qc-param", &row.name))
+                                                    .desired_width(180.0)
+                                                    .hint_text("число или выражение"),
+                                            );
+                                            let enter = response.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if let Some(value) = row.resolved {
+                                                ui.label(format_value(value));
+                                            } else if let Some(error) = &row.error {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(230, 110, 100),
+                                                    error,
+                                                );
+                                            } else {
+                                                ui.weak("—");
+                                            }
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Применить").clicked() || enter
+                                                {
+                                                    pending = Some(ParamsPending::Set(
+                                                        row.name.clone(),
+                                                        row.expression.trim().to_string(),
+                                                    ));
+                                                }
+                                                if ui.small_button("Удалить").clicked() {
+                                                    pending = Some(ParamsPending::Remove(
+                                                        row.name.clone(),
+                                                    ));
+                                                }
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Новый параметр:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.params_editor.new_name)
+                                .desired_width(110.0)
+                                .hint_text("имя"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.params_editor.new_value)
+                                .desired_width(160.0)
+                                .hint_text("число или выражение"),
+                        );
+                        if ui.button("Добавить").clicked() {
+                            pending = Some(ParamsPending::Add(
+                                self.params_editor.new_name.trim().to_string(),
+                                self.params_editor.new_value.trim().to_string(),
+                            ));
+                        }
+                    });
+                    ui.weak("Выражения: + - * / ^, sqrt, min, max, pi; имена — A-Za-z_0-9");
+                    if let Some(error) = &self.params_editor.error {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 110, 100),
+                            format!("Ошибка: {error}"),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                });
+                if let Some(pending) = pending {
+                    let outcome = match &pending {
+                        ParamsPending::Set(name, value) | ParamsPending::Add(name, value) => {
+                            self.set_parameter(name, value)
+                        }
+                        ParamsPending::Remove(name) => self.remove_parameter(name),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            if matches!(pending, ParamsPending::Add(..)) {
+                                self.params_editor.new_name.clear();
+                                self.params_editor.new_value.clear();
+                            }
+                            self.reload_parameters_editor();
+                        }
+                        Err(err) => self.params_editor.error = Some(err.to_string()),
+                    }
+                }
+            }
         }
 
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -5428,6 +5948,7 @@ impl QcApp {
                 }
             }
             PanelAction::ImportStepDialog => self.dialog = Dialog::ImportStep,
+            PanelAction::ParamsDialog => self.open_parameters_dialog(),
             PanelAction::ImportStep => {
                 let path = PathBuf::from(self.import_path.trim());
                 if path.as_os_str().is_empty() {
@@ -6537,6 +7058,110 @@ fn parse_number(field: &str, raw: &str) -> Result<f64, CadError> {
     Ok(value)
 }
 
+/// Путь к числовому полю фичи по ключу редактора (`size_x`, `radius`, ...).
+fn feature_field_path(kind: &FeatureKind, key: &str) -> Result<JsonPath, CadError> {
+    let key = key.trim().to_ascii_lowercase().replace('.', "_");
+    let at = |name: &str| match name {
+        "at_x" | "at0" => Some(JsonPath::Item("at", 0)),
+        "at_y" | "at1" => Some(JsonPath::Item("at", 1)),
+        "at_z" | "at2" => Some(JsonPath::Item("at", 2)),
+        _ => None,
+    };
+    let path = match kind {
+        FeatureKind::Box { .. } => match key.as_str() {
+            "size_x" | "size0" | "x" => Some(JsonPath::Item("size", 0)),
+            "size_y" | "size1" | "y" => Some(JsonPath::Item("size", 1)),
+            "size_z" | "size2" | "z" => Some(JsonPath::Item("size", 2)),
+            _ => at(&key),
+        },
+        FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } => match key.as_str() {
+            "radius" | "r" => Some(JsonPath::Scalar("radius")),
+            "height" | "h" => Some(JsonPath::Scalar("height")),
+            _ => at(&key),
+        },
+        FeatureKind::Sphere { .. } => match key.as_str() {
+            "radius" | "r" => Some(JsonPath::Scalar("radius")),
+            _ => at(&key),
+        },
+        FeatureKind::Extrude { .. } | FeatureKind::SketchExtrude { .. } => match key.as_str() {
+            "height" | "h" => Some(JsonPath::Scalar("height")),
+            _ => at(&key),
+        },
+        FeatureKind::Revolve { .. } => match key.as_str() {
+            "angle" | "angle_deg" | "a" | "height" | "h" => Some(JsonPath::Scalar("angle_deg")),
+            _ => at(&key),
+        },
+        FeatureKind::FilletAll { .. } | FeatureKind::FilletEdges { .. } => match key.as_str() {
+            "radius" | "r" => Some(JsonPath::Scalar("radius")),
+            _ => None,
+        },
+        FeatureKind::ChamferAll { .. }
+        | FeatureKind::ChamferEdges { .. }
+        | FeatureKind::Offset { .. } => match key.as_str() {
+            "distance" | "d" => Some(JsonPath::Scalar("distance")),
+            _ => None,
+        },
+        FeatureKind::Hole { .. } => match key.as_str() {
+            "radius" | "r" => Some(JsonPath::Scalar("radius")),
+            "depth" | "d" => Some(JsonPath::Scalar("depth")),
+            _ => at(&key),
+        },
+        FeatureKind::Shell { .. } => match key.as_str() {
+            "thickness" | "t" => Some(JsonPath::Scalar("thickness")),
+            _ => None,
+        },
+        FeatureKind::LinearPattern { .. } => match key.as_str() {
+            "dx" => Some(JsonPath::Scalar("dx")),
+            "dy" => Some(JsonPath::Scalar("dy")),
+            "dz" => Some(JsonPath::Scalar("dz")),
+            _ => None,
+        },
+        FeatureKind::Mirror { .. } => match key.as_str() {
+            "offset" => Some(JsonPath::Scalar("offset")),
+            _ => None,
+        },
+        FeatureKind::Coil { .. } => match key.as_str() {
+            "radius" | "r" => Some(JsonPath::Scalar("radius")),
+            _ => at(&key),
+        },
+        FeatureKind::Step { .. } => match key.as_str() {
+            "scale" => Some(JsonPath::Scalar("scale")),
+            _ => at(&key),
+        },
+        FeatureKind::Text { .. } => match key.as_str() {
+            "height" | "h" => Some(JsonPath::Scalar("height")),
+            "depth" | "d" => Some(JsonPath::Scalar("depth")),
+            _ => at(&key),
+        },
+        _ => None,
+    };
+    path.ok_or_else(|| {
+        CadError::InvalidParameter(format!(
+            "у фичи {} нет параметра «{key}» (size_x/size_y/size_z, radius, height, at_x/at_y/at_z, angle_deg)",
+            kind.type_name()
+        ))
+    })
+}
+
+/// Разбирает значение параметра из поля ввода: конечное число или выражение.
+fn parse_parameter_value(raw: &str) -> Result<ParamValue, CadError> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "E035: пустое выражение параметра".to_string(),
+        ));
+    }
+    if let Ok(number) = text.parse::<f64>() {
+        if number.is_finite() {
+            return Ok(ParamValue::Number(number));
+        }
+        return Err(CadError::InvalidParameter(format!(
+            "E032: значение параметра не является конечным числом: «{text}»"
+        )));
+    }
+    Ok(ParamValue::Text(text.to_string()))
+}
+
 /// Разбирает неотрицательное целое из поля редактора (`of`, `count`).
 fn parse_uint(field: &str, raw: &str) -> Result<u32, CadError> {
     let text = raw.trim();
@@ -6566,10 +7191,11 @@ fn parse_edges(raw: &str) -> Result<EdgeSelector, CadError> {
     })
 }
 
-/// Строка редактора «подпись — текстовое поле».
+/// Строка редактора «подпись — текстовое поле» (число или выражение).
 fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(120.0));
+    ui.add(egui::TextEdit::singleline(value).desired_width(120.0))
+        .on_hover_text("Число или выражение (например, width/2)");
     ui.end_row();
 }
 
