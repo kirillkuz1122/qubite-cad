@@ -50,6 +50,10 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
 | `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300]` | нарезать деталь в G-code через установленный OrcaSlicer CLI |
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
+| `qc measure <part.json> [--density Г/СМ3] [--through N] [--json]` | объём, площадь поверхности, центр масс, масса и габариты |
+| `qc materials [--json]` | справочная таблица материалов: плотность и цена за кг |
+| `qc report <part.json> [--material ID] [--density Г/СМ3] [--out FILE.md\|-\|FILE.json] [--json]` | отчёт о детали в Markdown или JSON |
+| `qc diff <a.json> <b.json> [--exit-code] [--json]` | сравнить две детали: объём, масса, габариты, фичи, параметры |
 
 Правила, которые чаще всего нужны на практике:
 
@@ -367,6 +371,48 @@ STEP-файл кладётся рядом с `part.json` (если он был �
 добавлять обычные фичи (например, `cylinder` с `mode: "cut"`) и снова экспортировать
 STEP/STL; история внутри самого импортированного тела не раскрывается. `qc info`
 для такой детали помечает «импорт STEP, без истории».
+
+### Инспекция и отчёты
+
+`qc measure` показывает объём (мм³ и см³), площадь поверхности (мм² и см²), центр масс,
+габариты и массу детали. Плотность берётся из `material` в `part.json` (`material.id` из
+таблицы `qc materials` или старая числовая `material.density_g_cm3`), иначе — PLA 1.24 г/см³;
+флаг `--density` переопределяет плотность, `--through N` строит только первые `N+1` фич
+(0-based, как в MCP). С `--json` вывод содержит те же поля с единицами в именах
+(`volume_mm3`, `area_mm2`, `center_of_mass_mm`, `mass_g`, `bbox`, `size_mm`, `units`):
+
+```bash
+qc measure examples/parts/cube.json
+qc measure examples/parts/cube.json --density 7.85 --json
+```
+
+`qc materials` печатает справочную таблицу материалов (PLA, PETG, ABS, ASA, TPU, Nylon/PA,
+PC, Resin) с плотностью и ориентировочной ценой ₽/кг; `--json` отдаёт `{materials: [...]}`.
+Цены помечены как справочные. `qc report <part.json>` собирает единый отчёт: имя, SHA-256
+файла, материал, объём/площадь/массу, стоимость материала (`масса / 1000 × цена за кг`),
+габариты, грани/рёбра, число треугольников тесселяции, число фич, оценку времени печати
+`V / 8.5 мм³/с + 8 мин` (слой 0.2 мм, верхняя оценка по объёму) и оценку длины прутка Ø1.75 мм
+при 100 % заполнении. По умолчанию это Markdown в stdout; `--json` — JSON, `--out FILE.md`
+пишет файл (`--out -` — снова stdout, `--out FILE.json` выбирает JSON по расширению),
+`--material petg` / `--density` переопределяют материал:
+
+```bash
+qc report examples/parts/cube.json --material pla
+qc report examples/parts/cube.json --json --out out/cube.report.json
+```
+
+`qc diff old.json new.json` сравнивает вычисленные свойства двух деталей: объём, площадь,
+массу, габариты (абсолютные и процентные изменения), материал, фичи по `id`
+(`added`/`removed`/`changed` со списком изменившихся ключей) и вычисленные значения
+параметров. Допуск сравнения чисел — 0.1 %, перестановка фич с теми же `id` изменением не
+считается; при изменении объёма больше 5 % вердикт `warning`. По умолчанию команда
+возвращает код `0` даже при различиях — для CI есть `--exit-code` (код `1`, если детали
+различаются); ошибки файлов/модели используют обычные коды `qc` (`4` — ввод-вывод, `2` — модель).
+
+```bash
+qc diff examples/parts/cube.json out/cube_v2.json
+qc diff examples/parts/cube.json out/cube_v2.json --json --exit-code
+```
 
 ---
 

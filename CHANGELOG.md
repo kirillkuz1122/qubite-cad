@@ -3,6 +3,16 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Инспекция и отчёты (волна 7):**
+  - `qc measure <part.json> [--density] [--through N] [--json]` — объём (мм³/см³), площадь поверхности (мм²/см²), центр масс, масса, габариты, грани/рёбра; плотность из материала `part.json` или PLA 1.24 г/см³ по умолчанию.
+  - `qc materials [--json]` — справочная таблица 8 материалов (PLA, PETG, ABS, ASA, TPU, Nylon/PA, PC, Resin) с плотностью и ориентировочной ценой ₽/кг.
+  - `qc report <part.json> [--material] [--density] [--out FILE.md|-] [--json]` — отчёт в Markdown/JSON: SHA-256, материал, объём, масса, стоимость, габариты, треугольники, оценка времени печати `V/8.5+8` мин и длины прутка.
+  - `qc diff <a.json> <b.json> [--exit-code] [--json]` — сравнение объёма/площади/массы/габаритов, материалов, фич по `id` и параметров; вердикт `warning` при изменении объёма > 5 %.
+  - Модуль `src/materials.rs` (таблица материалов, разрешение `material.id`/`density_g_cm3`/`price_per_kg_rub`, неизвестный id — ошибка модели); тесты `tests/inspect.rs` (13 тестов) и раздел «Инспекция и отчёты» в `docs/USAGE.md`.
+
 ## [0.7.0] — 2026-12-14
 
 ### Added

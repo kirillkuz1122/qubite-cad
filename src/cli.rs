@@ -10,7 +10,11 @@
 //! - `validate` — только разбор JSON и построение тела, без файлов;
 //! - `check-print` — проверка сетки перед печатью (манифолд, габариты, объём);
 //! - `slice` — нарезка детали в G-code через OrcaSlicer CLI;
-//! - `gcode-info` — сводка по G-code (слои, время, пластик, цена).
+//! - `gcode-info` — сводка по G-code (слои, время, пластик, цена);
+//! - `measure` — объём, площадь, центр масс, масса и габариты;
+//! - `materials` — справочная таблица материалов;
+//! - `report` — отчёт о детали в Markdown или JSON;
+//! - `diff` — сравнение двух деталей.
 //!
 //! Без подкоманды выполняется `demo` с параметрами по умолчанию.
 //!
@@ -34,6 +38,7 @@ pub use crate::commands::{
     build::BuildArgs,
     check_print::CheckPrintArgs,
     demo::DemoArgs,
+    diff::DiffArgs,
     export::{ExportArgs, Format},
     feature::{
         FeatureAddArgs, FeatureArgs, FeatureCommand, FeatureEditArgs, FeatureMoveArgs,
@@ -42,8 +47,11 @@ pub use crate::commands::{
     gcode_info::GcodeInfoArgs,
     import::ImportArgs,
     info::InfoArgs,
+    materials::MaterialsArgs,
+    measure::MeasureArgs,
     params::{ParamsArgs, ParamsCommand},
     plate::PlateArgs,
+    report::ReportArgs,
     rollback::RollbackArgs,
     slice::SliceArgs,
     template::{TemplateArgs, TemplateCommand, TemplateExpandArgs, TemplateInfoArgs},
@@ -107,6 +115,14 @@ pub enum Command {
     Template(TemplateArgs),
     /// Собрать несколько разных деталей в один 3MF на столе.
     Plate(PlateArgs),
+    /// Измерить деталь: объём, площадь, центр масс, масса, габариты.
+    Measure(MeasureArgs),
+    /// Показать справочную таблицу материалов: плотность и цена за кг.
+    Materials(MaterialsArgs),
+    /// Сформировать отчёт о детали в Markdown или JSON.
+    Report(ReportArgs),
+    /// Сравнить две детали: объём, массу, габариты, фичи и параметры.
+    Diff(DiffArgs),
 }
 
 /// Точка входа бинаря: разбор аргументов, выполнение команды, код возврата.
@@ -142,6 +158,10 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::GcodeInfo(args)) => commands::gcode_info::run(cli, args),
         Some(Command::Template(args)) => commands::template::run(cli, args),
         Some(Command::Plate(args)) => commands::plate::run(cli, args),
+        Some(Command::Measure(args)) => commands::measure::run(cli, args),
+        Some(Command::Materials(args)) => commands::materials::run(cli, args),
+        Some(Command::Report(args)) => commands::report::run(cli, args),
+        Some(Command::Diff(args)) => commands::diff::run(cli, args),
         None => commands::demo::run(cli, &DemoArgs::default()),
     }
 }
