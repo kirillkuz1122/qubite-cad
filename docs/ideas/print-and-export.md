@@ -303,6 +303,7 @@ url = "http://voron.local:7125"
 Оценки — дни работы одного субагента.
 
 ### T-501 · 3MF: экспорт одной детали
+> **Статус (v0.17.0):** ✅ v0.17.0 — qc export -f 3mf
 - **Приоритет:** P0 · **Оценка:** 1.5 · **Зависит от:** —
 - **Зачем:** 3MF — стандарт печати (единицы, имена, несколько объектов); без него «напечатать» — только STL.
 - **Что:** `src/threemf.rs` (zip + XML ядра 2015/02), `export_3mf(solid, mesh, meta, path)`; формат `3mf` в `qc export` и `-f` у `build`.
@@ -310,6 +311,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `qc export examples/parts/flange.json -f 3mf -o out/flange.3mf` → exit 0; `unzip -l` — 3 файла; XML валиден, число `<triangle>` равно STL; объём сетки сходится с `Solid::volume()` < 1 %; файл открывается в PrusaSlicer/Orca/Cura (проверить вручную один раз); тест в `tests/` на `cube`/`flange`.
 
 ### T-502 · 3MF: `--parts N`, `--place-on-bed`, `--orient`
+> **Статус (v0.17.0):** ✅ v0.17.0 — --parts/--place-on-bed/--spacing
 - **Приоритет:** P0 · **Оценка:** 1.0 · **Зависит от:** T-501
 - **Зачем:** печать нескольких копий одной деталью в 3MF — частая задача; постановка на стол убирает сюрпризы.
 - **Что:** `--parts N`, `--spacing 3`, `--place-on-bed`, `--orient auto` (после T-508), отдельные `<object>`/`<item>` с transform, имена `name`, `name_2`, …; сдвиг/поворот сетки.
@@ -317,6 +319,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `qc export cube.json -f 3mf --parts 4 --place-on-bed -o out/cube4.3mf`: 4 объекта, bbox ≈ 2×2 сетки, копии не пересекаются, `min_z = 0`; `--place-on-bed` на `bracket.json` даёт `min_z = 0`, центр XY = 0; в JSON `objects: 4`.
 
 ### T-503 · `qc check-print`: манифолд, размеры, треугольники
+> **Статус (v0.17.0):** ✅ v0.17.0 — qc check-print
 - **Приоритет:** P0 · **Оценка:** 1.5 · **Зависит от:** —
 - **Зачем:** до открытия слайсера нужно знать, что файл вообще пригоден.
 - **Что:** `qc check-print part.json [--bed 250x210x210] [--max-triangles 2000000] [--tolerance 0.05] [--strict]`; mesh (сварка вершин, open/non-manifold edges, ориентация, вырожденные, объём сетки vs B-rep), size (мм + дюймы, `fits_bed`, `on_bed`, `below_bed_mm`), triangles; JSON по §2; exit 5 на `fail`.
@@ -324,6 +327,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** на всех `examples/parts/*.json` — `verdict` ∈ {ok, warning}, `open_edges = 0`, `non_manifold_edges = 0`, `volume_error_percent < 1`; `bracket` с `--bed 50x50x50` → `fits_bed: false`, exit 5; unit-тест с удалённым треугольником ловит `open_edges = 3`; `--json | jq -e '.ok'`.
 
 ### T-504 · STL: ASCII, имя в заголовке, пресеты
+> **Статус (v0.17.0):** ✅ v0.17.0 — бинарный/ASCII STL
 - **Приоритет:** P0 · **Оценка:** 0.5 · **Зависит от:** —
 - **Зачем:** legacy-инструменты и читаемый заголовок; пресеты избавляют от подбора допуска.
 - **Что:** `--ascii` (writer в `io.rs`), `--preset draft|normal|fine`, `--tolerance` (алиас `--stl-tolerance`), имя детали в 80-байтном заголовке бинарного STL.
@@ -331,6 +335,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `--preset fine` даёт больше треугольников, чем `draft`; ASCII читается обратно тестовым парсером с тем же числом треугольников; заголовок начинается с имени; старые тесты STL не меняются.
 
 ### T-505 · GUI: экспорт 3MF и панель проверки
+> **Статус (v0.17.0):** ✅ v0.17.0 — GUI экспорт 3MF + «Плита»
 - **Приоритет:** P0 · **Оценка:** 1.0 · **Зависит от:** T-501, T-503
 - **Зачем:** пользователь в GUI должен печатать, а не искать CLI; предупреждения — до экспорта.
 - **Что:** пункт Export 3MF, выбор формата (`step|stl|3mf|glb`) и пути; блок «Печать»: вердикт `check-print`, замечания, габариты в мм; кнопка «Экспорт для печати» (3MF + `--place-on-bed`).
@@ -338,6 +343,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** в GUI деталь → Export 3MF создаёт читаемый `.3mf`; панель показывает вердикт и габариты; при `fits_bed=false` экспорт доступен с предупреждением.
 
 ### T-506 · check-print: минимальная толщина стенки
+> **Статус (v0.17.0):** ✅ v0.17.0 — check-print --dfm --min-wall
 - **Приоритет:** P1 · **Оценка:** 2.0 · **Зависит от:** T-503
 - **Зачем:** тонкая стенка — самая частая причина брака; в B-rep это не видно глазом.
 - **Что:** `--min-wall 0.8`, блок `walls` (`min_wall_mm`, `p5_mm`, `thin_area_percent`), предупреждение при `min_wall_mm < threshold` или `thin_area_percent > 0.1`.
@@ -345,6 +351,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `plate_hole.json` (толщина 2 мм) → `min_wall_mm ≈ 2.0`, `ok: true`; пластина 0.5 мм (временный JSON в тесте) → `ok: false`; `cube.json` → ~20 мм; `flange.json` < 1 с.
 
 ### T-507 · check-print: нависания >45°
+> **Статус (v0.17.0):** ✅ v0.17.0 — check-print --dfm --overhang-angle
 - **Приоритет:** P1 · **Оценка:** 1.0 · **Зависит от:** T-503
 - **Зачем:** нависания определяют поддержки, качество и время печати — видно до слайсера.
 - **Что:** `--overhang-deg 45`, блок `overhang` (`threshold_deg`, `area_mm2`, `percent`), предупреждение при `percent > 5`.
@@ -352,6 +359,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `cube.json` на столе — 0 %; сфера r=10 (в тесте) — ненулевой процент; наклон 30° к столу считается, 60° — нет; тест на граничный 45°.
 
 ### T-508 · check-print: ориентация и стол
+> **Статус (v0.17.0):** ✅ v0.17.0 — best_axis + стол bed
 - **Приоритет:** P1 · **Оценка:** 1.5 · **Зависит от:** T-507
 - **Зачем:** правильная ориентация убирает поддержки и даёт ровный низ; сейчас это считают в голове.
 - **Что:** блок `orientation` (`suggested_rotation`, `overhang_percent_as_is`, `overhang_percent_best`), `--bed` и пресеты `--printer mk3s|voron|bambu` (250×210×210, 350×350×350, 256×256×256), `on_bed`/`below_bed_mm`.
@@ -359,6 +367,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `bracket.json` получает рекомендацию с меньшими нависаниями, чем «как есть» (плитой вниз); `cube.json` → `{0,0}`; тест, что поворот применяется к сетке и `size_mm` соответствует повёрнутым габаритам; `--bed 50x50x50` на кронштейне → `fits_bed: false`.
 
 ### T-509 · `qc render` (CLI) и снимок в GUI
+> **Статус (v0.17.0):** 🟡 частично — render_snapshot в MCP; qc render CLI нет
 - **Приоритет:** P1 · **Оценка:** 2.0 · **Зависит от:** —
 - **Зачем:** «покажи, как выглядит» нужно для документации, пользователя без GUI и агента (LLM не читает `part.json` глазами).
 - **Что:** `qc render part.json -o out.png|out.svg` — `--view`, `--width/--height`, `--shading`, `--no-hidden-edges`, `--scale-bar`, `--sheet`, `--dims` (SVG), `--tolerance`, `--renderer cpu|gpu`. Кнопка GUI «Снимок» (F12) — PNG текущего кадра `OffscreenRenderer` рядом с `part.json` (`<name>.png`).
@@ -366,6 +375,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `qc render examples/parts/flange.json -o out/flange.png` — PNG 1200×900, > 5 КБ; все 7 ракурсов не падают; `--sheet` → 1024×1024; `-o out.svg` — валидный SVG; `--json` отдаёт `width`, `height`, `view`; работает без GPU; GUI-снимок дополняет headless-тест `ui_pass_renders_texture_headlessly`.
 
 ### T-510 · `qc print-info`: сводка для печати
+> **Статус (v0.17.0):** ❌ не сделано — print-info нет (есть qc print/report)
 - **Приоритет:** P1 · **Оценка:** 1.0 · **Зависит от:** T-503
 - **Зачем:** одна команда, которую можно скопировать в чат/заметку: размер, объём, масса прутка, нависания, копии в столе.
 - **Что:** `qc print-info part.json [--material pla|petg|abs|resin] [--infill 0.2] [--filament 1.75] [--bed …] [--json]`; `print_estimate` (`mass_g`, `filament_mm`, `copies_per_bed`).
@@ -373,6 +383,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** на `bracket.json` (60×40×57 мм, 34.08 см³) PLA ~42 г при 100 %; `--infill 0.2` → ~8.5 г; `--json` содержит `mass_g`, `filament_mm`, `copies_per_bed`; без флагов работает.
 
 ### T-511 · GLB-экспорт (`-f glb`)
+> **Статус (v0.17.0):** ❌ не сделано — GLB нет
 - **Приоритет:** P1 · **Оценка:** 0.5 · **Зависит от:** —
 - **Зачем:** превью в браузере/мессенджере и просмотр агентом одним файлом; в cadrum уже есть.
 - **Что:** формат `glb` в `qc export`/`build`, пункт в GUI, `--tolerance` как у STL, JSON (`format: "glb"`, `objects: 1`). OBJ (`-f obj`, `v`/`vn`/`f v//vn`) — отдельная P2-задача после этой.
@@ -380,6 +391,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** `qc export cube.json -f glb -o out/cube.glb` — файл начинается с магии `glTF`, открывается в веб-вьюере и Blender; число треугольников совпадает с STL.
 
 ### T-512 · Печать по сети: OctoPrint и Moonraker (Klipper)
+> **Статус (v0.17.0):** ❌ не сделано — сетевой печати нет
 - **Приоритет:** P2 · **Оценка:** 2.5 · **Зависит от:** T-501, T-510
 - **Зачем:** последний шаг «смоделировал → распечатал» без ручного скачивания файла.
 - **Что:** `qc printers list`, `qc print part.json --printer <имя> [-f 3mf|stl] [--upload-only] [--start] [--json]`; конфиг `~/.config/qubite-cad/printers.toml` (`kind`, `url`, `api_key_env`); OctoPrint `POST /api/files/local` (multipart, `select=true`, опц. `print=true`), Moonraker `POST /server/files/upload` (`print=true|false`).
@@ -387,6 +399,7 @@ url = "http://voron.local:7125"
 - **Критерий приёмки:** на тестовом OctoPrint/мок-сервере `--upload-only` загружает файл, `--json` возвращает имя задания; `--start` обязателен для запуска печати; без конфига/ключа — понятная ошибка.
 
 ### T-513 · check-print для чужих STL/3MF
+> **Статус (v0.17.0):** 🟡 частично — preflight понимает .stl/.3mf; check-print — нет
 - **Приоритет:** P2 · **Оценка:** 2.0 · **Зависит от:** T-503, T-506, T-507
 - **Зачем:** проверить скачанный с Thingiverse/Printables файл перед печатью — та же боль.
 - **Что:** `qc check-print model.stl|model.3mf [--min-wall …] [--overhang-deg …]` — разбор STL (binary/ASCII) и 3MF (zip+XML) в `Mesh`, дальше те же проверки; без B-rep (`volume_error_percent` не считается).

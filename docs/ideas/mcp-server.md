@@ -338,96 +338,112 @@ qc-mcp --root ~/qubite-workspace --dump-tools | jq '.tools[].name'
 Оценки — в днях одного разработчика, включая тесты. Зависимости — по именам задач.
 
 ### T-001 · Каркас qc-mcp и stdio-протокол
+> **Статус (v0.17.0):** ✅ v0.17.0 — qc-mcp, stdio JSON-RPC
 **Приоритет:** P0 · **Оценка:** 2 дня · **Зависит от:** —
 **Зачем:** без транспорта и lifecycle остальные tools некуда подключить.
 **Что:** feature `mcp`, бинарь `qc-mcp`, `initialize`/`initialized`/`ping`/`tools/list`, JSON-RPC 2.0, stderr-логи, `--dump-tools`.
 **Как:** `src/mcp/protocol.rs` + `server.rs`; читать stdin построчно, писать stdout одной строкой; без async; неизвестный метод — `-32601`; panic — `E_INTERNAL` и продолжение цикла.
 **Критерий приёмки:** `cargo build --release --features mcp`; ручной initialize + tools/list даёт валидный JSON; `--dump-tools` перечисляет P0-tools; в stdout нет ничего, кроме протокола.
 ### T-002 · Сессия документов и sandbox
+> **Статус (v0.17.0):** ✅ v0.17.0 — сессия документов, --root
 **Приоритет:** P0 · **Оценка:** 2 дня · **Зависит от:** T-001
 **Зачем:** агенту нужны стабильные `part_id` и безопасные пути, а не работа с файлами напрямую.
 **Что:** `PartDoc`, `PartId`, revision/dirty, `new_part`, `open_part`, `save_part`, проверка путей, атомарная запись, лимиты.
 **Как:** `model.rs` + `sandbox.rs`; канонизация root, отказ от `..`/симлинков/абсолютных путей, `.tmp` + rename; `open_part` идемпотентен по пути; грязный `reload` — `E_CONFLICT`.
 **Критерий приёмки:** open/save round-trip сохраняет фичи и имя; попытка `../../etc/passwd`, абсолютного пути и симлинка наружу даёт `E_PATH`; после ошибки файл не создан/не изменён.
 ### T-003 · Схемы tools и structured errors
+> **Статус (v0.17.0):** ✅ v0.17.0 — схемы tools, E_* ошибки
 **Приоритет:** P0 · **Оценка:** 1.5 дня · **Зависит от:** T-001
 **Зачем:** агент должен получать машинно-читаемую ошибку с полем/индексом, а не текст.
 **Что:** реестр tools с `inputSchema`/`outputSchema`, общий `Feature`/`Profile`/`SketchSpec`, маппинг `CadError` → `E_*`, валидация чисел и лимитов.
 **Как:** ручные serde-структуры + `serde_json::Value` для patch; единая функция `tool_error(code, message, path, feature_index, hint)`; атомарный `check` через построение до мутации.
 **Критерий приёмки:** каждый tool в `tools/list` имеет схемы; `add_feature` с NaN/отрицательным радиусом даёт `E_ARG` с `path`; `isError:true` содержит `code`, `message`, `hint`; успешный ответ содержит `structuredContent`.
 ### T-004 · add/list/get/evaluate
+> **Статус (v0.17.0):** ✅ v0.17.0 — add/list/get/evaluate
 **Приоритет:** P0 · **Оценка:** 2 дня · **Зависит от:** T-002, T-003
 **Зачем:** это минимальный цикл «добавил фичу — увидел геометрию».
 **Что:** `add_feature` (append/insert, `check`), `list_features`, `get_feature`, `evaluate`, кэш `Solid` по revision.
 **Как:** `Feature` десериализуется в `qubite_cad::part::Feature`; `check` строит `Part::evaluate` на копии; геометрия — `volume()`, `area()`, `bounding_box()`, `iter_face()`, `iter_edge()`; ошибка отдаёт индекс фичи.
 **Критерий приёмки:** cube 20³ → `volume_mm3=8000`, bbox `[-10..10]`; `cut`-цилиндр уменьшает объём; невалидный `fillet_all` первым — `E_MODEL` с `feature_index:0`; повторный `evaluate` — `cached:true`.
 ### T-005 · export_step, info, measure
+> **Статус (v0.17.0):** ✅ v0.17.0 — export_step, info, measure
 **Приоритет:** P0 · **Оценка:** 1 день · **Зависит от:** T-004
 **Зачем:** агенту нужен готовый артефакт и проверка размеров/массы.
 **Что:** `export_step` с `through`, `info`, `measure` (volume, area, bbox, faces, edges, масса по density, расстояние между точками).
 **Как:** переиспользовать `io::export_step` (он уже делает обратную проверку) и `Solid::area/volume/bounding_box`; масса = `volume_mm3 / 1000 * density`; путь проверять sandbox-ом.
 **Критерий приёмки:** STEP-файл читается обратно `cadrum`; `bytes>0`; `info` показывает `dirty`/`active_through`; `measure` на кубе 20³ даёт 8000 мм³ и 2400 мм²; путь вне root — `E_PATH`.
 ### T-006 · render_snapshot
+> **Статус (v0.17.0):** ✅ v0.17.0 — render_snapshot PNG
 **Приоритет:** P0 · **Оценка:** 2 дня · **Зависит от:** T-004
 **Зачем:** числа не показывают, что отверстие попало в деталь; картинка показывает.
 **Что:** `render_snapshot` с видами iso/front/top/right, кастомной камерой, `fit`, лимитом размера, PNG в `.qc-mcp/previews/`, image-content в ответе.
 **Как:** `MeshData::from_solid(&solid, tolerance)`, `Camera::fit` по bbox, `OffscreenRenderer::save_png`; если wgpu-адаптера нет — `E_RENDER` с hint про Vulkan/lavapipe; кэш не дольше одной revision.
 **Критерий приёмки:** PNG открывается, размер соответствует запросу; bbox детали целиком в кадре при `fit`; ответ содержит и `image`, и `path`; повторный вызов после мутации показывает новую геометрию.
 ### T-007 · Hermes E2E, примеры и smoke-тесты
+> **Статус (v0.17.0):** ✅ v0.17.0 — Hermes, tests/mcp.rs, пример
 **Приоритет:** P0 · **Оценка:** 1 день · **Зависит от:** T-005, T-006
 **Зачем:** проверить, что агент реально может пройти сценарий из раздела 5, а не только unit-тесты.
 **Что:** `list_examples`/`get_example` (встроенные JSON), интеграционный тест-сценарий кронштейна, документация по `hermes mcp add`, проверка tool-листинга.
 **Как:** examples через `include_str!`; E2E — subprocess `qc-mcp` с JSON-RPC-скриптом (new → add box → 2 cut → chamfer → evaluate → export → render); в Hermes — `hermes mcp test qubite-cad`.
 **Критерий приёмки:** сценарий кронштейна проходит без ручных правок; `hermes mcp list`/`test` видят сервер; в новой сессии доступны `mcp_qubite_cad_*`; экспорт и PNG создаются внутри root.
 ### T-008 · update/delete/reorder + freeze
+> **Статус (v0.17.0):** ✅ v0.17.0 — update/delete/reorder/freeze
 **Приоритет:** P1 · **Оценка:** 2.5 дня · **Зависит от:** T-004
 **Зачем:** без правок и rollback агент вынужден пересоздавать деталь целиком.
 **Что:** `update_feature` (merge patch, `type` immutable), `delete_feature`, `reorder_feature`, `freeze_feature`, проверка «первая фича — add/не fillet».
 **Как:** мутации над копией `Part`, `check` — построение активного префикса; rollback хранится в `PartDoc` и не пишется в файл; неактивные фичи правятся без geometry-check; при ошибке массив и `revision` не меняются.
 **Критерий приёмки:** patch радиуса меняет объём; delete первой фичи отклоняется, если следующая — cut; reorder fillet в начало даёт `E_MODEL`; `freeze_feature through:2` исключает хвост из `evaluate`/`export`, `null` возвращает всё.
 ### T-009 · validate, полный measure и export_stl
+> **Статус (v0.17.0):** ✅ v0.17.0 — validate, measure, export_stl
 **Приоритет:** P1 · **Оценка:** 2 дня · **Зависит от:** T-005, T-008
 **Зачем:** агенту нужна строгая проверка модели и STL для печати.
 **Что:** `validate` с `verdict`/`problems` и путями, `export_stl` (tolerance, binary), расширенный `measure` (area/edges/между точками), `info` с последним отчётом.
 **Как:** ручная проверка неизвестных ключей (strict), `io::export_stl`; проблемы копить с кодами `E_*/W_*`, не останавливаться на первой; `problems` отсортировать по пути.
 **Критерий приёмки:** битый JSON — `verdict:"fail"` и путь; лишний ключ в strict — warning/error по флагу; STL открывается слайсером; объём меша в пределах 1% от `evaluate`; `validate` не пишет файлов.
 ### T-010 · Sketch: линии, ограничения, solve
+> **Статус (v0.17.0):** ❌ не сделано — нет MCP-инструментов скетча
 **Приоритет:** P1 · **Оценка:** 3 дня · **Зависит от:** T-004
 **Зачем:** агенту нужны профили, которые не выразить примитивами.
 **Что:** `sketch_new`, `sketch_add_line` с авто-переиспользованием точек, `sketch_add_constraint` (coincident/horizontal/vertical/distance/fixed_point), `sketch_solve`, `dof`/`residual`, `apply` в `sketch_extrude`.
 **Как:** обёртка над `qubite_cad::sketch::Sketch`; хранить скетчи в `PartDoc`; `snap_tol` для замыкания контура; `solve` → `SolveReport`; при `apply` обновлять `SketchSpec` фичи и пересчитывать тело.
 **Критерий приёмки:** прямоугольник 60×40 из 4 линий замыкается и даёт `dof=0`; `distance` меняет размер; несовместная система — `E_SKETCH` с `dof`; `apply` обновляет `sketch_extrude` и объём; без `apply` файл не меняется.
 ### T-011 · Sketch: окружности и связка со SketchExtrude
+> **Статус (v0.17.0):** ❌ не сделано — окружностей/sketch в MCP нет
 **Приоритет:** P1 · **Оценка:** 3 дня · **Зависит от:** T-010, текущая работа по `SketchExtrude`
 **Зачем:** `sketch_add_circle` и отверстия в профиле — обязательный сценарий; сейчас в `sketch.rs` только точки и линии.
 **Что:** аналитическая `Circle` в `Sketch` (центр + радиус), ограничения `radius`/`equal_radius`, замкнутые контуры с окружностями, `SketchExtrude` строит профиль с отверстиями.
 **Как:** расширить `qubite_cad::sketch` и `SketchSpec` (обратная совместимость: поле `circles` с `#[serde(default)]`); при конвертации в `Profile` внешний контур + внутренние окружности; не аппроксимировать окружность полигоном.
 **Критерий приёмки:** `sketch_add_circle` + 4 линии дают пластину с круглым отверстием; `dof=0`; `sketch_extrude` даёт точное цилиндрическое отверстие (проверка площади/объёма); старые `part.json` без `circles` читаются.
 ### T-012 · Resources, Prompts и каталог примеров
+> **Статус (v0.17.0):** 🟡 частично — list_examples/get_example есть; resources/prompts нет
 **Приоритет:** P1 · **Оценка:** 2 дня · **Зависит от:** T-007, T-009
 **Зачем:** агенту нужно видеть историю/отчёт/превью как ресурсы и стартовать с готовых сценариев.
 **Что:** все URI из раздела 4.1, `resources/templates/list`, `resources/read`, prompts `build_flange`/`build_bracket_plate`/`fix_model`/`sketch_closed_profile`, `list_examples`/`get_example` с `open`.
 **Как:** `resources.rs`/`prompts.rs`; ресурсы собираются из `PartDoc` на чтение; PNG — blob; ограничить глубину `workspace/tree` и размер; prompt-тексты хранить константами с подстановкой аргументов.
 **Критерий приёмки:** `resources/read` отдаёт валидный JSON/PNG; после `render_snapshot` превью доступно; `get_example open:true` создаёт `part_id`; prompt с аргументами возвращает сообщение с числами и планом; неизвестный URI — `E_NOT_FOUND`.
 ### T-013 · export_3mf
+> **Статус (v0.17.0):** ✅ v0.17.0 — export_3mf (parts, place_on_bed)
 **Приоритет:** P2 · **Оценка:** 2 дня · **Зависит от:** T-009
 **Зачем:** 3MF — формат слайсеров; STEP/STL не всегда удобны.
 **Что:** `export_3mf`: один объект, миллиметры, треугольная сетка из `MeshData`, запись `.3mf`.
 **Как:** 3MF — OPC ZIP; писать минимальный ZIP методом STORE (без сжатия) вручную, чтобы не тянуть `zip`; XML: `[Content_Types].xml`, `_rels/.rels`, `3D/3dmodel.model`; вершины/треугольники из меша; `tolerance_mm` как у STL.
 **Критерий приёмки:** файл открывается PrusaSlicer/Bambu Studio; количество треугольников совпадает с `export_stl` при том же допуске; габарит и объём меша в пределах 1% от `evaluate`; путь вне root — `E_PATH`.
 ### T-014 · import_step и базовая геометрия
+> **Статус (v0.17.0):** ✅ v0.17.0 — import_step
 **Приоритет:** P2 · **Оценка:** 4 дня · **Зависит от:** T-013, T-008
 **Зачем:** агент должен уметь дорабатывать готовые STEP, а не только строить с нуля.
 **Что:** `import_step`, `base` в `PartDoc` и `part.json` (`schema_version:2`), булевы фичи поверх базы, сохранение/повторное открытие, `merge:"reject"|"union"`.
 **Как:** `cadrum::Solid::read_step` (поддерживает несколько тел); при `union` — объединить; расширить `Part` опциональным `base`, v1-файлы читать без изменений; `evaluate` начинает с базы, затем применяет `features`; CLI `qc` тоже должен читать v2.
 **Критерий приёмки:** импорт одного тела даёт `part_id` и геометрию; cut-фича поверх базы уменьшает объём; save/reopen сохраняет ссылку на STEP; несколько тел без `union` — `E_ARG`; v1-примеры по-прежнему проходят тесты.
 ### T-015 · HTTP-транспорт
+> **Статус (v0.17.0):** ❌ не сделано — только stdio, HTTP нет
 **Приоритет:** P2 · **Оценка:** 2 дня · **Зависит от:** T-001
 **Зачем:** удалённые MCP-клиенты и несколько агентов на одном сервере.
 **Что:** feature `mcp-http`, `POST /mcp`, `Mcp-Session-Id`, Bearer-токен из `QC_MCP_TOKEN`, bind только loopback, GET → 405.
 **Как:** `std::net::TcpListener`, ручной разбор HTTP/1.1 (метод, путь, заголовки, Content-Length), JSON-RPC в общий worker; без chunked/keep-alive и SSE; лимит тела 8 МиБ; один запрос за соединение.
 **Критерий приёмки:** `initialize`/`tools/list` по HTTP работают; без токена при заданном токене — 401; GET — 405; запрос с чужим `Origin` — 403; stdio-режим не затронут.
 ### T-016 · Упрочнение, тесты и производительность
+> **Статус (v0.17.0):** ✅ v0.17.0 — tests/mcp.rs, sandbox, лимиты
 **Приоритет:** P2 · **Оценка:** 2 дня · **Зависит от:** T-008–T-015
 **Зачем:** сервер держит состояние и FFI-ядро; падать от одного плохого JSON он не должен.
 **Что:** property/fuzz-тесты JSON-RPC и парсера фич, тесты лимитов, проверка утечек `PartDoc`, замер времени evaluate/render, финальная документация.
