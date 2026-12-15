@@ -29,11 +29,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build (release, CLI + GUI + MCP)
-        run: cargo build --release --features gui,mcp --verbose
+        run: cargo build --locked --release --features gui,mcp --verbose
         timeout-minutes: 40
 
       - name: Test (release)
-        run: cargo test --release --features gui,mcp
+        run: cargo test --locked --release --features gui,mcp
         timeout-minutes: 20
 
       - name: Strip binaries

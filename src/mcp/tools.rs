@@ -803,6 +803,91 @@ fn extract_material(text: &str) -> Option<Value> {
         .cloned()
 }
 
+/// Лексический относительный путь от каталога `from` к пути `to`.
+fn lexical_relative(from: &Path, to: &Path) -> String {
+    let from_parts: Vec<_> = from.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in common..from_parts.len() {
+        relative.push("..");
+    }
+    for component in &to_parts[common..] {
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    relative.to_string_lossy().into_owned()
+}
+
+/// Проверяет, что STEP-файл внутри sandbox существует, это обычный файл и
+/// не превышает лимит размера. Сообщения не раскрывают существование файлов
+/// вне root: путь `rel` уже нормализован относительно sandbox.
+fn check_step_file(abs: &Path, rel: &str, field: &str) -> Result<(), ToolError> {
+    let meta = fs::metadata(abs).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            ToolError::new(E_NOT_FOUND, format!("файл STEP не найден: {rel}"))
+                .with_path(field)
+                .with_hint("путь указывается относительно --root")
+                .with_retryable(false)
+        } else {
+            ToolError::new(
+                E_IO,
+                format!("не удалось прочитать STEP-файл {rel}: {source}"),
+            )
+            .with_path(field)
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(
+            ToolError::new(E_PATH, format!("{rel}: ожидается обычный файл")).with_path(field),
+        );
+    }
+    if meta.len() > MAX_STEP_BYTES {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!(
+                "{rel}: STEP больше предела {MAX_STEP_BYTES} байт ({} байт)",
+                meta.len()
+            ),
+        )
+        .with_path(field)
+        .with_retryable(false));
+    }
+    Ok(())
+}
+
+/// Проверяет путь STEP, уже сохранённый в фиче детали: путь относительный,
+/// отсчитывается от `base_dir` (каталога `part.json`) и не выходит из root.
+fn validate_stored_step_path(
+    server: &Server,
+    base_dir: &Path,
+    path: &str,
+    field: &str,
+) -> Result<(), ToolError> {
+    let (abs, rel) = server.sandbox.resolve_from(base_dir, path)?;
+    check_step_file(&abs, &rel, field)
+}
+
+/// Проверяет все step-фичи загруженной детали до открытия документа.
+fn validate_loaded_step_features(
+    server: &Server,
+    part: &Part,
+    base_dir: &Path,
+) -> Result<(), ToolError> {
+    for (index, feature) in part.features.iter().enumerate() {
+        if let FeatureKind::Step { path, .. } = &feature.kind {
+            validate_stored_step_path(server, base_dir, path, &format!("/features/{index}/path"))?;
+        }
+    }
+    Ok(())
+}
+
 fn open_result(doc: &PartDoc) -> Value {
     json!({
         "part_id": doc.id,
@@ -888,7 +973,12 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
             }
             let (_, _, text) = server.sandbox.read_text(raw, MAX_MODEL_BYTES)?;
             let mut part = parse_part_text(&text)?;
-            part.base_dir = abs.parent().map(Path::to_path_buf);
+            let base_dir = abs
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| server.sandbox.root().to_path_buf());
+            validate_loaded_step_features(server, &part, &base_dir)?;
+            part.base_dir = Some(base_dir);
             let material = extract_material(&text);
             let doc = server.store.get_mut(&id)?;
             doc.part = part;
@@ -906,7 +996,12 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
 
     let (_, rel_text, text) = server.sandbox.read_text(raw, MAX_MODEL_BYTES)?;
     let mut part = parse_part_text(&text)?;
-    part.base_dir = abs.parent().map(Path::to_path_buf);
+    let base_dir = abs
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| server.sandbox.root().to_path_buf());
+    validate_loaded_step_features(server, &part, &base_dir)?;
+    part.base_dir = Some(base_dir);
     let material = extract_material(&text);
     let id = server
         .store
@@ -1092,6 +1187,16 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         .map_err(|err| cad_error_tool(&err))?;
     let uses_expressions = resolved_value != *feature_json;
     let mut feature = parse_feature(&resolved_value)?;
+    if let FeatureKind::Step { path, .. } = &mut feature.kind {
+        let raw_path = path.clone();
+        let (abs, rel) = server.sandbox.resolve(&raw_path)?;
+        check_step_file(&abs, &rel, "/feature/path")?;
+        let base_dir = base_part
+            .base_dir
+            .clone()
+            .unwrap_or_else(|| server.sandbox.root().to_path_buf());
+        *path = lexical_relative(&base_dir, &abs);
+    }
     // Новый id по тем же правилам, что в history::apply (монотонно, >= 1).
     let new_id = {
         let max_id = base_part.features.iter().map(|f| f.id).max().unwrap_or(0);
@@ -1282,11 +1387,29 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         .map_err(|err| remap_patch_error(cad_error_tool(&err)))?;
     let uses_expressions = resolved_value != merged;
     validate_feature_value(&resolved_value).map_err(remap_patch_error)?;
-    let new_feature: Feature = serde_json::from_value(resolved_value).map_err(|err| {
+    let mut new_feature: Feature = serde_json::from_value(resolved_value).map_err(|err| {
         ToolError::arg(format!("patch: не удалось собрать фичу: {err}"))
             .with_path("/patch")
             .with_retryable(false)
     })?;
+    if let FeatureKind::Step { path, .. } = &mut new_feature.kind {
+        if patch_raw.get("path").is_some() {
+            let raw_path = path.clone();
+            let (abs, rel) = server.sandbox.resolve(&raw_path)?;
+            check_step_file(&abs, &rel, "/patch/path")?;
+            let base_dir = base_part
+                .base_dir
+                .clone()
+                .unwrap_or_else(|| server.sandbox.root().to_path_buf());
+            *path = lexical_relative(&base_dir, &abs);
+        } else {
+            let base_dir = base_part
+                .base_dir
+                .clone()
+                .unwrap_or_else(|| server.sandbox.root().to_path_buf());
+            validate_stored_step_path(server, &base_dir, path, "/patch/path")?;
+        }
+    }
 
     let len = base_features.len();
     let rollback = normalize_rollback(rollback_cur, len);

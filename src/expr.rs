@@ -18,7 +18,8 @@
 //! Коды ошибок: `E030` неизвестный параметр, `E031` цикл параметров, `E032`
 //! арифметическая ошибка (деление на ноль, `sqrt` от отрицательного,
 //! неконечный результат), `E033` зарезервированное имя, `E034` недопустимое
-//! имя параметра, `E035` пустое выражение, `E036` синтаксическая ошибка.
+//! имя параметра, `E035` пустое выражение, `E036` синтаксическая ошибка,
+//! `E037` превышен предел числа параметров или длины цепочки зависимостей.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,6 +40,8 @@ pub const E_INVALID_NAME: &str = "E034";
 pub const E_EMPTY: &str = "E035";
 /// Код: синтаксическая ошибка выражения.
 pub const E_SYNTAX: &str = "E036";
+/// Код: превышен предел числа параметров или длины цепочки зависимостей.
+pub const E_PARAM_LIMIT: &str = "E037";
 
 /// Максимальная длина выражения, символов.
 pub const MAX_EXPRESSION_LEN: usize = 512;
@@ -46,6 +49,10 @@ pub const MAX_EXPRESSION_LEN: usize = 512;
 pub const MAX_EXPRESSION_DEPTH: usize = 32;
 /// Максимальная длина имени параметра, символов.
 pub const MAX_PARAM_NAME_LEN: usize = 64;
+/// Максимальное число параметров в таблице (защита от перегрузки/огромных входов).
+pub const MAX_PARAMETERS: usize = 10_000;
+/// Максимальная глубина цепочки зависимостей параметров (защита стека/времени).
+pub const MAX_PARAMETER_DEPTH: usize = 256;
 
 /// Имена функций, зарезервированные под вызовы.
 pub const FUNCTION_NAMES: [&str; 11] = [
@@ -856,6 +863,8 @@ pub struct ResolvedTable {
     pub values: BTreeMap<String, f64>,
     /// Ошибки по параметрам (включая зависимые от сломанных).
     pub errors: BTreeMap<String, ExprError>,
+    /// Общая ошибка таблицы (например, превышен предел числа параметров).
+    pub fatal: Option<ExprError>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -874,6 +883,17 @@ enum ParamAst {
 /// Разрешает таблицу параметров и возвращает значения/ошибки по каждому
 /// имени (для `qc params list` и MCP). Порядок — по алфавиту (`BTreeMap`).
 pub fn resolve_parameters_detailed(params: &BTreeMap<String, ParamValue>) -> ResolvedTable {
+    let mut table = ResolvedTable::default();
+    if params.len() > MAX_PARAMETERS {
+        table.fatal = Some(ExprError::new(
+            E_PARAM_LIMIT,
+            format!(
+                "таблица параметров содержит {} параметров — предел {MAX_PARAMETERS}",
+                params.len()
+            ),
+        ));
+        return table;
+    }
     let available = params.keys().cloned().collect::<Vec<_>>().join(", ");
     let available = if available.is_empty() {
         "нет".to_string()
@@ -951,69 +971,165 @@ pub fn resolve_parameters_detailed(params: &BTreeMap<String, ParamValue>) -> Res
         .keys()
         .map(|name| (name.clone(), Color::White))
         .collect();
-    let mut stack: Vec<String> = Vec::new();
     let mut memo: BTreeMap<String, Result<f64, ExprError>> = BTreeMap::new();
-    let mut table = ResolvedTable::default();
 
-    fn visit(
-        name: &str,
+    // Итеративный (без рекурсии) обход зависимостей параметра: явный стек
+    // кадров + мемоизация. Глубина ограничена `MAX_PARAMETER_DEPTH`, чтобы
+    // длинные цепочки не переполняли стек и не подвешивали разрешение.
+    fn visit_iterative(
+        root: &str,
         prepared: &BTreeMap<String, ParamAst>,
         state: &mut BTreeMap<String, Color>,
-        stack: &mut Vec<String>,
         memo: &mut BTreeMap<String, Result<f64, ExprError>>,
     ) -> Result<f64, ExprError> {
-        if let Some(result) = memo.get(name) {
+        struct Frame {
+            name: String,
+            deps: Vec<String>,
+            next: usize,
+            failure: Option<ExprError>,
+        }
+
+        if let Some(result) = memo.get(root) {
             return result.clone();
         }
-        if state.get(name).copied() == Some(Color::Gray) {
-            let start = stack.iter().position(|item| item == name).unwrap_or(0);
-            let mut chain: Vec<String> = stack[start..].to_vec();
-            chain.push(name.to_string());
-            return Err(ExprError::new(
-                E_CYCLE,
-                format!("цикл параметров: {}", chain.join(" → ")),
-            ));
-        }
-        state.insert(name.to_string(), Color::Gray);
-        stack.push(name.to_string());
-        let result = match prepared.get(name) {
-            Some(ParamAst::Number(value)) => Ok(*value),
-            Some(ParamAst::Invalid(err)) => Err(err.clone()),
-            Some(ParamAst::Expr { ast, deps }) => {
-                let mut env: BTreeMap<String, f64> = BTreeMap::new();
-                let mut failure = None;
-                for dep in deps {
-                    match visit(dep, prepared, state, stack, memo) {
-                        Ok(value) => {
-                            env.insert(dep.clone(), value);
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut pending: Option<String> = Some(root.to_string());
+        let mut result: Option<Result<f64, ExprError>> = None;
+
+        loop {
+            if let Some(name) = pending.take() {
+                if let Some(known) = memo.get(&name) {
+                    result = Some(known.clone());
+                } else if state.get(&name).copied() == Some(Color::Gray) {
+                    let start = stack
+                        .iter()
+                        .position(|frame| frame.name == name)
+                        .unwrap_or(0);
+                    let mut chain: Vec<String> = stack[start..]
+                        .iter()
+                        .map(|frame| frame.name.clone())
+                        .collect();
+                    chain.push(name.clone());
+                    result = Some(Err(ExprError::new(
+                        E_CYCLE,
+                        format!("цикл параметров: {}", chain.join(" → ")),
+                    )));
+                } else if stack.len() >= MAX_PARAMETER_DEPTH {
+                    result = Some(Err(ExprError::new(
+                        E_PARAM_LIMIT,
+                        format!(
+                            "цепочка параметров длиннее предела {MAX_PARAMETER_DEPTH} (параметр «{name}»)"
+                        ),
+                    )));
+                } else {
+                    match prepared.get(&name) {
+                        Some(ParamAst::Number(value)) => {
+                            let outcome = Ok(*value);
+                            state.insert(name.clone(), Color::Black);
+                            memo.insert(name.clone(), outcome.clone());
+                            result = Some(outcome);
                         }
-                        Err(err) => {
-                            failure = Some(err);
-                            break;
+                        Some(ParamAst::Invalid(err)) => {
+                            let outcome = Err(err.clone());
+                            state.insert(name.clone(), Color::Black);
+                            memo.insert(name.clone(), outcome.clone());
+                            result = Some(outcome);
+                        }
+                        Some(ParamAst::Expr { deps, .. }) => {
+                            state.insert(name.clone(), Color::Gray);
+                            stack.push(Frame {
+                                name: name.clone(),
+                                deps: deps.clone(),
+                                next: 0,
+                                failure: None,
+                            });
+                            continue;
+                        }
+                        None => {
+                            let outcome = Err(unknown_var(&name, 1, &name, &BTreeMap::new()));
+                            state.insert(name.clone(), Color::Black);
+                            memo.insert(name.clone(), outcome.clone());
+                            result = Some(outcome);
                         }
                     }
                 }
-                match failure {
-                    Some(err) => Err(err),
-                    None => match ast.evaluate(&env) {
-                        Ok(value) => Ok(value),
-                        Err(err) => Err(ExprError::new(
-                            err.code,
-                            format!("параметр «{name}»: {}", err.message),
-                        )),
-                    },
+            }
+
+            if let Some(outcome) = result.take() {
+                if let Some(frame) = stack.last_mut() {
+                    if let Err(err) = outcome {
+                        if frame.failure.is_none() {
+                            frame.failure = Some(err);
+                        }
+                        frame.next = frame.deps.len();
+                    }
+                } else {
+                    return outcome;
                 }
             }
-            None => Err(unknown_var(name, 1, name, &BTreeMap::new())),
-        };
-        stack.pop();
-        state.insert(name.to_string(), Color::Black);
-        memo.insert(name.to_string(), result.clone());
-        result
+
+            let Some(frame) = stack.last_mut() else {
+                return Err(ExprError::new(
+                    E_SYNTAX,
+                    "внутренняя ошибка разрешения параметров".to_string(),
+                ));
+            };
+            if frame.failure.is_some() || frame.next >= frame.deps.len() {
+                let frame = stack.pop().expect("стек кадров не пуст");
+                let outcome = if let Some(err) = frame.failure {
+                    Err(err)
+                } else {
+                    match prepared.get(&frame.name) {
+                        Some(ParamAst::Expr { ast, deps }) => {
+                            let mut env: BTreeMap<String, f64> = BTreeMap::new();
+                            let mut failure = None;
+                            for dep in deps {
+                                match memo.get(dep) {
+                                    Some(Ok(value)) => {
+                                        env.insert(dep.clone(), *value);
+                                    }
+                                    Some(Err(err)) => {
+                                        failure = Some(err.clone());
+                                        break;
+                                    }
+                                    None => {
+                                        failure = Some(unknown_var(
+                                            &frame.name,
+                                            1,
+                                            &frame.name,
+                                            &BTreeMap::new(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            match failure {
+                                Some(err) => Err(err),
+                                None => match ast.evaluate(&env) {
+                                    Ok(value) => Ok(value),
+                                    Err(err) => Err(ExprError::new(
+                                        err.code,
+                                        format!("параметр «{}»: {}", frame.name, err.message),
+                                    )),
+                                },
+                            }
+                        }
+                        _ => Err(unknown_var(&frame.name, 1, &frame.name, &BTreeMap::new())),
+                    }
+                };
+                state.insert(frame.name.clone(), Color::Black);
+                memo.insert(frame.name.clone(), outcome.clone());
+                result = Some(outcome);
+            } else {
+                let dep = frame.deps[frame.next].clone();
+                frame.next += 1;
+                pending = Some(dep);
+            }
+        }
     }
 
     for name in params.keys() {
-        let result = visit(name, &prepared, &mut state, &mut stack, &mut memo);
+        let result = visit_iterative(name, &prepared, &mut state, &mut memo);
         match result {
             Ok(value) => {
                 table.values.insert(name.clone(), value);
@@ -1029,11 +1145,14 @@ pub fn resolve_parameters_detailed(params: &BTreeMap<String, ParamValue>) -> Res
 /// Разрешает таблицу параметров; при ошибке возвращает первую по алфавиту.
 ///
 /// # Errors
-/// [`ExprError`] с кодами `E030`–`E036`.
+/// [`ExprError`] с кодами `E030`–`E037`.
 pub fn resolve_parameters(
     params: &BTreeMap<String, ParamValue>,
 ) -> Result<BTreeMap<String, f64>, ExprError> {
     let table = resolve_parameters_detailed(params);
+    if let Some(err) = table.fatal {
+        return Err(err);
+    }
     for name in params.keys() {
         if let Some(err) = table.errors.get(name) {
             return Err(err.clone());
