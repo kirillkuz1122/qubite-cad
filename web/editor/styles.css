@@ -1,0 +1,13 @@
+.layout{display:grid;grid-template-columns: minmax(240px,280px) minmax(0,1fr);gap:16px;align-items:start}
+form{padding:16px;border:1px solid var(--q-line-2);background:var(--q-panel);border-radius:12px}
+form h2{font-size:1.04rem}form label{display:block;margin:16px 0 4px;font-size:.92em;font-weight:650}
+form input{width:100%;min-height:44px;padding:8px;font:inherit;color:var(--q-ink);background:var(--q-panel-2);border:1px solid var(--q-line-2);border-radius:8px}
+form input:focus-visible{outline:2px solid var(--q-sky-ink);outline-offset:2px}
+form input:invalid:not(:focus){border-color:var(--q-red-ink)}
+form .note{margin-top:4px}form .accent{margin-top:16px}
+#edit-status{min-height:3em;margin:12px 0;font-size:.87rem;color:var(--q-mute);overflow-wrap:anywhere}
+#edit-status.error{color:var(--q-red-ink)}
+.downloads{display:flex;flex-direction:column;gap:8px;margin:12px 0 8px}
+#preview{min-width:0;height:clamp(480px,72vh,910px);background:var(--q-panel);border:1px solid var(--q-line-2);border-radius:12px;overflow:hidden}
+.view-link{color:var(--q-sky-ink);font-size:.87rem}
+@media(max-width:720px){.layout{grid-template-columns:1fr}#preview{height:570px}}

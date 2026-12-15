@@ -3,6 +3,7 @@ import { createRenderer } from './render.mjs';
 
 const settings=new URLSearchParams(location.search);
 const embedded=settings.get('embed')==='1' && window.parent!==window;
+const controlled=embedded && settings.get('controlled')==='1';
 const origin=location.origin;
 const CHANNEL='qubite-cad-viewer:v1';
 if (embedded) document.documentElement.classList.add('embedded');
@@ -22,6 +23,12 @@ function notifyParent(type,details={}) {
   if (embedded) window.parent.postMessage({channel:CHANNEL,type,...details},origin);
 }
 const $ = selector => document.querySelector(selector);
+if (controlled) {
+  $('.intro h1').textContent='Предпросмотр детали';
+  $('.intro .actions').hidden=true;
+  $('#empty h2').textContent='Подготовка детали';
+  $('#empty p').textContent='Геометрия появится после пересчёта.';
+}
 const canvas = $('canvas'), stage = $('#stage'), open = $('#open'), demo = $('#demo'), input = $('#file'), status = $('#status');
 const buttons = [...document.querySelectorAll('[data-view],[data-zoom]')];
 function selection(view) {
@@ -29,7 +36,7 @@ function selection(view) {
 }
 let renderer = null, worker = null, pending = 0, hasMesh = false, finishCurrent = null;
 function notice(message, error = false) { status.textContent = message; status.classList.toggle('error', error); }
-try { renderer = createRenderer(canvas); } catch { /* Handled with readable fallback below. */ }
+try { renderer = createRenderer(canvas,{isoYaw: controlled ? .75 : -.75}); } catch { /* Handled with readable fallback below. */ }
 const noRenderer='3D недоступно: разрешите WebGL в настройках браузера.';
 if (!renderer) { notice(noRenderer,true); open.disabled=true; demo.disabled=true; }
 function controls() { for (const b of buttons) b.disabled = !hasMesh; }
@@ -57,7 +64,9 @@ async function load(file, requestId) {
       if (id !== pending) return;
       stop();
       if (data.error) { failed(data.error); return; }
-      renderer.mesh(data); selection('iso');
+      const preserveView=controlled && hasMesh;
+      renderer.mesh(data,{preserveView});
+      if(!preserveView) selection('iso');
       hasMesh=true;
       $('#empty').hidden=true;
       const name=file?(file.name || 'Модель STL'):'Пример: клин';
@@ -87,13 +96,13 @@ demo.addEventListener('click',()=>load(null));
 input.addEventListener('change',()=>{ if (input.files[0]) load(input.files[0]); input.value=''; });
 let entered=0;
 function isFile(event) { return [...event.dataTransfer.types].includes('Files'); }
-stage.addEventListener('dragenter',e=>{ if (isFile(e)) { e.preventDefault(); entered++; stage.classList.add('drag'); } });
-stage.addEventListener('dragover',e=>{ if (isFile(e)) { e.preventDefault(); e.dataTransfer.dropEffect='copy'; } });
+stage.addEventListener('dragenter',e=>{ if (!controlled && isFile(e)) { e.preventDefault(); entered++; stage.classList.add('drag'); } });
+stage.addEventListener('dragover',e=>{ if (!controlled && isFile(e)) { e.preventDefault(); e.dataTransfer.dropEffect='copy'; } });
 stage.addEventListener('dragleave',()=>{ if (--entered <= 0) { entered=0; stage.classList.remove('drag'); } });
 stage.addEventListener('drop',e=>{
   if (!isFile(e)) return;
   e.preventDefault(); entered=0; stage.classList.remove('drag');
-  if (e.dataTransfer.files[0]) load(e.dataTransfer.files[0]);
+  if (!controlled && e.dataTransfer.files[0]) load(e.dataTransfer.files[0]);
 });
 // Prevent the browser navigating away on an accidental drop outside the viewer.
 document.addEventListener('dragover',e=>{ if (isFile(e)) e.preventDefault(); });
