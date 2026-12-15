@@ -77,24 +77,16 @@ impl FaceProbe {
         self.selected = None;
     }
 
-    pub(super) fn select(&mut self, triangles: &[usize]) {
+    pub(super) fn slot_at(&self, triangle: usize) -> Option<u32> {
+        let slot = *self.by_triangle.get(triangle)?;
+        (slot != u32::MAX).then_some(slot)
+    }
+
+    pub(super) fn select(&mut self, slot: Option<u32>) {
         self.selected = None;
-        if !self.presented {
-            return;
-        }
-        let Some(slot) = triangles
-            .first()
-            .and_then(|i| self.by_triangle.get(*i))
-            .copied()
-        else {
+        let Some(slot) = slot.filter(|_| self.presented) else {
             return;
         };
-        if triangles
-            .iter()
-            .any(|i| self.by_triangle.get(*i) != Some(&slot))
-        {
-            return;
-        }
         let Some(face) = self
             .picks
             .get(slot as usize)

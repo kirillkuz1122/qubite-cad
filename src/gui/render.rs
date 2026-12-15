@@ -330,10 +330,21 @@ impl QcApp {
             } else {
                 self.mesh.as_ref()?
             };
-            mesh_hit(mesh, camera, rect, self.studio_frame_aspect(rect), point)
+            let probe = self
+                .face_probe
+                .as_ref()
+                .filter(|probe| eligible && probe.presented);
+            mesh_hit(
+                mesh,
+                camera,
+                rect,
+                self.studio_frame_aspect(rect),
+                point,
+                probe.map(|probe| |triangle| probe.slot_at(triangle)),
+            )
         });
         if let Some(probe) = &mut self.face_probe {
-            probe.select(hit.as_ref().map_or(&[], |h| h.triangles.as_slice()));
+            probe.select(hit.as_ref().and_then(|h| h.face_slot));
         }
         if let Some(hit) = hit {
             self.select_studio_body(Some(hit.point));
@@ -407,7 +418,7 @@ fn screen_point(
 
 struct MeshHit {
     point: [f32; 3],
-    triangles: Vec<usize>,
+    face_slot: Option<u32>,
 }
 
 fn mesh_hit(
@@ -416,6 +427,7 @@ fn mesh_hit(
     rect: egui::Rect,
     aspect: f32,
     point: egui::Pos2,
+    face_slot: Option<impl Fn(usize) -> Option<u32>>,
 ) -> Option<MeshHit> {
     if mesh.is_empty() || !rect.contains(point) {
         return None;
@@ -433,49 +445,58 @@ fn mesh_hit(
     if !origin.is_finite() || direction == Vec3::ZERO || !direction.is_finite() {
         return None;
     }
-    let mut distance = f32::INFINITY;
-    let mut triangles = Vec::new();
-    for (triangle, ids) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
-        let (Some(a), Some(b), Some(c)) = (
-            mesh.positions.get(ids[0] as usize),
-            mesh.positions.get(ids[1] as usize),
-            mesh.positions.get(ids[2] as usize),
-        ) else {
-            continue;
-        };
-        let a = Vec3::from_array(*a);
-        let u = Vec3::from_array(*b) - a;
-        let v = Vec3::from_array(*c) - a;
-        let h = direction.cross(v);
-        let det = u.dot(h);
-        if det.abs() <= 1e-8 * u.length() * v.length() {
-            continue;
-        }
-        let rel = origin - a;
-        let s = rel.dot(h) / det;
-        if !(0.0..=1.0).contains(&s) {
-            continue;
-        }
-        let k = rel.cross(u);
-        let t = direction.dot(k) / det;
-        if t < 0.0 || t + s > 1.0 {
-            continue;
-        }
-        let hit = v.dot(k) / det;
-        if hit > 0.0 && hit <= far {
-            distance = distance.min(hit);
-            // Keep co-depth candidates long enough to reject an ambiguous
-            // face at a seam, without refusing diagonal splits of one face.
-            let tolerance = 8.0 * f32::EPSILON * distance.max(1.0);
-            triangles.retain(|&(_, depth)| depth <= distance + tolerance);
-            if hit <= distance + tolerance {
-                triangles.push((triangle, hit));
-            }
-        }
-    }
-    distance.is_finite().then(|| MeshHit {
+    let intersections = || {
+        mesh.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(triangle, ids)| {
+                let (Some(a), Some(b), Some(c)) = (
+                    mesh.positions.get(ids[0] as usize),
+                    mesh.positions.get(ids[1] as usize),
+                    mesh.positions.get(ids[2] as usize),
+                ) else {
+                    return None;
+                };
+                let a = Vec3::from_array(*a);
+                let u = Vec3::from_array(*b) - a;
+                let v = Vec3::from_array(*c) - a;
+                let h = direction.cross(v);
+                let det = u.dot(h);
+                if det.abs() <= 1e-8 * u.length() * v.length() {
+                    return None;
+                }
+                let rel = origin - a;
+                let s = rel.dot(h) / det;
+                if !(0.0..=1.0).contains(&s) {
+                    return None;
+                }
+                let k = rel.cross(u);
+                let t = direction.dot(k) / det;
+                if t < 0.0 || t + s > 1.0 {
+                    return None;
+                }
+                let hit = v.dot(k) / det;
+                (hit > 0.0 && hit <= far).then_some((triangle, hit))
+            })
+    };
+    let (nearest, distance) = intersections().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    // Only a face request needs a second pass. Reduce co-depth candidates
+    // directly to one face slot: O(n) time and O(1) scratch storage even
+    // for coincident meshes. Unknown and different slots are ambiguous.
+    let face_slot = face_slot.and_then(|slot_at| {
+        let expected = slot_at(nearest)?;
+        let tolerance = 8.0 * f32::EPSILON * distance.max(1.0);
+        intersections()
+            .all(|(triangle, hit)| {
+                hit > distance + tolerance || slot_at(triangle) == Some(expected)
+            })
+            .then_some(expected)
+    });
+    Some(MeshHit {
         point: (origin + direction * distance).to_array(),
-        triangles: triangles.into_iter().map(|(index, _)| index).collect(),
+        face_slot,
     })
 }
 
@@ -760,6 +781,48 @@ mod face_probe_tests {
         app.viewport_primary_click(rect, size, rect.center());
         let next = app.fresh_face_details().unwrap();
         assert!((next.area - (96.0 - PI * 1.5_f64.powi(2))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overlapping_triangles_refuse_ambiguous_faces_but_a_nearer_face_wins() {
+        let mut mesh = MeshData {
+            positions: vec![[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: Vec::new(),
+            indices: [0, 1, 2].repeat(4096),
+        };
+        let mut camera = Camera::new();
+        camera.eye = [0.0, 0.0, 20.0];
+        camera.target = [0.0; 3];
+        camera.up = [0.0, 1.0, 0.0];
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512.0, 384.0));
+        let click = |mesh: &MeshData, slots: Option<fn(usize) -> Option<u32>>| {
+            mesh_hit(mesh, camera, rect, 4.0 / 3.0, rect.center(), slots).unwrap()
+        };
+        let body_only = click(&mesh, None);
+        let same_face = click(&mesh, Some(|_| Some(1)));
+        assert_eq!(same_face.face_slot, Some(1));
+        assert_eq!(same_face.point, body_only.point);
+        let different_faces = click(&mesh, Some(|triangle| Some((triangle % 2) as u32)));
+        assert_eq!(different_faces.face_slot, None);
+        assert_eq!(different_faces.point, body_only.point);
+        let missing = click(&mesh, Some(|triangle| (triangle != 4095).then_some(1)));
+        assert_eq!(missing.face_slot, None);
+
+        mesh.positions
+            .extend([[-2.0, -2.0, 1.0], [2.0, -2.0, 1.0], [0.0, 2.0, 1.0]]);
+        mesh.indices.extend([3, 4, 5]);
+        let nearer = click(
+            &mesh,
+            Some(|triangle| {
+                Some(if triangle == 4096 {
+                    2
+                } else {
+                    (triangle % 2) as u32
+                })
+            }),
+        );
+        assert_eq!(nearer.face_slot, Some(2));
+        assert!((nearer.point[2] - 1.0).abs() < 1e-4);
     }
 
     #[test]
