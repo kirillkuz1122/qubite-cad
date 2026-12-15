@@ -42,6 +42,7 @@ pub mod sketch;
 pub mod slicer;
 pub mod template;
 pub mod threemf;
+pub mod topology;
 #[cfg(feature = "viewport")]
 pub mod viewport;
 
