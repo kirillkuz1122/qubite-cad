@@ -754,8 +754,7 @@ fn empty_part_error() -> ToolError {
 fn active_or_through(doc: &PartDoc, through: Option<usize>) -> Result<usize, ToolError> {
     match through {
         Some(last) => {
-            let count = last + 1;
-            if count > doc.part.features.len() {
+            if last >= doc.part.features.len() {
                 return Err(ToolError::arg(format!(
                     "through: индекс {last} вне диапазона фич (всего {})",
                     doc.part.features.len()
@@ -763,7 +762,7 @@ fn active_or_through(doc: &PartDoc, through: Option<usize>) -> Result<usize, Too
                 .with_path("/through")
                 .with_retryable(false));
             }
-            Ok(count)
+            Ok(last + 1)
         }
         None => Ok(doc.active_count()),
     }
@@ -1061,6 +1060,7 @@ fn tool_new_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value,
     let (path, rel) = match opt_str(obj, "path")? {
         Some(raw) => {
             let (abs, rel) = server.sandbox.resolve(raw)?;
+            server.store.check_output(&abs, &rel, None)?;
             (Some(abs), Some(rel))
         }
         None => (None, None),
@@ -1187,6 +1187,7 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
                 }
             },
         };
+        server.store.check_output(&abs, &rel, Some(&part_id))?;
         let own = if doc.path_owned {
             doc.path.clone()
         } else {
@@ -1282,8 +1283,9 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
     doc.dirty = false;
     doc.revision += 1;
     let revision = doc.revision;
-    if doc.cached.is_some() {
-        let count = doc.active_count();
+    // Сохранение не меняет геометрию, но кэш мог относиться только к
+    // evaluate(through: N). Не выдаём этот префикс за всю историю.
+    if let Some((_, count)) = doc.cached_key {
         doc.cached_key = Some((revision, count));
     }
     Ok(json!({
@@ -1388,7 +1390,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let expected = opt_expected_revision(obj)?;
     let idempotency_key = opt_idempotency_key(obj, "idempotency_key")?;
     if let Some(key) = idempotency_key
-        && let Some(cached) = server.idempotent_get("add_feature", &part_id, key)
+        && let Some(cached) = server.idempotent_get("add_feature", &part_id, key)?
     {
         return Ok(cached);
     }
@@ -1415,8 +1417,14 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     // Новый id по тем же правилам, что в history::apply (монотонно, >= 1).
     let new_id = {
         let max_id = base_part.features.iter().map(|f| f.id).max().unwrap_or(0);
-        base_part.next_feature_id.max(max_id + 1).max(1)
+        base_part
+            .next_feature_id
+            .max(max_id.saturating_add(1))
+            .max(1)
     };
+    let next_id = new_id.checked_add(1).ok_or_else(|| {
+        ToolError::new(E_LIMIT, "исчерпаны идентификаторы фич").with_retryable(false)
+    })?;
     feature.id = new_id;
     if len >= MAX_FEATURES {
         return Err(ToolError::new(
@@ -1438,7 +1446,12 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     candidate_features.insert(index, feature.clone());
     let mut expression_sources = base_part.expression_sources.clone();
     if uses_expressions {
-        expression_sources.insert(new_id, feature_json.clone());
+        let mut source = feature_json.clone();
+        source["id"] = json!(new_id);
+        if let FeatureKind::Step { path, .. } = &feature.kind {
+            source["path"] = json!(path);
+        }
+        expression_sources.insert(new_id, source);
     }
     let candidate = Part {
         schema_version: base_part.schema_version,
@@ -1447,14 +1460,14 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         parameters: base_part.parameters.clone(),
         material: base_part.material.clone(),
         rollback: None,
-        next_feature_id: new_id + 1,
+        next_feature_id: next_id,
         features: candidate_features,
         expression_sources,
         base_dir: base_part.base_dir.clone(),
     };
 
     let check_count = match rollback {
-        Some(active) if index >= active => active,
+        Some(active) if index > active => active,
         Some(active) => active + 1,
         None => candidate.features.len(),
     }
@@ -1490,11 +1503,8 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
 
     let doc = server.store.get_mut(&part_id)?;
     doc.part.features.insert(index, feature);
-    if uses_expressions {
-        doc.part
-            .set_feature_expression_source(new_id, feature_json.clone());
-    }
-    doc.part.next_feature_id = doc.part.next_feature_id.max(new_id + 1);
+    doc.part.expression_sources = candidate.expression_sources;
+    doc.part.next_feature_id = next_id;
     if let Some(active) = doc.part.rollback
         && index <= active
     {
@@ -1623,6 +1633,7 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
                 .clone()
                 .unwrap_or_else(|| server.sandbox.root().to_path_buf());
             *path = lexical_relative(&base_dir, &abs);
+            merged["path"] = json!(path);
         } else {
             let base_dir = base_part
                 .base_dir
@@ -2101,7 +2112,7 @@ fn tool_apply_edits(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let expected = opt_expected_revision(obj)?;
     let idempotency_key = opt_idempotency_key(obj, "idempotency_key")?;
     if let Some(key) = idempotency_key
-        && let Some(cached) = server.idempotent_get("apply_edits", &part_id, key)
+        && let Some(cached) = server.idempotent_get("apply_edits", &part_id, key)?
     {
         return Ok(cached);
     }
@@ -2279,8 +2290,12 @@ fn tool_info(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, Too
     map.insert("active_through".to_string(), json!(doc.active_through()));
     map.insert("dirty".to_string(), json!(doc.dirty));
     map.insert("revision".to_string(), json!(doc.revision));
-    map.insert("evaluated".to_string(), json!(doc.cached.is_some()));
-    if let Some(solid) = doc.solid() {
+    let active = doc.cached_key == Some((doc.revision, doc.active_count()));
+    map.insert(
+        "evaluated".to_string(),
+        json!(active && doc.cached.is_some()),
+    );
+    if let Some(solid) = doc.solid().filter(|_| active) {
         map.insert("geometry".to_string(), geometry_value(solid));
     }
     if let Some(last_error) = &doc.last_error {
@@ -2420,6 +2435,7 @@ fn resolve_output(
     overwrite: bool,
 ) -> Result<(PathBuf, String), ToolError> {
     let (abs, rel) = server.sandbox.resolve(raw)?;
+    server.store.check_output(&abs, &rel, None)?;
     server.sandbox.check_writable(&abs, &rel, overwrite, None)?;
     Ok((abs, rel))
 }

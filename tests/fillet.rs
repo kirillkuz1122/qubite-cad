@@ -54,7 +54,7 @@ fn fillet_all_edges_rounds_cube_and_exports_step() {
     // STEP-круговая проверка: прочитанный обратно куб должен сохранить и
     // объём, и скруглённую геометрию (не 6 плоских граней, а больше).
     let mut reader = std::fs::File::open(&path).expect("STEP открывается на чтение");
-    let reloaded = Solid::read_step(&mut reader, cadrum::Step::default())
+    let reloaded = qubite_cad::io::read_step(&mut reader)
         .expect("STEP читается обратно")
         .into_iter()
         .next()

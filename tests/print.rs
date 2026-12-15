@@ -836,6 +836,40 @@ fn cli_print_through_and_no_slice() {
 }
 
 #[test]
+fn cli_print_preflights_report_and_package_names_before_writing() {
+    let dir = temp_dir("protected-input");
+    let source = dir.join("report.json");
+    let original = fs::read(project_path("examples/parts/cube.json")).unwrap();
+    fs::write(&source, &original).unwrap();
+    let result = run(&[
+        "print",
+        as_arg(&source),
+        "-o",
+        as_arg(&dir),
+        "--no-slice",
+        "--json",
+    ]);
+    assert_exit(&result, 5);
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert!(!dir.join("report.3mf").exists());
+
+    let target = dir.join("package");
+    for name in ["subdir/cube", "  "] {
+        let result = run(&[
+            "print",
+            as_arg(&source),
+            "-o",
+            as_arg(&target),
+            "--name",
+            name,
+            "--no-slice",
+        ]);
+        assert_exit(&result, 5);
+        assert!(!target.exists());
+    }
+}
+
+#[test]
 fn cli_print_default_dir_and_no_slice() {
     let dir = temp_dir("cli-print-default-dir");
     let part = dir.join("cube.json");

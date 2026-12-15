@@ -1901,6 +1901,36 @@ impl DocStore {
             .ok_or_else(|| not_found_doc(id))
     }
 
+    /// Защищаем открытые документы и зависимости STEP, даже если клиент
+    /// разрешил перезапись обычного результата. Сохранение своего JSON допустимо.
+    pub fn check_output(
+        &self,
+        output: &Path,
+        rel: &str,
+        saving: Option<&str>,
+    ) -> Result<(), ToolError> {
+        for doc in &self.docs {
+            let source = if saving == Some(doc.id.as_str()) {
+                None
+            } else {
+                doc.path.as_deref()
+            };
+            if doc.part.check_output_path(source, output).is_err() {
+                return Err(ToolError::new(
+                    E_CONFLICT,
+                    format!(
+                        "{rel}: этот путь используется документом {} или его STEP-фичей",
+                        doc.id
+                    ),
+                )
+                .with_path("/path")
+                .with_hint("укажите другой путь для результата")
+                .with_retryable(false));
+            }
+        }
+        Ok(())
+    }
+
     /// Документ, привязанный к абсолютному пути.
     pub fn find_by_path(&self, path: &Path) -> Option<&PartDoc> {
         self.docs

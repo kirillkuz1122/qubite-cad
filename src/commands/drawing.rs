@@ -100,6 +100,11 @@ fn parse_views(tokens: &[String]) -> Result<Vec<ViewKind>, CadError> {
 /// `qc drawing <part.json> [-o FILE.svg] [--views ...] [--scale N] [--hidden] [--json]`.
 pub fn run(cli: &Cli, args: &DrawingArgs) -> Result<ExitCode, CadError> {
     let (part, material_value, _bytes) = read_part_with_material(&args.part)?;
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| default_output(&args.part, "svg"));
+    part.check_output_path(Some(&args.part), &out)?;
     let solid = part.evaluate()?;
     let material = materials::resolve(material_value.as_ref(), None, None)?;
     if let Some(scale) = args.scale
@@ -123,10 +128,6 @@ pub fn run(cli: &Cli, args: &DrawingArgs) -> Result<ExitCode, CadError> {
         mass_g,
     };
     let (svg, stats) = drawing::render_svg(&solid, &meta, &options)?;
-    let out = args
-        .out
-        .clone()
-        .unwrap_or_else(|| default_output(&args.part, "svg"));
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
     {

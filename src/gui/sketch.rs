@@ -862,15 +862,16 @@ fn arc_polyline(
 
 /// Состояние холста эскиза: редактор и параметры вида (пан/зум).
 pub(crate) struct SketchSession {
-    editor: SketchEditor,
+    pub(super) editor: SketchEditor,
+    pub(super) first_part: bool,
     /// Смещение начала координат от центра холста в пикселях.
     pan: egui::Vec2,
     /// Масштаб: пикселей на миллиметр.
     px_per_mm: f32,
     /// Был ли уже выполнен первичный «вписать».
-    fitted: bool,
+    pub(super) fitted: bool,
     /// Последняя ошибка ввода/подсказка инструмента.
-    message: Option<String>,
+    pub(super) message: Option<String>,
 }
 
 impl SketchSession {
@@ -880,6 +881,7 @@ impl SketchSession {
     fn new() -> Self {
         Self {
             editor: SketchEditor::new(),
+            first_part: false,
             pan: egui::Vec2::ZERO,
             px_per_mm: 4.0,
             fitted: false,
@@ -1120,6 +1122,9 @@ impl QcApp {
         };
 
         ui.heading("Эскиз");
+        if session.first_part {
+            super::onboarding::first_part_sketch_help(ui, session);
+        }
         ui.separator();
         ui.label(egui::RichText::new("Инструменты").strong());
         ui.horizontal_wrapped(|ui| {
@@ -1196,21 +1201,31 @@ impl QcApp {
         }
         ui.separator();
 
-        ui.label(egui::RichText::new("Выдавливание").strong());
+        let first = session.first_part;
+        ui.label(
+            egui::RichText::new(if first {
+                "2. Задайте толщину"
+            } else {
+                "Выдавливание"
+            })
+            .strong(),
+        );
         ui.horizontal(|ui| {
             ui.label("Высота, мм:");
             ui.add(egui::DragValue::new(&mut session.editor.height).speed(0.1));
         });
-        ui.horizontal(|ui| {
-            ui.label("Режим:");
-            egui::ComboBox::from_id_salt("qc-sketch-mode")
-                .selected_text(mode_label(session.editor.mode))
-                .show_ui(ui, |ui| {
-                    for mode in [Mode::Add, Mode::Cut] {
-                        ui.selectable_value(&mut session.editor.mode, mode, mode_label(mode));
-                    }
-                });
-        });
+        if !first {
+            ui.horizontal(|ui| {
+                ui.label("Режим:");
+                egui::ComboBox::from_id_salt("qc-sketch-mode")
+                    .selected_text(mode_label(session.editor.mode))
+                    .show_ui(ui, |ui| {
+                        for mode in [Mode::Add, Mode::Cut] {
+                            ui.selectable_value(&mut session.editor.mode, mode, mode_label(mode));
+                        }
+                    });
+            });
+        }
         ui.label("Плоскость: XY (начало координат в 0, 0, 0)");
         if let Some(message) = &session.message {
             ui.colored_label(
@@ -1221,8 +1236,9 @@ impl QcApp {
         ui.separator();
 
         ui.horizontal(|ui| {
+            let done = egui::Button::new("Выдавить (Enter)").min_size(egui::vec2(136.0, 30.0));
             if ui
-                .add_sized([120.0, 30.0], egui::Button::new("Готово (Enter)"))
+                .add_enabled(!session.editor.entities.is_empty(), done)
                 .clicked()
             {
                 action = PanelAction::SketchDone;

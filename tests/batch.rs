@@ -407,6 +407,67 @@ fn csv_invalid_values_are_row_errors_exit_5() {
 }
 
 #[test]
+fn csv_late_column_error_is_detected_before_writing_any_rows() {
+    let dir = temp_dir("csv-late-columns");
+    let base = dir.join("base.json");
+    let params = dir.join("params.csv");
+    let out = dir.join("out");
+    write_file(&base, PARAMETRIC_PART);
+    write_file(&params, "width,name\n80,first\n20\n");
+    let result = run(&["csv", as_arg(&base), as_arg(&params), "-o", as_arg(&out)]);
+    assert_exit(&result, 2);
+    assert!(!out.exists(), "даже первый вариант не должен записываться");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn csv_does_not_replace_input_invalid_or_locked_variants() {
+    let dir = temp_dir("csv-safe-output");
+    let base = dir.join("base.json");
+    let params = dir.join("params.csv");
+    let bad = dir.join("bad.json");
+    let locked = dir.join("busy.json");
+    let model = r#"{
+        "schema_version":2,"name":"block","units":"mm","parameters":{"r":1},
+        "features":[
+            {"id":1,"type":"box","size":[10,10,10],"mode":"add"},
+            {"id":2,"type":"fillet_all","radius":"r"}
+        ]
+    }"#;
+    write_file(&base, model);
+    write_file(&bad, CUBE);
+    write_file(&locked, CUBE);
+    let guard = qubite_cad::atomic::PartLock::acquire(&locked).unwrap();
+    write_file(&params, "r,name\n1,base\n100,bad\n1,busy\n2,good\n");
+    let result = run(&[
+        "csv",
+        as_arg(&base),
+        as_arg(&params),
+        "-o",
+        as_arg(&dir),
+        "--json",
+    ]);
+    assert_exit(&result, 5);
+    let rows: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+    for name in ["base", "bad", "busy"] {
+        let row = find_row(&rows, name);
+        assert_eq!(row["status"], "error", "{row}");
+        assert!(row["out_path"].is_null(), "{row}");
+    }
+    assert_eq!(find_row(&rows, "good")["status"], "ok");
+    assert_eq!(fs::read_to_string(&base).unwrap(), model);
+    assert_eq!(fs::read_to_string(&bad).unwrap(), CUBE);
+    assert_eq!(fs::read_to_string(&locked).unwrap(), CUBE);
+    assert!(guard.path().is_file());
+    drop(guard);
+    Part::from_file(&dir.join("good.json"))
+        .unwrap()
+        .evaluate()
+        .unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn csv_input_structure_errors_exit_2() {
     let dir = temp_dir("csv-input");
     let base = dir.join("base.json");

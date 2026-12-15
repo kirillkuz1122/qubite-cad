@@ -84,10 +84,15 @@ jobs:
 
       - name: Smoke — dump-tools
         run: |
-          cargo build --locked --release --features mcp --bin qc-mcp
+          cargo build --locked --release --features mcp --bin qc-mcp --bin qubite-cad
           ./target/release/qc-mcp --dump-tools | head -c 200
           echo
           ./target/release/qc-mcp --dump-tools | grep -c '"name"'
+
+      - name: Smoke — agent bracket through MCP and CLI
+        run: |
+          python3 examples/agent_bracket.py \
+            --mcp ./target/release/qc-mcp --qc ./target/release/qubite-cad
 
   viewport:
     # Offscreen-рендер (wgpu): тесты камеры и рендера.

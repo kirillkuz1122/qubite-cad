@@ -83,6 +83,7 @@ impl Format {
 /// `qc export`: деталь из JSON → файл явно заданного формата.
 pub fn run(cli: &Cli, args: &ExportArgs) -> Result<ExitCode, CadError> {
     let (part, material_value, _) = read_part_with_material(&args.part)?;
+    part.check_output_path(Some(&args.part), &args.out)?;
     let solid = part.evaluate()?;
 
     let mut objects = 1usize;

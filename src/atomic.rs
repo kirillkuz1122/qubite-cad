@@ -18,6 +18,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// совпадения `nanos` у параллельных вызовов).
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Совпадают ли пути к данным, включая ссылки и ещё не созданные файлы
+/// в одном каталоге. Это проверка от случайной перезаписи, не блокировка.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    if let (Ok(left), Ok(right)) = (fs::metadata(a), fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        return left.dev() == right.dev() && left.ino() == right.ino();
+    }
+    #[cfg(not(unix))]
+    if let (Ok(left), Ok(right)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return left == right;
+    }
+    let directory = |path: &Path| {
+        fs::canonicalize(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+    };
+    a.file_name() == b.file_name()
+        && matches!((directory(a), directory(b)), (Ok(left), Ok(right)) if left == right)
+}
+
 /// Уникальное имя временного файла в каталоге целевого `target`.
 ///
 /// Формат: `.{name}.tmp-<pid>-<nanos>-<counter>`. Имя не предсказуемо для
@@ -93,6 +119,19 @@ impl TempFile {
         self.commit(target)
     }
 
+    /// Атомарно публикует **новый** файл без перезаписи даже при гонке
+    /// с чужим сохранением. После link временное имя удаляет Drop.
+    ///
+    /// # Errors
+    /// Ошибка синхронизации/создания ссылки или уже существующая цель.
+    pub fn commit_new(mut self, target: &Path) -> io::Result<()> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+            file.sync_all()?;
+        }
+        fs::hard_link(&self.path, target)
+    }
+
     /// `flush` + `sync_all` и атомарный `rename` в `target`.
     ///
     /// # Errors
@@ -135,9 +174,19 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     TempFile::create(path)?.write_bytes(path, bytes)
 }
 
+/// Аналог [`write_bytes`], но отказывается заменять существующий файл.
+///
+/// # Errors
+/// Ошибки [`TempFile::create`], записи или [`TempFile::commit_new`].
+pub fn write_new_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temp = TempFile::create(path)?;
+    temp.write_all(bytes)?;
+    temp.commit_new(path)
+}
+
 // ==================== Блокировка part.json.lock ====================
 //
-// Формат совпадает с блокировкой CLI (`src/commands/mod.rs`): рядом с
+// CLI, GUI и MCP используют одну блокировку: рядом с
 // `part.json` создаётся `part.json.lock` через `O_EXCL`, внутрь пишется PID
 // владельца. Живой владелец — блокировка занята; PID, которого нет в `/proc`
 // (или пустой lock старше 60 с), считается осиротевшим и удаляется.
@@ -195,6 +244,18 @@ impl fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
+impl From<LockError> for crate::error::CadError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Io { path, source } => Self::Io { path, source },
+            LockError::Busy { ref path, .. } => Self::Io {
+                path: path.clone(),
+                source: io::Error::new(io::ErrorKind::WouldBlock, error),
+            },
+        }
+    }
+}
+
 /// Эксклюзивный lock-файл `<part>.lock`; удаляется на `Drop`, если PID в нём
 /// всё ещё наш.
 pub struct PartLock {
@@ -205,7 +266,20 @@ pub struct PartLock {
 impl PartLock {
     /// Путь lock-файла для `part_path` (`<part_path>.lock`).
     pub fn path_for(part_path: &Path) -> PathBuf {
-        PathBuf::from(format!("{}.lock", part_path.display()))
+        let mut name = part_path.as_os_str().to_owned();
+        name.push(".lock");
+        PathBuf::from(name)
+    }
+
+    /// Для существующего lock-файла возвращает PID и признак устаревания.
+    /// Свежий пустой файл может ещё заполняться владельцем.
+    pub fn inspect(lock_path: &Path) -> (Option<u32>, bool) {
+        let pid = read_lock_pid(lock_path);
+        let stale = match pid {
+            Some(owner) => !pid_alive(owner),
+            None => lock_is_stale(lock_path),
+        };
+        (pid, stale)
     }
 
     /// Захватывает блокировку без ожидания.
@@ -236,54 +310,45 @@ impl PartLock {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
-                    let _ = writeln!(file, "{pid}");
-                    let _ = file.sync_all();
+                    if let Err(source) = writeln!(file, "{pid}").and_then(|_| file.sync_all()) {
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(LockError::Io {
+                            path: lock_path,
+                            source,
+                        });
+                    }
                     return Ok(Self {
                         path: lock_path,
                         pid,
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    match read_lock_pid(&lock_path) {
-                        Some(owner) if pid_alive(owner) => {
-                            if Instant::now() >= deadline {
-                                return Err(LockError::Busy {
+                    let (owner, stale) = Self::inspect(&lock_path);
+                    if stale {
+                        orphan_retries += 1;
+                        if orphan_retries > 16 {
+                            return Err(LockError::Busy {
+                                path: lock_path,
+                                pid: owner,
+                            });
+                        }
+                        match fs::remove_file(&lock_path) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(source) => {
+                                return Err(LockError::Io {
                                     path: lock_path,
-                                    pid: Some(owner),
+                                    source,
                                 });
                             }
                         }
-                        Some(_) => {
-                            // Владелец умер — убираем осиротевший lock и пробуем снова.
-                            orphan_retries += 1;
-                            if orphan_retries > 16 {
-                                return Err(LockError::Busy {
-                                    path: lock_path,
-                                    pid: None,
-                                });
-                            }
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
-                        }
-                        None => {
-                            if lock_is_stale(&lock_path) {
-                                orphan_retries += 1;
-                                if orphan_retries > 16 {
-                                    return Err(LockError::Busy {
-                                        path: lock_path,
-                                        pid: None,
-                                    });
-                                }
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
-                            }
-                            if Instant::now() >= deadline {
-                                return Err(LockError::Busy {
-                                    path: lock_path,
-                                    pid: None,
-                                });
-                            }
-                        }
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(LockError::Busy {
+                            path: lock_path,
+                            pid: owner,
+                        });
                     }
                     thread::sleep(LOCK_POLL_INTERVAL);
                 }

@@ -1836,6 +1836,124 @@ fn window_title_marks_unsaved_and_clears_after_save() {
 }
 
 #[test]
+fn reload_import_and_template_requests_preserve_unsaved_edits() {
+    let (mut app, dir) = app_with_templates("guard-all-opens");
+    let path = dir.join("body.json");
+    std::fs::write(&path, CUBE_JSON).unwrap();
+    app.set_recent_path(dir.join("recent.json"));
+    app.load_part(&path).unwrap();
+    app.set_feature_param(0, "size_x", 14.0).unwrap();
+    let before = app.volume();
+    app.reload().unwrap();
+    assert!(app.pending_unsaved().is_some());
+    assert_eq!(app.volume(), before);
+    app.confirm_unsaved(UnsavedDecision::Cancel).unwrap();
+
+    app.request_import_step(&dir.join("missing.step")).unwrap();
+    assert!(app.pending_unsaved().unwrap().contains("STEP"));
+    assert!(app.confirm_unsaved(UnsavedDecision::Discard).is_err());
+    assert!(app.has_unsaved_changes());
+    assert_eq!(app.volume(), before);
+
+    app.template_create("gridfinity-box", &BTreeMap::new())
+        .unwrap();
+    assert!(app.pending_unsaved().is_some());
+    assert_eq!(app.volume(), before);
+    app.confirm_unsaved(UnsavedDecision::Cancel).unwrap();
+    assert_eq!(app.undo_count(), 1);
+    app.reload().unwrap();
+    app.confirm_unsaved(UnsavedDecision::Discard).unwrap();
+    assert!(!app.has_unsaved_changes());
+    assert!((app.volume().unwrap() - 1000.0).abs() < 1e-6);
+}
+
+#[test]
+fn save_refuses_busy_changed_deleted_and_unrelated_targets_without_losing_work() {
+    let dir = scratch_dir("safe-save");
+    let path = dir.join("body.json");
+    let copy = dir.join("copy.json");
+    let backup = autosave_path_for(&path);
+    std::fs::write(&path, CUBE_JSON).unwrap();
+    let mut app = QcApp::new(None);
+    app.set_recent_path(dir.join("recent.json"));
+    app.load_part(&path).unwrap();
+    app.set_feature_param(0, "size_x", 14.0).unwrap();
+    write_autosave(app.part().unwrap(), &backup).unwrap();
+    let lock = qubite_cad::atomic::PartLock::acquire(&path).unwrap();
+    app.request_close();
+    assert!(app.confirm_unsaved(UnsavedDecision::Save).is_err());
+    assert!(app.pending_unsaved().is_some());
+    assert!(!app.close_approved());
+    assert!(lock.path().is_file());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), CUBE_JSON);
+    app.confirm_unsaved(UnsavedDecision::Cancel).unwrap();
+    drop(lock);
+    std::fs::write(&path, CYLINDER_JSON).unwrap();
+    assert!(app.save_part(&path).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), CYLINDER_JSON);
+    std::fs::remove_file(&path).unwrap();
+    assert!(app.save_part(&path).is_err());
+    assert!(!path.exists());
+    std::fs::write(&copy, CYLINDER_JSON).unwrap();
+    assert!(app.save_part(&copy).is_err());
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), CYLINDER_JSON);
+    assert!(app.has_unsaved_changes() && backup.is_file());
+    assert_eq!(app.undo_count(), 1);
+    let recovered = dir.join("recovered.json");
+    app.save_part(&recovered).unwrap();
+    assert!(!app.has_unsaved_changes());
+    app.reload().unwrap();
+    assert!(app.window_title().contains("recovered.json"));
+    assert!((app.volume().unwrap() - 1400.0).abs() < 1e-6);
+}
+
+#[test]
+fn undecided_recovery_copy_survives_save_and_save_as() {
+    let dir = scratch_dir("unresolved-recovery");
+    let path = dir.join("body.json");
+    let backup = autosave_path_for(&path);
+    std::fs::write(&path, CUBE_JSON).unwrap();
+    std::fs::write(&backup, CYLINDER_JSON).unwrap();
+    set_mtime(&path, SystemTime::now() - Duration::from_secs(120));
+    let mut app = QcApp::new(None);
+    app.set_recent_path(dir.join("recent.json"));
+    app.load_part(&path).unwrap();
+    assert!(app.has_restore_banner());
+    app.set_feature_param(0, "size_x", 14.0).unwrap();
+    assert!(app.save_part(&path).is_err());
+    assert!(app.has_restore_banner() && app.has_unsaved_changes());
+    app.save_part(&dir.join("recovered.json")).unwrap();
+    assert!(!app.has_restore_banner() && !app.has_unsaved_changes());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), CUBE_JSON);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), CYLINDER_JSON);
+}
+
+#[test]
+fn failed_feature_preview_cannot_be_exported_as_complete_model() {
+    let dir = scratch_dir("prefix-export");
+    let path = dir.join("output.stl");
+    std::fs::write(&path, b"previous").unwrap();
+    let mut app = QcApp::new(None);
+    app.load_part_str(
+        r#"{
+        "schema_version":2, "name":"broken", "units":"mm",
+        "features":[
+            {"id":1,"type":"box","size":[10,10,10],"mode":"add"},
+            {"id":2,"type":"fillet_all","radius":100}
+        ]
+    }"#,
+    )
+    .unwrap();
+    assert!(app.solid().is_some(), "префикс нужен для диагностики");
+    assert!(app.export_stl(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    app.select_feature(Some(1)).unwrap();
+    app.delete_selected_feature().unwrap();
+    app.export_stl(&path).unwrap();
+    assert!(path.metadata().unwrap().len() > 84);
+}
+
+#[test]
 fn request_open_cancel_keeps_part_and_discard_switches() {
     let dir = scratch_dir("pending-open");
     let a = dir.join("a.json");
@@ -2319,6 +2437,60 @@ fn app_plate_remove_and_clear() {
     assert_eq!(app.plate_len(), 0);
     assert!(app.plate_bounds().is_none());
     assert!(app.plate_mesh().is_none());
+}
+
+#[test]
+fn plate_settings_relayout_preview_and_export_together() {
+    let dir = scratch_dir("plate-settings");
+    let path = dir.join("cube.json");
+    let output = dir.join("plate.3mf");
+    std::fs::write(&path, CUBE_JSON).unwrap();
+    let mut app = QcApp::new(None);
+    app.plate_set_bed((50.0, 15.0));
+    app.plate_add(&path).unwrap();
+    app.plate_add(&path).unwrap();
+    app.plate_set_gap(12.0);
+    let position = app.plate_items()[1].placement.unwrap();
+    assert!((position.x - 22.0).abs() < 1e-4);
+    let mesh = app.plate_mesh().unwrap();
+    let z_min = mesh
+        .positions
+        .iter()
+        .map(|p| p[2])
+        .fold(f32::INFINITY, f32::min);
+    assert!(z_min.abs() < 1e-5, "деталь должна стоять на столе: {z_min}");
+    let stats = app.plate_export_3mf(&output).unwrap();
+    assert!((stats.bbox_max[0] - stats.bbox_min[0] - 32.0).abs() < 1e-4);
+    let original = std::fs::read(&output).unwrap();
+    app.plate_set_bed((25.0, 15.0));
+    assert!(app.plate_bounds().is_none() && app.plate_mesh().is_none());
+    assert!(app.plate_items().iter().all(|i| i.placement.is_none()));
+    assert!(app.plate_export_3mf(&output).is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    app.plate_set_gap(2.0);
+    assert!(app.plate_mesh().is_some());
+    assert!(app.plate_export_3mf(&path).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), CUBE_JSON);
+}
+
+#[test]
+fn plate_add_template_that_does_not_fit_keeps_original_layout() {
+    let (mut app, dir) = app_with_templates("plate-staging");
+    let path = dir.join("cube.json");
+    std::fs::write(&path, CUBE_JSON).unwrap();
+    app.plate_set_bed((40.0, 40.0));
+    app.plate_add(&path).unwrap();
+    let before = app.plate_bounds();
+    let original = app.plate_items()[0].placement;
+    let mesh = app.plate_mesh().unwrap().positions.clone();
+    assert!(
+        app.template_plate_add("enclosure", &BTreeMap::new())
+            .is_err()
+    );
+    assert_eq!(app.plate_len(), 1);
+    assert_eq!(app.plate_bounds(), before);
+    assert_eq!(app.plate_items()[0].placement, original);
+    assert_eq!(app.plate_mesh().unwrap().positions, mesh);
 }
 
 #[test]

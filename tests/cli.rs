@@ -80,6 +80,48 @@ fn build_writes_step() {
 }
 
 #[test]
+fn cli_rejects_source_collisions_before_publishing_any_output() {
+    let dir = temp_dir("output-collisions");
+    let part = dir.join("body.json");
+    let alias = dir.join("same.json");
+    let out = dir.join("result.step");
+    let original = fs::read(project_path("examples/parts/cube.json")).unwrap();
+    fs::write(&part, &original).unwrap();
+    fs::hard_link(&part, &alias).unwrap();
+    let source = as_arg(&part);
+    let output = as_arg(&out);
+    for args in [
+        vec!["build", source, "-o", source],
+        vec!["build", source, "-o", output, "--stl", as_arg(&alias)],
+        vec!["build", source, "-o", output, "--stl", output],
+        vec![
+            "build",
+            source,
+            "-o",
+            output,
+            "--stl",
+            "unused.stl",
+            "--stl-tolerance",
+            "0",
+        ],
+        vec!["export", source, "-f", "3mf", "-o", source],
+        vec!["plate", source, "-o", source],
+        vec!["drawing", source, "-o", source],
+    ] {
+        let result = Command::new(BIN)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_exit(&result, 2);
+        assert_eq!(fs::read(&part).unwrap(), original);
+        assert_eq!(fs::read(&alias).unwrap(), original);
+        assert!(!out.exists());
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn info_json_has_name() {
     let part = project_path("examples/parts/flange.json");
     let output = run(&["info", as_arg(&part), "--json"]);
