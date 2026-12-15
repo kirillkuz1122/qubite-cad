@@ -3,6 +3,11 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Кэш префиксов `evaluate` (QP-107):** `qubite_cad::cache::EvalCache` (`src/cache.rs`) хранит тела-чекпоинты после фич с точным ключом (разрешённые `Feature`, таблица `parameters` и `base_dir`; хэш только для поиска, при совпадении префикс сверяется целиком) и при повторной сборке пересчитывает только суффикс после изменившейся фичи (LRU до 8 тел). `Solid` в cadrum 0.9.3 отдаётся из кэша через дешёвый `shallow()` (общая геометрия). Публичный API: `EvalCache::new()`, `with_capacity()`, `evaluate_prefix(&part, n)`, `evaluate(&part)`, `stats() -> CacheStats`, `clear()`; `Part` и `Part::evaluate` не меняются (кэш — отдельный объект на документ, `Send`, не глобальный). Тесты `tests/cache.rs`; бенчмарк `examples/bench_cache.rs` (повторный `evaluate` `thread_m10`/`coil` ≈0 мс; `flange`: правка последней фичи — пересчёт 1 из 10, ~5 мс вместо ~30 мс); `docs/USAGE.md` §8.2; в ROADMAP QP-107 отмечен ✅.
+
 ## [0.17.0] — 2026-12-15
 
 ### Added
