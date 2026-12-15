@@ -92,6 +92,7 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
             <label>Глубина Y, мм<input name="y_mm" type="number" step="any" min=".25" max="500" required></label>
             <label>Высота Z, мм<input name="height_mm" type="number" step="any" min=".25" max="500" required></label>
             <label class="cad-hole-toggle"><input name="use_hole" type="checkbox">Круглое сквозное отверстие</label>
+            <p data-field="topology-note" class="cad-inspector-note" hidden>Контуры импортированного эскиза сохранены. Можно менять их размеры.</p>
             <fieldset class="cad-hole-fields" hidden disabled>
               <legend>Центр на XY и радиус</legend>
               <label>Центр X, мм<input name="center_x_mm" type="number" step="any" min="-500" max="500" required></label>
@@ -287,6 +288,8 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
     edit={id:value?.id??null,exact:value?.exact===true};const dimensions=value?.rectangle??[40,25,10];
     ['x_mm','y_mm','height_mm'].forEach((key,i)=>{form.elements[key].value=String(dimensions[i]);});
     form.elements.use_hole.checked=Boolean(value?.circle);
+    form.elements.use_hole.disabled=value?.preserve_topology===true;
+    field('topology-note').hidden=!form.elements.use_hole.disabled;
     holeKeys.forEach((key,i)=>{form.elements[key].value=String((value?.circle??[0,0,4])[i]);});
     render();form.elements.x_mm.focus();
   }
