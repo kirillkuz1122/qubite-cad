@@ -33,6 +33,7 @@ use cadrum::Solid;
 use eframe::egui;
 
 use crate::atomic;
+use crate::cache::{CacheStats, EvalCache};
 use crate::error::CadError;
 use crate::expr::{self, ParamValue};
 use crate::history::{self, HistoryCommand};
@@ -589,6 +590,8 @@ pub struct QcApp {
     pending_restore: Option<PendingRestore>,
     /// Последний отчёт о построении: тело хранится здесь же.
     last_report: Option<EvalReport>,
+    /// Кэш префиксов построения текущей детали (живёт между правками).
+    eval_cache: EvalCache,
     mesh: Option<MeshData>,
     /// Включён ли разрез вьюпорта по плоскости `Z`.
     section_enabled: bool,
@@ -725,6 +728,7 @@ impl QcApp {
             autosaved_seq: 0,
             pending_restore: None,
             last_report: None,
+            eval_cache: EvalCache::new(),
             mesh: None,
             section_enabled: false,
             section_z: 0.0,
@@ -982,9 +986,11 @@ impl QcApp {
 
     /// Принимает уже разобранную деталь (из файла с `base_dir` или из строки).
     fn load_part_with(&mut self, part: Part) -> Result<(), CadError> {
-        let report = part.evaluate_report();
+        // Новая деталь — кэш префиксов предыдущей больше не нужен.
+        self.eval_cache.clear();
         self.part = Some(part);
         self.sketch = None;
+        let report = self.eval_report();
         if let Err(err) = self.apply_report(report) {
             self.status = Status::Error(err.to_string());
             return Err(err);
@@ -998,6 +1004,26 @@ impl QcApp {
         self.reset_edit_baseline();
         self.status = Status::Ok(self.report_summary("Загружено"));
         Ok(())
+    }
+
+    /// Строит отчёт о текущей детали через кэш префиксов: повторный вызов и
+    /// правка последней фичи пересчитывают только изменившийся суффикс.
+    /// Если деталь не загружена — пустой отчёт.
+    pub fn eval_report(&mut self) -> EvalReport {
+        let Some(part) = self.part.as_ref() else {
+            return EvalReport {
+                solid: None,
+                statuses: Vec::new(),
+                failed_at: None,
+                last_applied: None,
+            };
+        };
+        self.eval_cache.evaluate_report(part)
+    }
+
+    /// Статистика кэша префиксов текущей детали (попадания/промахи).
+    pub fn eval_cache_stats(&self) -> CacheStats {
+        self.eval_cache.stats()
     }
 
     /// Применяет отчёт о построении: обновляет тело, сетку, статистику и
@@ -1096,8 +1122,8 @@ impl QcApp {
     /// состояния (`Part` + выбранная фича + камера) с подписью `label`.
     fn commit_part(&mut self, part: Part, label: &str) -> Result<(), CadError> {
         let snapshot = self.snapshot(label);
-        let report = part.evaluate_report();
         self.part = Some(part);
+        let report = self.eval_report();
         self.apply_report(report)?;
         if let Some(snapshot) = snapshot {
             self.undo_stack.push(snapshot);
@@ -1194,7 +1220,7 @@ impl QcApp {
         if let Err(err) = validate_kind(&feature.kind) {
             return self.fail(err);
         }
-        let report = part.evaluate_report();
+        let report = self.eval_cache.evaluate_report(&part);
         if report.failed_at == Some(index) {
             let message = match report.statuses.get(index) {
                 Some(FeatureStatus::Error { message }) => message.clone(),
@@ -1307,6 +1333,7 @@ impl QcApp {
     /// фича не построилась, возвращает текст ошибки, не трогая `self.part`.
     fn insert_active_feature(
         part: &mut Part,
+        cache: &mut EvalCache,
         kind: FeatureKind,
         name: Option<&str>,
     ) -> Result<usize, String> {
@@ -1320,7 +1347,7 @@ impl QcApp {
         if let Some(name) = name {
             part.features[index].name = Some(name.to_string());
         }
-        let report = part.evaluate_report();
+        let report = cache.evaluate_report(part);
         if report.failed_at == Some(index) {
             let message = match report.statuses.get(index) {
                 Some(FeatureStatus::Error { message }) => message.clone(),
@@ -1366,13 +1393,14 @@ impl QcApp {
             Err(err) => return self.fail(CadError::Json(err)),
         };
         let name = format!("Отверстие {}", bolt.trim());
-        let index = match Self::insert_active_feature(&mut part, kind, Some(&name)) {
-            Ok(index) => index,
-            Err(message) => {
-                self.status = Status::Error(message.clone());
-                return Err(CadError::InvalidParameter(message));
-            }
-        };
+        let index =
+            match Self::insert_active_feature(&mut part, &mut self.eval_cache, kind, Some(&name)) {
+                Ok(index) => index,
+                Err(message) => {
+                    self.status = Status::Error(message.clone());
+                    return Err(CadError::InvalidParameter(message));
+                }
+            };
         self.commit_part(part, "отверстие под крепёж")?;
         let _ = self.select_feature(Some(index));
         if let Some((name, diameter)) = BOLT_TABLE
@@ -1403,13 +1431,14 @@ impl QcApp {
         if let Err(err) = validate_kind(&kind) {
             return self.fail(err);
         }
-        let index = match Self::insert_active_feature(&mut part, kind, Some(name)) {
-            Ok(index) => index,
-            Err(message) => {
-                self.status = Status::Error(message.clone());
-                return Err(CadError::InvalidParameter(message));
-            }
-        };
+        let index =
+            match Self::insert_active_feature(&mut part, &mut self.eval_cache, kind, Some(name)) {
+                Ok(index) => index,
+                Err(message) => {
+                    self.status = Status::Error(message.clone());
+                    return Err(CadError::InvalidParameter(message));
+                }
+            };
         self.commit_part(part, label)?;
         let _ = self.select_feature(Some(index));
         Ok(())
@@ -1681,10 +1710,11 @@ impl QcApp {
         self.stl_path = "part.stl".to_string();
         self.threemf_path = "part.3mf".to_string();
         self.slice_output = "part.gcode".to_string();
-        let report = part.evaluate_report();
+        self.eval_cache.clear();
         self.part = Some(part);
         self.sketch = None;
         self.editor.selected = None;
+        let report = self.eval_report();
         if let Err(err) = self.apply_report(report) {
             self.status = Status::Error(err.to_string());
             return Err(err);
@@ -1792,10 +1822,10 @@ impl QcApp {
 
     /// Восстанавливает снимок, пересобирая тело и сетку.
     fn restore_snapshot(&mut self, snapshot: Snapshot, verb: &str, label: &str) {
-        let report = snapshot.part.evaluate_report();
         self.part = Some(snapshot.part);
         self.editor.selected = snapshot.selected;
         self.camera = snapshot.camera;
+        let report = self.eval_report();
         if let Err(err) = self.apply_report(report) {
             self.status = Status::Error(err.to_string());
             return;

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use qubite_cad::expr::ParamValue;
 use qubite_cad::gui::{
@@ -16,7 +16,7 @@ use qubite_cad::gui::{
     bolt_hole_feature, clip_triangles_by_z, default_section_z, load_autosave, needs_autosave,
     palette_filter, resolve_shortcut, should_restore, write_autosave,
 };
-use qubite_cad::part::{FeatureKind, Mode, Part, Profile};
+use qubite_cad::part::{FeatureKind, FeatureStatus, Mode, Part, Profile};
 
 /// Куб 10×10×10 с центром в начале координат.
 const CUBE_JSON: &str = r#"{
@@ -2599,4 +2599,114 @@ fn gui_templates_dialog_ui_pass_does_not_panic() {
     app.open_templates_dialog();
     app.ui_pass();
     assert_eq!(app.part().expect("бокс открыт").name, "gridfinity_box");
+}
+
+/// Фланец из 10 фич: правка последней — пересчёт только 1 фичи.
+const FLANGE_JSON: &str = include_str!("../examples/parts/flange.json");
+
+#[test]
+fn eval_cache_serves_repeated_reports_and_last_feature_edit() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(FLANGE_JSON)
+        .expect("фланец должен загружаться");
+    let volume_before = app.volume().expect("объём фланца");
+    let stats = app.eval_cache_stats();
+    assert_eq!(stats.misses, 1, "загрузка строит с нуля: {stats:?}");
+    assert_eq!(stats.hits, 0, "{stats:?}");
+
+    // Холодная сборка для сравнения времени.
+    let cold_part = app.part().expect("деталь").clone();
+    let started = Instant::now();
+    let cold = cold_part.evaluate_report();
+    let cold_elapsed = started.elapsed();
+    assert!(cold.failed_at.is_none());
+    assert!(cold.solid.is_some());
+
+    // 10 повторных отчётов — все из кэша, без пересборки.
+    let started = Instant::now();
+    for _ in 0..10 {
+        let report = app.eval_report();
+        assert!(report.failed_at.is_none(), "{:?}", report.failed_at);
+        assert_eq!(report.statuses.len(), 10);
+        assert!(report.statuses.iter().all(|s| *s == FeatureStatus::Ok));
+        let solid = report.solid.expect("тело из кэша");
+        assert!(
+            (solid.volume() - volume_before).abs() < 1e-6 * volume_before.abs(),
+            "объём из кэша {} != {volume_before}",
+            solid.volume()
+        );
+    }
+    let warm_elapsed = started.elapsed();
+    let stats = app.eval_cache_stats();
+    assert_eq!(stats.hits, 10, "все 10 отчётов из кэша: {stats:?}");
+    assert_eq!(stats.misses, 1, "{stats:?}");
+    assert_eq!(stats.features_built, 0, "{stats:?}");
+    assert_eq!(stats.features_reused, 10, "{stats:?}");
+    println!("flange: cold {cold_elapsed:?}, 10× cached {warm_elapsed:?}");
+    assert!(
+        warm_elapsed < cold_elapsed * 2 + Duration::from_millis(100),
+        "10 отчётов через кэш ({warm_elapsed:?}) должны быть быстрее холодной сборки ({cold_elapsed:?})"
+    );
+
+    // Правка последней фичи (bolt_315, радиус 3 → 4): пересчёт 1 фичи из 10.
+    app.set_feature_param(9, "radius", 4.0)
+        .expect("радиус последней фичи");
+    let stats = app.eval_cache_stats();
+    assert_eq!(
+        stats.features_reused, 9,
+        "префикс из 9 фич из кэша: {stats:?}"
+    );
+    assert_eq!(
+        stats.features_built, 1,
+        "пересчитана только последняя: {stats:?}"
+    );
+    assert_eq!(stats.misses, 2, "{stats:?}");
+    assert_eq!(stats.hits, 10, "{stats:?}");
+
+    let volume_after = app.volume().expect("объём после правки");
+    assert!(
+        (volume_after - volume_before).abs() > 1.0,
+        "объём не изменился: {volume_before} → {volume_after}"
+    );
+    let cold_edited = app
+        .part()
+        .expect("деталь")
+        .evaluate_report()
+        .solid
+        .expect("холодное тело после правки")
+        .volume();
+    assert!(
+        (volume_after - cold_edited).abs() < 1e-6 * cold_edited.abs(),
+        "кэш дал {volume_after}, холодный расчёт {cold_edited}"
+    );
+    let report = app.eval_report();
+    assert_eq!(
+        app.eval_cache_stats().hits,
+        11,
+        "повтор после правки — попадание"
+    );
+    assert!(report.failed_at.is_none());
+}
+
+#[test]
+fn eval_cache_clears_when_part_changes() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON).expect("куб");
+    for _ in 0..3 {
+        let _ = app.eval_report();
+    }
+    assert_eq!(app.eval_cache_stats().hits, 3);
+
+    app.load_part_str(CYLINDER_JSON).expect("цилиндр");
+    let stats = app.eval_cache_stats();
+    assert_eq!(stats.hits, 0, "смена детали сбрасывает счётчики: {stats:?}");
+    assert_eq!(stats.misses, 1, "новая деталь строится с нуля: {stats:?}");
+    assert_eq!(stats.features_built, 1, "{stats:?}");
+    assert_eq!(
+        stats.features_reused, 0,
+        "чужой префикс не переиспользован: {stats:?}"
+    );
+
+    let _ = app.eval_report();
+    assert_eq!(app.eval_cache_stats().hits, 1);
 }

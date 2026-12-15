@@ -1059,8 +1059,12 @@ impl QcApp {
 
         if let Some(part) = self.part.clone() {
             let mut candidate = part;
-            let index = match Self::insert_active_feature(&mut candidate, kind, Some("Эскиз"))
-            {
+            let index = match Self::insert_active_feature(
+                &mut candidate,
+                &mut self.eval_cache,
+                kind,
+                Some("Эскиз"),
+            ) {
                 Ok(index) => index,
                 Err(message) => {
                     self.status = Status::Error(format!("Эскиз: {message}"));
@@ -1083,7 +1087,8 @@ impl QcApp {
         // Детали ещё нет — создаём её с первой фичей-выдавливанием.
         let mut part = crate::template::build_part("Деталь", vec![kind]);
         part.features[0].name = Some("Эскиз".to_string());
-        let report = part.evaluate_report();
+        self.eval_cache.clear();
+        let report = self.eval_cache.evaluate_report(&part);
         if report.failed_at.is_some() {
             let message = match report.statuses.first() {
                 Some(FeatureStatus::Error { message }) => message.clone(),

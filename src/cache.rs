@@ -50,7 +50,7 @@ use std::path::PathBuf;
 use cadrum::Solid;
 
 use crate::error::CadError;
-use crate::part::{Feature, ParamValue, Part, apply_kind};
+use crate::part::{EvalReport, Feature, FeatureStatus, ParamValue, Part, apply_kind};
 
 /// Максимум тел-чекпоинтов в кэше по умолчанию.
 ///
@@ -167,6 +167,44 @@ impl EvalCache {
     /// Как у [`EvalCache::evaluate_prefix`] с `prefix = features.len()`.
     pub fn evaluate(&mut self, part: &Part) -> Result<Solid, CadError> {
         self.evaluate_prefix(part, part.features.len())
+    }
+
+    /// Строит отчёт о детали (как [`Part::evaluate_report`]), переиспользуя
+    /// кэш префиксов.
+    ///
+    /// Успешный случай (включая `rollback`) собирается из кэшированного тела:
+    /// активные фичи — [`FeatureStatus::Ok`], подавленные — `Disabled`, за
+    /// маркером `rollback` — `AfterRollback`, `failed_at = None`.
+    ///
+    /// Если тело построить не удалось (ошибка фичи, `rollback = 0` или все
+    /// активные фичи подавлены), кэш очищается и отчёт строится заново без
+    /// кэша через [`Part::evaluate_report`] — так статусы и сообщение об
+    /// ошибке остаются точными.
+    pub fn evaluate_report(&mut self, part: &Part) -> EvalReport {
+        let n = part.features.len();
+        let built = part.rollback.unwrap_or(n).min(n);
+        if built > 0
+            && let Ok(solid) = self.evaluate_prefix(part, built)
+        {
+            let mut statuses = vec![FeatureStatus::Ok; n];
+            for (i, status) in statuses.iter_mut().enumerate().take(built) {
+                if !part.features[i].enabled {
+                    *status = FeatureStatus::Disabled;
+                }
+            }
+            for status in statuses.iter_mut().skip(built) {
+                *status = FeatureStatus::AfterRollback;
+            }
+            let last_applied = (0..built).rev().find(|&i| part.features[i].enabled);
+            return EvalReport {
+                solid: Some(solid),
+                statuses,
+                failed_at: None,
+                last_applied,
+            };
+        }
+        self.clear();
+        part.evaluate_report()
     }
 
     /// Строит первые `prefix` фич (как `Part::evaluate_prefix`), переиспользуя
