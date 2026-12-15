@@ -4,6 +4,7 @@
 //! not sampled polylines. This is not a general constraint solver; named
 //! expressions are resolved by Part before this module validates the wire.
 
+pub mod constraints;
 mod geometry;
 
 use std::collections::{BTreeMap, BTreeSet};
