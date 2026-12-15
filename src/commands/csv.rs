@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use qubite_cad::atomic;
 use qubite_cad::error::CadError;
 use qubite_cad::expr::ParamValue;
+use qubite_cad::materials;
 use qubite_cad::part::Part;
-use qubite_cad::template::PLA_DENSITY;
 
 use super::{EXIT_BATCH, print_json};
 use crate::cli::Cli;
@@ -47,6 +47,7 @@ struct CsvRecord {
 struct CsvRow {
     row: usize,
     name: String,
+    material: Option<String>,
     out_path: Option<PathBuf>,
     volume_mm3: Option<f64>,
     mass_g: Option<f64>,
@@ -59,6 +60,7 @@ impl CsvRow {
         Self {
             row,
             name,
+            material: None,
             out_path: None,
             volume_mm3: None,
             mass_g: None,
@@ -71,6 +73,7 @@ impl CsvRow {
         json!({
             "row": self.row,
             "name": self.name,
+            "material": self.material,
             "out_path": self.out_path.as_ref().map(|path| path.display().to_string()),
             "volume_mm3": self.volume_mm3,
             "mass_g": self.mass_g,
@@ -218,6 +221,13 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
             results.push(CsvRow::error(row, name, error.to_string()));
             continue;
         }
+        let material = match materials::resolve_part_material(part.material.as_ref(), None, None) {
+            Ok(material) => material,
+            Err(error) => {
+                results.push(CsvRow::error(row, name, error.to_string()));
+                continue;
+            }
+        };
         part.rebase_step_paths(&args.out);
         let json = match part.to_json() {
             Ok(json) => json,
@@ -240,9 +250,10 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
                 results.push(CsvRow {
                     row,
                     name,
+                    material: Some(material.id.to_string()),
                     out_path: Some(out_path),
                     volume_mm3: Some(volume),
-                    mass_g: Some(volume / 1000.0 * PLA_DENSITY),
+                    mass_g: Some(volume / 1000.0 * material.density_g_cm3),
                     status: "ok",
                     error: None,
                 });
@@ -250,6 +261,7 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
             Err(error) => results.push(CsvRow {
                 row,
                 name,
+                material: Some(material.id.to_string()),
                 out_path: Some(out_path),
                 volume_mm3: None,
                 mass_g: None,
@@ -265,8 +277,8 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
         print_json(&Value::Array(values))?;
     } else if !cli.quiet {
         println!(
-            "{:<6} {:<24} {:>11} {:>9}  Статус",
-            "Строка", "Имя", "Объём см³", "Масса г"
+            "{:<6} {:<24} {:<8} {:>11} {:>9}  Статус",
+            "Строка", "Имя", "Материал", "Объём см³", "Масса г"
         );
         for row in &results {
             let volume = row
@@ -277,10 +289,12 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
                 .mass_g
                 .map(|value| format!("{value:.2}"))
                 .unwrap_or_else(|| "—".to_string());
+            let material = row.material.as_deref().unwrap_or("—");
             println!(
-                "{:<6} {:<24} {:>11} {:>9}  {}",
+                "{:<6} {:<24} {:<8} {:>11} {:>9}  {}",
                 row.row,
                 row.name,
+                material,
                 volume,
                 mass,
                 row.status_text()

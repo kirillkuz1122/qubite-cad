@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use qubite_cad::atomic;
 use qubite_cad::error::CadError;
+use qubite_cad::materials;
 use qubite_cad::part::Part;
-use qubite_cad::template::PLA_DENSITY;
 
 use super::{EXIT_BATCH, bbox_json, print_json};
 use crate::cli::Cli;
@@ -43,10 +43,12 @@ pub struct BatchArgs {
 struct BatchRow {
     path: PathBuf,
     name: String,
+    material: Option<String>,
     status: &'static str,
     features: Option<usize>,
     volume_mm3: Option<f64>,
-    mass_pla_g: Option<f64>,
+    mass_g: Option<f64>,
+    cost_rub: Option<f64>,
     bbox: Option<Value>,
     error: Option<String>,
 }
@@ -56,10 +58,12 @@ impl BatchRow {
         Self {
             path,
             name,
+            material: None,
             status: "not_part",
             features: None,
             volume_mm3: None,
-            mass_pla_g: None,
+            mass_g: None,
+            cost_rub: None,
             bbox: None,
             error: None,
         }
@@ -69,10 +73,12 @@ impl BatchRow {
         Self {
             path,
             name,
+            material: None,
             status: "error",
             features,
             volume_mm3: None,
-            mass_pla_g: None,
+            mass_g: None,
+            cost_rub: None,
             bbox: None,
             error: Some(error),
         }
@@ -82,10 +88,13 @@ impl BatchRow {
         json!({
             "path": self.path.display().to_string(),
             "name": self.name,
+            "material": self.material,
             "status": self.status,
             "features": self.features,
             "volume_mm3": self.volume_mm3,
-            "mass_pla_g": self.mass_pla_g,
+            "mass_pla_g": self.mass_g,
+            "mass_g": self.mass_g,
+            "cost_rub": self.cost_rub,
             "bbox": self.bbox,
             "error": self.error,
         })
@@ -265,16 +274,26 @@ fn process_file(path: &Path, through: Option<usize>, strict: bool) -> BatchRow {
     } else {
         part.name.clone()
     };
+    let material = match materials::resolve_part_material(part.material.as_ref(), None, None) {
+        Ok(material) => material,
+        Err(err) => {
+            return BatchRow::failed(path.to_path_buf(), name, Some(features), err.to_string());
+        }
+    };
     match part.evaluate() {
         Ok(solid) => {
             let volume = solid.volume();
+            let mass_g = volume / 1000.0 * material.density_g_cm3;
+            let cost_rub = material.cost_rub(mass_g);
             BatchRow {
                 path: path.to_path_buf(),
                 name,
+                material: Some(material.id.to_string()),
                 status: "ok",
                 features: Some(features),
                 volume_mm3: Some(volume),
-                mass_pla_g: Some(volume / 1000.0 * PLA_DENSITY),
+                mass_g: Some(mass_g),
+                cost_rub: Some(cost_rub),
                 bbox: Some(bbox_json(&solid)),
                 error: None,
             }
@@ -295,6 +314,16 @@ fn format_mass(mass_g: Option<f64>) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
+fn format_cost(cost_rub: Option<f64>) -> String {
+    cost_rub
+        .map(|cost| format!("{cost:.2}"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn format_material(material: Option<&str>) -> &str {
+    material.unwrap_or("—")
+}
+
 fn format_features(features: Option<usize>) -> String {
     features
         .map(|count| count.to_string())
@@ -303,16 +332,18 @@ fn format_features(features: Option<usize>) -> String {
 
 fn print_table(rows: &[BatchRow], total: usize, errors: usize, skipped: usize) {
     println!(
-        "{:<24} {:<5} {:>11} {:>9}  Статус",
-        "Имя", "Фич", "Объём см³", "Масса г"
+        "{:<24} {:<8} {:<5} {:>11} {:>9} {:>9}  Статус",
+        "Имя", "Материал", "Фич", "Объём см³", "Масса г", "Цена ₽"
     );
     for row in rows {
         println!(
-            "{:<24} {:<5} {:>11} {:>9}  {}",
+            "{:<24} {:<8} {:<5} {:>11} {:>9} {:>9}  {}",
             row.name,
+            format_material(row.material.as_deref()),
             format_features(row.features),
             format_volume(row.volume_mm3),
-            format_mass(row.mass_pla_g),
+            format_mass(row.mass_g),
+            format_cost(row.cost_rub),
             row.status_text()
         );
     }
@@ -337,10 +368,10 @@ fn csv_number(value: Option<f64>) -> String {
 }
 
 fn print_csv(rows: &[BatchRow]) {
-    println!("path,name,status,features,volume_mm3,mass_pla_g,error");
+    println!("path,name,status,features,volume_mm3,mass_pla_g,error,material,mass_g,cost_rub");
     for row in rows {
         println!(
-            "{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{}",
             csv_escape(&row.path.display().to_string()),
             csv_escape(&row.name),
             row.status,
@@ -348,8 +379,11 @@ fn print_csv(rows: &[BatchRow]) {
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
             csv_number(row.volume_mm3),
-            csv_number(row.mass_pla_g),
-            csv_escape(row.error.as_deref().unwrap_or(""))
+            csv_number(row.mass_g),
+            csv_escape(row.error.as_deref().unwrap_or("")),
+            csv_escape(row.material.as_deref().unwrap_or("")),
+            csv_number(row.mass_g),
+            csv_number(row.cost_rub)
         );
     }
 }
@@ -366,16 +400,18 @@ fn write_markdown_report(
 ) -> Result<(), CadError> {
     let mut out = String::new();
     out.push_str("# Отчёт qc batch\n\n");
-    out.push_str("| Имя | Путь | Фич | Объём см³ | Масса г | Статус |\n");
-    out.push_str("|---|---|---:|---:|---:|---|\n");
+    out.push_str("| Имя | Путь | Фич | Объём см³ | Масса г | Материал | Цена ₽ | Статус |\n");
+    out.push_str("|---|---|---:|---:|---:|---|---:|---|\n");
     for row in rows {
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
             markdown_escape(&row.name),
             markdown_escape(&row.path.display().to_string()),
             format_features(row.features),
             format_volume(row.volume_mm3),
-            format_mass(row.mass_pla_g),
+            format_mass(row.mass_g),
+            markdown_escape(format_material(row.material.as_deref())),
+            format_cost(row.cost_rub),
             markdown_escape(&row.status_text())
         ));
     }

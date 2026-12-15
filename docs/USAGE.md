@@ -91,10 +91,11 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
 | `qc template list\|info NAME\|expand NAME [--param K=V] [--variant NAME\|K=V] [-o DIR]\|check [--dir DIR]` | каталог шаблонов печати и раскрытие шаблона в `part.json` |
 | `qc plate <part.json>... -o <out.3mf> [--spacing 5] [--bed 250x210x210] [--copies N] [--tolerance 0.05] [--place-on-bed]` | несколько разных деталей в один 3MF на столе (exit 5, если не влезает) |
-| `qc batch <PATH...> [--json] [--csv] [--through N] [--strict] [--report FILE.md]` | пакетная сборка файлов/каталога деталей: таблица, JSON-массив или CSV; exit 5 при ошибках |
-| `qc csv <base.json> <params.csv> [-o DIR] [--name-col COL] [--json]` | CSV-матрица параметров → N `part.json` в каталог (по умолчанию `out`) |
-| `qc measure <part.json> [--density Г/СМ3] [--through N] [--json]` | объём, площадь поверхности, центр масс, масса и габариты |
+| `qc batch <PATH...> [--json] [--csv] [--through N] [--strict] [--report FILE.md]` | пакетная сборка файлов/каталога деталей: таблица, JSON-массив или CSV; масса и справочная цена по материалу каждой детали; exit 5 при ошибках |
+| `qc csv <base.json> <params.csv> [-o DIR] [--name-col COL] [--json]` | CSV-матрица параметров → N `part.json` в каталог (по умолчанию `out`); материал базовой детали наследуется |
+| `qc measure <part.json> [--material ID] [--density Г/СМ3] [--through N] [--json]` | объём, площадь поверхности, центр масс, масса и габариты |
 | `qc materials [--json]` | справочная таблица материалов: плотность и цена за кг |
+| `qc set-material <part.json> <ID\|none> [--density Г/СМ3] [--price ₽/КГ] [--clear] [--json]` | задать/сменить/убрать материал детали в `part.json` (атомарно, остальные поля сохраняются) |
 | `qc report <part.json> [--material ID] [--density Г/СМ3] [--out FILE.md\|-\|FILE.json] [--json]` | отчёт о детали в Markdown или JSON |
 | `qc diff <a.json> <b.json> [--exit-code] [--json]` | сравнить две детали: объём, масса, габариты, фичи, параметры |
 | `qc doctor [--json] [--fix]` | диагностика окружения и установки: версия, права, конфиг, glibc, диск, примеры и шаблоны; exit 5 при FAIL |
@@ -243,12 +244,15 @@ qc print examples/parts/cube.json --strict   # ошибка 5, если слай
 ### 2.3 Пакетная обработка и CSV
 
 `qc batch` принимает список файлов и/или каталогов (каталоги обходятся рекурсивно по всем `*.json`) и
-для каждого файла выполняет `Part::from_file` → сборку, печатая таблицу «Имя | Фич | Объём см³ | Масса г |
-Статус» и итог «N деталей, M с ошибками». Ошибка одной детали не останавливает остальные, а код возврата
-становится `5`, если есть ошибки. `--json` выводит массив записей `{path, name, status, features,
-volume_mm3, mass_pla_g, bbox, error}`, `--csv` — CSV-строки с заголовком, `--through N` ограничивает сборку
-первыми N фичами, `--strict` считает файлы «не part.json» (JSON без поля `features`) ошибками, а не просто
-пропускает их со статусом `not_part`, `--report FILE.md` пишет тот же отчёт в Markdown. Примеры:
+для каждого файла выполняет `Part::from_file` → сборку, печатая таблицу «Имя | Материал | Фич | Объём см³ |
+Масса г | Цена ₽ | Статус» и итог «N деталей, M с ошибками». Масса и справочная стоимость считаются по
+материалу каждой детали из `part.json` (`material.id`; без материала — PLA 1.24 г/см³, 1200 ₽/кг).
+Ошибка одной детали не останавливает остальные, а код возврата становится `5`, если есть ошибки. `--json`
+выводит массив записей `{path, name, material, status, features, volume_mm3, mass_pla_g, mass_g, cost_rub,
+bbox, error}` (`mass_pla_g` оставлено для совместимости и равно `mass_g`), `--csv` — CSV-строки с заголовком
+`path,name,status,features,volume_mm3,mass_pla_g,error,material,mass_g,cost_rub`, `--through N` ограничивает
+сборку первыми N фичами, `--strict` считает файлы «не part.json» (JSON без поля `features`) ошибками, а не
+просто пропускает их со статусом `not_part`, `--report FILE.md` пишет тот же отчёт в Markdown. Примеры:
 
 ```bash
 qc batch examples/parts
@@ -261,8 +265,10 @@ qc batch examples/parts/cube.json --through 1 --report out/batch.md
 один вариант детали. Для каждой строки параметры из базовой детали переопределяются значениями колонок
 (число или строка-выражение), результат через `set_parameters` и `to_json` записывается в
 `OUTDIR/<name|row-i>.json` (по умолчанию `OUTDIR` — `out`, каталог создаётся), затем собирается и попадает в
-отчёт. Колонка `name` (или указанная через `--name-col`) задаёт имя файла; без неё имена — `row-1`,
-`row-2`, …; `--json` выводит массив `{row, name, out_path, volume_mm3, mass_g, status, error}`. Ошибка
+отчёт. Материал базовой детали (`material`) наследуется в каждый созданный `part.json`, а `mass_g` в строке
+отчёта считается по его плотности (PETG 1.27, PLA 1.24 и т. д.). Колонка `name` (или указанная через
+`--name-col`) задаёт имя файла; без неё имена — `row-1`, `row-2`, …; `--json` выводит массив `{row, name,
+material, out_path, volume_mm3, mass_g, status, error}`. Ошибка
 значения в строке (например, неизвестное имя или нечисловое выражение) даёт статус `error` этой строке и
 код `5`, остальные строки продолжают собираться; структурные ошибки CSV (пустой файл, нет колонки,
 несовпадает число колонок) — ошибка ввода с кодом `2`. Пример:
@@ -493,7 +499,7 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 | `parameters` | object | нет | `{}` | именованные параметры: число или строка-выражение (см. §3.3) |
 | `rollback` | int | нет | — | сколько первых фич строить (`0..=len`); маркер конца истории |
 | `next_feature_id` | int | нет | `max(id)+1` | следующий свободный `id` фичи (монотонно растёт) |
-| `material` | object | нет | PLA 1.24 г/см³ | `material.id` (`pla`/`petg`/…) или `material.density_g_cm3` — для массы/стоимости в `measure`/`report`/`diff` и метаданных 3MF |
+| `material` | object | нет | PLA 1.24 г/см³ | `material.id` (`pla`/`petg`/…) и необязательные переопределения `density_g_cm3`/`price_per_kg_rub` — для массы/стоимости в `measure`/`report`/`diff` и метаданных 3MF; задаётся `qc set-material`, наследуется в `qc csv`, учитывается в `qc batch` |
 | `features` | array | да | — | минимум одна фича, порядок = порядок применения |
 
 ### 4.2 Фича
@@ -717,19 +723,36 @@ STEP/STL; история внутри самого импортированно�
 `qc measure` показывает объём (мм³ и см³), площадь поверхности (мм² и см²), центр масс,
 габариты и массу детали. Плотность берётся из `material` в `part.json` (`material.id` из
 таблицы `qc materials` или старая числовая `material.density_g_cm3`), иначе — PLA 1.24 г/см³;
-флаг `--density` переопределяет плотность, `--through N` строит только первые `N+1` фич
-(0-based, как в MCP). С `--json` вывод содержит те же поля с единицами в именах
-(`volume_mm3`, `area_mm2`, `center_of_mass_mm`, `mass_g`, `bbox`, `size_mm`, `units`):
+флаг `--material ID` переопределяет материал (и его плотность/цену), `--density` — только
+плотность, `--through N` строит только первые `N+1` фич (0-based, как в MCP). С `--json` вывод
+содержит те же поля с единицами в именах (`volume_mm3`, `area_mm2`, `center_of_mass_mm`, `mass_g`,
+`bbox`, `size_mm`, `units`):
 
 ```bash
 qc measure examples/parts/cube.json
+qc measure examples/parts/cube.json --material petg --json
 qc measure examples/parts/cube.json --density 7.85 --json
 ```
 
 `qc materials` печатает справочную таблицу материалов (PLA, PETG, ABS, ASA, TPU, Nylon/PA,
 PC, Resin) с плотностью и ориентировочной ценой ₽/кг; `--json` отдаёт `{materials: [...]}`.
-Цены помечены как справочные. `qc report <part.json>` собирает единый отчёт: имя, SHA-256
-файла, материал, объём/площадь/массу, стоимость материала (`масса / 1000 × цена за кг`),
+Цены помечены как справочные.
+
+Материал детали — первоклассное поле `part.json`: его можно задать, сменить или убрать командой
+`qc set-material <part.json> <ID|none> [--density Г/СМ3] [--price ₽/КГ] [--clear] [--json]`.
+ID проверяется по таблице `qc materials` (неизвестный — ошибка модели, код 2), запись атомарная
+и не теряет остальные поля детали; `--density`/`--price` задают переопределения, `--clear` или
+`none` удаляют блок `material` (масса снова считается как PLA). Материал переживает `qc feature`,
+`qc rollback` и `qc csv`, попадает в отчёт и метаданные 3MF:
+
+```bash
+qc set-material out/part.json petg
+qc set-material out/part.json petg --density 1.3 --price 2000 --json
+qc set-material out/part.json --clear
+```
+
+`qc report <part.json>` собирает единый отчёт: имя, SHA-256
+файла, материал (из `material` в `part.json` или флага `--material`), объём/площадь/массу, стоимость материала (`масса / 1000 × цена за кг`),
 габариты, грани/рёбра, число треугольников тесселяции, число фич, оценку времени печати
 `V / 8.5 мм³/с + 8 мин` (слой 0.2 мм, верхняя оценка по объёму) и оценку длины прутка Ø1.75 мм
 при 100 % заполнении. По умолчанию это Markdown в stdout; `--json` — JSON, `--out FILE.md`
@@ -737,7 +760,7 @@ PC, Resin) с плотностью и ориентировочной ценой 
 `--material petg` / `--density` переопределяют материал:
 
 ```bash
-qc report examples/parts/cube.json --material pla
+qc report examples/parts/cube.json --material petg
 qc report examples/parts/cube.json --json --out out/cube.report.json
 ```
 

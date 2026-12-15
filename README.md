@@ -11,6 +11,7 @@
 - **Продвинутая геометрия:** `loft`, `sweep`, `coil`, `thread` (метрическая резьба M3…M20), `hole` (сквозное/глухое), `shell`, `fillet_all`/`chamfer_all` и `fillet_edges`/`chamfer_edges`, `linear_pattern`, `mirror`, `scale`, `split`, `offset`, `text` (шрифт 5×7), `rib`, импорт `step`.
 - **Параметры и выражения:** таблица `parameters` (числа или строки-выражения `width / 2`, `sqrt`, `sin`, `min`, `max`, …) в числовых полях фич; `qc params list|set|eval`; пересчёт без потери выражений.
 - **Параметрический `part.json` (schema v2):** история фич с `id`, `name`, `enabled`, `rollback` (откат до шага); старые v1-файлы читаются и мигрируют в v2.
+- **Материал как поле модели:** блок `material` (`id`, переопределения плотности/цены) — типизированное поле `Part`, переживает все сохранения; `qc set-material <part.json> <ID|none> [--density] [--price] [--clear]`, `--material` в `qc measure`/`report`/`print`/`export`, наследование в `qc csv` и масса/цена по материалу каждой детали в `qc batch`.
 - **Таймлайн:** `qc timeline`, `qc feature add|edit|remove|move|enable|disable|rename|duplicate`, `qc rollback N`; в GUI — список истории с подавлением, переименованием, удалением и маркером отката.
 - **Шаблоны и плита:** каталог шаблонов печати (`qc template list|info|expand|check`: `enclosure`, `gridfinity-box`) и сборка нескольких разных деталей в один 3MF на столе (`qc plate`).
 - **Инспекция и отчёты:** `qc measure`, `qc materials`, `qc report` (Markdown/JSON), `qc diff` (объём, масса, габариты, фичи, параметры).
@@ -88,7 +89,7 @@ cargo build --release --features mcp --bin qc-mcp
 | `viewport` | Offscreen-рендер без окна: камера, сетка из `Solid`, PNG (feature `viewport`) |
 | `gui` | Окно eframe/egui: панель детали, 3D-вьюпорт, экспорт (feature `gui`) |
 | `error` | Единый тип ошибок |
-| `cli` | Командный интерфейс `qc` (clap): 23 подкоманды (см. `qc --help`) |
+| `cli` | Командный интерфейс `qc` (clap): 24 подкоманды (см. `qc --help`) |
 
 ## Использование
 
@@ -107,8 +108,9 @@ qc export examples/parts/flange.json --format stl -o out/flange.stl
 qc info examples/parts/flange.json --json
 qc validate --strict --geometry --json examples/parts/cube.json
 
-# Параметры, отчёт, шаблон
+# Параметры, материал, отчёт, шаблон
 qc params set part.json width=100
+qc set-material part.json petg --density 1.27
 qc measure examples/parts/cube.json --json
 qc template list
 qc template expand enclosure --param length=120 -o out/enclosure

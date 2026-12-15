@@ -3,6 +3,17 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **`qc set-material`:** `qc set-material <part.json> <ID|none> [--density Г/СМ3] [--price ₽/КГ] [--clear] [--json]` задаёт, меняет или убирает материал детали в `part.json` атомарно через типизированное поле `Part` (остальные поля и выражения сохраняются); неизвестный ID — ошибка модели с подсказкой доступных материалов, `--clear`/`none` удаляют блок. Материал переживает `qc feature`/`qc rollback` и попадает в `qc report` и метаданные 3MF.
+- **`qc measure --material ID`:** переопределяет материал (плотность и справочную цену) для расчёта массы; `--density` по-прежнему сильнее.
+- **Материал в `qc batch` и `qc csv`:** `qc batch` считает массу и справочную цену по материалу каждой детали из `part.json` (по умолчанию PLA), в таблицу/JSON/CSV/Markdown добавлены `material`, `mass_g`/`mass_pla_g`, `cost_rub`; `qc csv` наследует `material` базовой детали в каждый созданный `part.json` и считает `mass_g` в отчёте по его плотности.
+
+### Changed
+- `qc batch --csv`: колонки `material,mass_g,cost_rub` добавлены в конец заголовка, прежние колонки не менялись; поле `mass_pla_g` теперь равно массе по материалу детали (для PLA совпадает).
+- Документация: `docs/USAGE.md` (команды `set-material`, `measure --material`, материал в `batch`/`csv`/`report`), `README.md`, сверка списка команд в `tests/docs.rs` (24 подкоманды); тесты в `tests/material.rs`.
+
 ## [0.12.0] — 2026-12-15
 
 ### Added
