@@ -4,6 +4,7 @@
 //! Паника внутри инструмента ловится `catch_unwind` и превращается в `E_INTERNAL`,
 //! цикл продолжает работу.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -26,6 +27,8 @@ pub struct Server {
     pub sandbox: Sandbox,
     /// Документы сессии.
     pub store: DocStore,
+    /// Результаты идемпотентных вызовов: ключ → сохранённый ответ.
+    idempotency: HashMap<String, Value>,
     /// Максимум одного сообщения, байт (`QC_MCP_MAX_MSG_BYTES` или
     /// [`MAX_MESSAGE_BYTES`]).
     max_message_bytes: u64,
@@ -37,8 +40,29 @@ impl Server {
         Self {
             sandbox,
             store: DocStore::new(max_docs),
+            idempotency: HashMap::new(),
             max_message_bytes: max_message_bytes_from_env(),
         }
+    }
+
+    /// Сохранённый ответ идемпотентного вызова (scope + part_id + ключ).
+    pub fn idempotent_get(&self, scope: &str, part_id: &str, key: &str) -> Option<Value> {
+        self.idempotency
+            .get(&format!("{scope}:{part_id}:{key}"))
+            .cloned()
+    }
+
+    /// Запоминает результат успешного идемпотентного вызова.
+    ///
+    /// Хранилище живёт в памяти сессии и ограничено, чтобы длинная сессия
+    /// не росла без предела; сверх лимита результат просто не запоминается.
+    pub fn idempotent_put(&mut self, scope: &str, part_id: &str, key: &str, result: &Value) {
+        const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
+        if self.idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
+            return;
+        }
+        self.idempotency
+            .insert(format!("{scope}:{part_id}:{key}"), result.clone());
     }
 
     /// Основной цикл stdio: читает запросы построчно, отвечает одной строкой.

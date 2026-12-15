@@ -3,6 +3,18 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **MCP `apply_edits` — атомарный пакет правок:** `{"part_id", "expected_revision"?, "idempotency_key"?, "edits": [{op: add_feature|update_feature|delete_feature|reorder_feature|freeze_feature|set_parameters, ...}]}` применяет правки по порядку; при ошибке любой из них модель откатывается к исходной, файл не пишется, ошибка содержит путь `/edits/<i>/...`; успешный пакет поднимает ревизию ровно на 1 и возвращает `{revision, applied, results}`. Инструментов MCP стало 23 (`TOOL_NAMES`, `docs/MCP.md`, `README.md`, тесты `tests/mcp.rs`/`tests/docs.rs`).
+- **MCP `expected_revision` (синоним `if_revision`):** опциональное поле у `add_feature`/`update_feature`/`delete_feature`/`reorder_feature`/`freeze_feature`/`set_parameters`/`save_part`/`apply_edits`; при расхождении с текущей ревизией — `E_CONFLICT` с текстом «файл изменён другим процессом — перечитайте» без изменения модели/файла. `save_part` теперь тоже поднимает `revision`.
+- **MCP `idempotency_key`** у `apply_edits` и `add_feature`: повторный вызов с тем же ключом в сессии возвращает сохранённый ответ без повторного применения (память сервера, до перезапуска).
+- **Общий lock `part.json.lock` для MCP и CLI:** `qubite_cad::atomic::PartLock` (тот же формат `O_EXCL` + PID, что у CLI); `save_part` берёт lock перед записью, при живом владельце — `E_CONFLICT` с PID, осиротевший lock от мёртвого процесса (или пустой старше 60 с) удаляется автоматически. Под lock MCP сверяет хеш файла с последним открытым/сохранённым состоянием и при внешней правке (CLI/другой процесс) возвращает `E_CONFLICT` вместо перезаписи; после `open_part reload:true` сохранение снова проходит.
+- Тесты `tests/mcp.rs`: конфликт/успех `expected_revision` для всех мутаций, атомарность и откат `apply_edits`, идемпотентность, живой/мёртвый lock, внешняя правка файла, пакет со всеми операциями.
+
+### Changed
+- `docs/MCP.md` — 23 инструмента, раздел «Транзакции и блокировки»; `docs/USAGE.md` — упоминание общего lock и транзакций MCP; `README.md` — 23 инструмента.
+
 ## [0.14.0] — 2026-12-15
 
 ### Fixed

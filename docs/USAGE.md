@@ -455,7 +455,9 @@ qc plate examples/parts/cube.json -o out/copies.3mf --copies 4 --bed 250x210x210
 `за маркером`); код `3` при геометрической ошибке. `qc feature` меняет историю по `--index`
 (1-based) или `--id`: `add`, `edit`, `remove` (последнюю нельзя), `move --to-index K`,
 `enable`, `disable`, `rename`, `duplicate`; правка идёт через общий `history::apply` с проверкой
-собираемости и блокировкой файла `part.json.lock`. `qc rollback <part.json> N` ставит маркер
+собираемости и блокировкой файла `part.json.lock`. Тот же `part.json.lock` берёт MCP-инструмент
+`save_part` (взаимное исключение CLI↔MCP), а `expected_revision` и `apply_edits` дают
+транзакции MCP — см. `docs/MCP.md`. `qc rollback <part.json> N` ставит маркер
 (строятся первые N фич), `--end` снимает его. `qc params list|set|eval` работают с `parameters`
 (см. §3.3):
 

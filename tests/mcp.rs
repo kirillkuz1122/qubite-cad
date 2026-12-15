@@ -147,6 +147,12 @@ fn volume_of(result: &Value) -> f64 {
         .unwrap_or_else(|| panic!("нет evaluation.geometry.volume_mm3: {result}"))
 }
 
+fn revision_of(result: &Value) -> u64 {
+    structured(result)["revision"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("нет revision в ответе: {result}"))
+}
+
 fn feature_types(result: &Value) -> Vec<String> {
     structured(result)["features"]
         .as_array()
@@ -578,8 +584,8 @@ fn mcp_tools_cover_required_names() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("--dump-tools печатает JSON");
     let tools = value["tools"].as_array().expect("tools — массив");
     assert!(
-        tools.len() >= 22,
-        "ожидалось >=22 tools, получено {}",
+        tools.len() >= 23,
+        "ожидалось >=23 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools
@@ -608,6 +614,7 @@ fn mcp_tools_cover_required_names() {
         "list_examples",
         "get_example",
         "import_step",
+        "apply_edits",
     ] {
         assert!(names.contains(&required), "нет инструмента {required}");
     }
@@ -941,13 +948,13 @@ fn mcp_edit_freeze_export_3mf_scenario() {
     let root = scratch_dir("edit");
     let mut client = Client::spawn(&root);
 
-    // tools/list: ровно 22 инструмента, включая пять новых, set_parameters и import_step.
+    // tools/list: ровно 23 инструмента, включая apply_edits, set_parameters и import_step.
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
     assert_eq!(
         tools.len(),
-        22,
-        "ожидалось 22 tools, получено {}",
+        23,
+        "ожидалось 23 tools, получено {}",
         tools.len()
     );
     let names: Vec<&str> = tools
@@ -961,6 +968,7 @@ fn mcp_edit_freeze_export_3mf_scenario() {
         "freeze_feature",
         "export_3mf",
         "set_parameters",
+        "apply_edits",
     ] {
         assert!(names.contains(&required), "нет инструмента {required}");
     }
@@ -1846,6 +1854,629 @@ fn mcp_update_feature_check_ignores_features_after_rollback_and_freeze_bumps_rev
         updated_sc["revision"].as_u64().unwrap_or(0) > revision_after_freeze,
         "revision не вырос после update_feature: {updated}"
     );
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_expected_revision_conflict_and_success() {
+    let root = scratch_dir("revision");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call("new_part", json!({ "name": "rev" }));
+    assert_eq!(created["isError"], false, "new_part: {created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [20, 20, 20], "at": [0, 0, 0] },
+            "expected_revision": 0,
+        }),
+    );
+    assert_eq!(
+        added["isError"], false,
+        "add с expected_revision 0: {added}"
+    );
+    assert_eq!(revision_of(&added), 1);
+
+    // Устаревшая ревизия: конфликт, модель не меняется.
+    let stale = client.call(
+        "update_feature",
+        json!({
+            "part_id": part_id,
+            "index": 0,
+            "patch": { "size": [30, 20, 20] },
+            "expected_revision": 0,
+        }),
+    );
+    assert_eq!(
+        stale["isError"], true,
+        "устаревшая ревизия обязана дать ошибку: {stale}"
+    );
+    let stale_err = &structured(&stale)["error"];
+    assert_eq!(stale_err["code"], "E_CONFLICT", "{stale_err}");
+    assert!(
+        stale_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("изменён другим процессом"),
+        "{stale_err}"
+    );
+    let info = client.call("info", json!({ "part_id": part_id }));
+    assert_eq!(
+        revision_of(&info),
+        1,
+        "ревизия не должна меняться при конфликте"
+    );
+    let feature = client.call("get_feature", json!({ "part_id": part_id, "index": 0 }));
+    assert_eq!(
+        structured(&feature)["feature"]["size"][0],
+        20.0,
+        "модель изменилась при конфликте"
+    );
+
+    // if_revision — синоним expected_revision.
+    let alias_stale = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [5, 5, 5], "at": [50, 0, 0] },
+            "if_revision": 0,
+        }),
+    );
+    assert_eq!(alias_stale["isError"], true, "{alias_stale}");
+    assert_eq!(
+        structured(&alias_stale)["error"]["code"],
+        "E_CONFLICT",
+        "{alias_stale}"
+    );
+
+    // Актуальная ревизия — успех и рост.
+    let updated = client.call(
+        "update_feature",
+        json!({
+            "part_id": part_id,
+            "index": 0,
+            "patch": { "size": [30, 20, 20] },
+            "expected_revision": 1,
+        }),
+    );
+    assert_eq!(
+        updated["isError"], false,
+        "update с актуальной ревизией: {updated}"
+    );
+    assert_eq!(revision_of(&updated), 2);
+
+    let frozen_stale = client.call(
+        "freeze_feature",
+        json!({ "part_id": part_id, "through": 1, "expected_revision": 1 }),
+    );
+    assert_eq!(
+        structured(&frozen_stale)["error"]["code"],
+        "E_CONFLICT",
+        "{frozen_stale}"
+    );
+    let frozen = client.call(
+        "freeze_feature",
+        json!({ "part_id": part_id, "through": 1, "expected_revision": 2, "evaluate": false }),
+    );
+    assert_eq!(frozen["isError"], false, "{frozen}");
+    assert_eq!(revision_of(&frozen), 3);
+
+    let params_stale = client.call(
+        "set_parameters",
+        json!({ "part_id": part_id, "parameters": { "w": 10 }, "expected_revision": 2 }),
+    );
+    assert_eq!(
+        structured(&params_stale)["error"]["code"],
+        "E_CONFLICT",
+        "{params_stale}"
+    );
+    let params = client.call(
+        "set_parameters",
+        json!({ "part_id": part_id, "parameters": { "w": 10 }, "expected_revision": 3 }),
+    );
+    assert_eq!(params["isError"], false, "{params}");
+    assert_eq!(revision_of(&params), 4);
+
+    // Вторая фича + reorder/delete тоже уважают ревизию.
+    let added2 = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [10, 10, 10], "at": [12, 0, 0] },
+            "expected_revision": 4,
+        }),
+    );
+    assert_eq!(added2["isError"], false, "{added2}");
+    assert_eq!(revision_of(&added2), 5);
+
+    let reorder_stale = client.call(
+        "reorder_feature",
+        json!({ "part_id": part_id, "from": 1, "to": 0, "expected_revision": 4 }),
+    );
+    assert_eq!(
+        structured(&reorder_stale)["error"]["code"],
+        "E_CONFLICT",
+        "{reorder_stale}"
+    );
+    let reordered = client.call(
+        "reorder_feature",
+        json!({ "part_id": part_id, "from": 1, "to": 0, "expected_revision": 5, "check": true }),
+    );
+    assert_eq!(reordered["isError"], false, "{reordered}");
+    assert_eq!(revision_of(&reordered), 6);
+
+    let delete_stale = client.call(
+        "delete_feature",
+        json!({ "part_id": part_id, "index": 0, "expected_revision": 5 }),
+    );
+    assert_eq!(
+        structured(&delete_stale)["error"]["code"],
+        "E_CONFLICT",
+        "{delete_stale}"
+    );
+    let deleted = client.call(
+        "delete_feature",
+        json!({ "part_id": part_id, "index": 0, "expected_revision": 6, "check": true }),
+    );
+    assert_eq!(deleted["isError"], false, "{deleted}");
+    assert_eq!(revision_of(&deleted), 7);
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_apply_edits_atomic_success_and_rollback() {
+    let root = scratch_dir("apply");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call("new_part", json!({ "name": "apply" }));
+    assert_eq!(created["isError"], false, "{created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [20, 20, 20], "at": [0, 0, 0] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "{added}");
+    assert_eq!(revision_of(&added), 1);
+
+    // Пакет: добавить вырез-цилиндр и переименовать основу.
+    let applied = client.call(
+        "apply_edits",
+        json!({
+            "part_id": part_id,
+            "expected_revision": 1,
+            "edits": [
+                { "op": "add_feature", "feature": { "type": "cylinder", "radius": 3, "height": 10, "at": [0, 0, 0], "mode": "cut" } },
+                { "op": "update_feature", "index": 0, "patch": { "name": "base" } }
+            ],
+        }),
+    );
+    assert_eq!(applied["isError"], false, "apply_edits: {applied}");
+    let sc = structured(&applied);
+    assert_eq!(sc["applied"], 2);
+    assert_eq!(sc["results"].as_array().expect("results").len(), 2);
+    assert_eq!(sc["revision"], 2, "пакет должен поднять ревизию ровно на 1");
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(feature_types(&listed), vec!["box", "cylinder"]);
+    assert_eq!(
+        structured(&listed)["features"][0]["name"],
+        "base",
+        "update_feature внутри пакета не сработал"
+    );
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(evaluated["isError"], false, "{evaluated}");
+    let volume = structured(&evaluated)["geometry"]["volume_mm3"]
+        .as_f64()
+        .expect("volume_mm3");
+    let expected = 8000.0 - std::f64::consts::PI * 9.0 * 10.0;
+    assert!(
+        (volume - expected).abs() < 0.05,
+        "объём после пакета: {volume} (ожидалось {expected})"
+    );
+
+    // Битый пакет: первая правка корректна, вторая — нет → не применилось ничего.
+    let before_info = client.call("info", json!({ "part_id": part_id }));
+    let before_rev = revision_of(&before_info);
+    let failed = client.call(
+        "apply_edits",
+        json!({
+            "part_id": part_id,
+            "expected_revision": before_rev,
+            "edits": [
+                { "op": "add_feature", "feature": { "type": "box", "size": [5, 5, 5], "at": [10, 0, 0] } },
+                { "op": "update_feature", "index": 99, "patch": { "name": "nope" } }
+            ],
+        }),
+    );
+    assert_eq!(
+        failed["isError"], true,
+        "битый пакет обязан упасть: {failed}"
+    );
+    let err = &structured(&failed)["error"];
+    assert_eq!(err["code"], "E_ARG", "{err}");
+    assert!(
+        err["message"].as_str().unwrap_or("").contains("edits[1]"),
+        "{err}"
+    );
+    let after_info = client.call("info", json!({ "part_id": part_id }));
+    assert_eq!(
+        revision_of(&after_info),
+        before_rev,
+        "ревизия выросла после отката"
+    );
+    assert_eq!(
+        structured(&after_info)["feature_count"],
+        2,
+        "битая правка не откатилась"
+    );
+    let after_list = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(feature_types(&after_list), vec!["box", "cylinder"]);
+
+    // Битый feature внутри add_feature тоже откатывает пакет.
+    let bad_feature = client.call(
+        "apply_edits",
+        json!({
+            "part_id": part_id,
+            "edits": [
+                { "op": "add_feature", "feature": { "type": "box", "size": [10, 10, 10], "at": [12, 0, 0] } },
+                { "op": "add_feature", "feature": { "type": "box", "size": [-1, 4, 4] } }
+            ],
+        }),
+    );
+    assert_eq!(bad_feature["isError"], true, "{bad_feature}");
+    assert_eq!(structured(&bad_feature)["error"]["code"], "E_ARG");
+    let final_info = client.call("info", json!({ "part_id": part_id }));
+    assert_eq!(structured(&final_info)["feature_count"], 2);
+    assert_eq!(revision_of(&final_info), before_rev);
+
+    // Неизвестная операция отвергается.
+    let unknown = client.call(
+        "apply_edits",
+        json!({ "part_id": part_id, "edits": [{ "op": "bogus" }] }),
+    );
+    assert_eq!(unknown["isError"], true, "{unknown}");
+    assert_eq!(structured(&unknown)["error"]["code"], "E_ARG");
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_apply_edits_idempotency_key() {
+    let root = scratch_dir("idem");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call("new_part", json!({ "name": "idem" }));
+    assert_eq!(created["isError"], false, "{created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    let payload = json!({
+        "part_id": part_id,
+        "expected_revision": 0,
+        "idempotency_key": "tx-1",
+        "edits": [
+            { "op": "add_feature", "feature": { "type": "box", "size": [10, 10, 10], "at": [0, 0, 0] } }
+        ],
+    });
+    let first = client.call("apply_edits", payload.clone());
+    assert_eq!(first["isError"], false, "{first}");
+    let first_sc = structured(&first).clone();
+    assert_eq!(first_sc["revision"], 1);
+    assert_eq!(
+        structured(&client.call("info", json!({ "part_id": part_id })))["feature_count"],
+        1
+    );
+
+    // Повтор с тем же ключом (и уже устаревшей expected_revision) — тот же
+    // ответ без повторного применения.
+    let second = client.call("apply_edits", payload);
+    assert_eq!(second["isError"], false, "{second}");
+    assert_eq!(structured(&second), &first_sc);
+    let info = client.call("info", json!({ "part_id": part_id }));
+    assert_eq!(
+        structured(&info)["feature_count"],
+        1,
+        "фича добавилась повторно"
+    );
+    assert_eq!(revision_of(&info), 1, "повтор поднял ревизию");
+
+    // Другой ключ с устаревшей ревизией — конфликт.
+    let other_key = client.call(
+        "apply_edits",
+        json!({
+            "part_id": part_id,
+            "expected_revision": 0,
+            "idempotency_key": "tx-2",
+            "edits": [
+                { "op": "add_feature", "feature": { "type": "box", "size": [5, 5, 5], "at": [30, 0, 0] } }
+            ],
+        }),
+    );
+    assert_eq!(other_key["isError"], true, "{other_key}");
+    assert_eq!(
+        structured(&other_key)["error"]["code"],
+        "E_CONFLICT",
+        "{other_key}"
+    );
+
+    // add_feature тоже идемпотентен по ключу.
+    let add_payload = json!({
+        "part_id": part_id,
+        "idempotency_key": "add-1",
+        "feature": { "type": "box", "size": [8, 8, 8], "at": [5, 0, 0] },
+    });
+    let add_first = client.call("add_feature", add_payload.clone());
+    assert_eq!(add_first["isError"], false, "{add_first}");
+    let add_first_sc = structured(&add_first).clone();
+    assert_eq!(add_first_sc["feature_count"], 2);
+    let add_second = client.call("add_feature", add_payload);
+    assert_eq!(add_second["isError"], false, "{add_second}");
+    assert_eq!(structured(&add_second), &add_first_sc);
+    let info2 = client.call("info", json!({ "part_id": part_id }));
+    assert_eq!(
+        structured(&info2)["feature_count"],
+        2,
+        "add_feature повторил добавление"
+    );
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_save_part_respects_cli_lock() {
+    let root = scratch_dir("lock");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call(
+        "new_part",
+        json!({ "name": "locked", "path": "locked/part.json" }),
+    );
+    assert_eq!(created["isError"], false, "{created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [12, 12, 12], "at": [0, 0, 0] },
+        }),
+    );
+    assert_eq!(added["isError"], false, "{added}");
+
+    let dir = root.join("locked");
+    fs::create_dir_all(&dir).expect("каталог");
+    let lock_path = dir.join("part.json.lock");
+    let target = dir.join("part.json");
+
+    // Живой владелец (PID процесса-теста) — запись отклоняется.
+    fs::write(&lock_path, format!("{}\n", std::process::id())).expect("записать live lock");
+    let busy = client.call("save_part", json!({ "part_id": part_id }));
+    assert_eq!(
+        busy["isError"], true,
+        "живой lock обязан остановить save_part: {busy}"
+    );
+    let err = &structured(&busy)["error"];
+    assert_eq!(err["code"], "E_CONFLICT", "{err}");
+    let message = err["message"].as_str().unwrap_or("");
+    assert!(message.contains("занят другим процессом"), "{message}");
+    assert!(
+        message.contains(&std::process::id().to_string()),
+        "{message}"
+    );
+    assert!(
+        !target.exists(),
+        "файл не должен появиться при занятом lock"
+    );
+    assert!(lock_path.exists(), "чужой lock не должен удаляться");
+
+    // Осиротевший lock от мёртвого PID удаляется, сохранение проходит.
+    fs::write(&lock_path, "999999999\n").expect("записать dead lock");
+    let saved = client.call("save_part", json!({ "part_id": part_id }));
+    assert_eq!(
+        saved["isError"], false,
+        "мёртвый lock должен обходиться: {saved}"
+    );
+    assert!(target.is_file(), "part.json не записан");
+    assert!(!lock_path.exists(), "осиротевший lock должен быть удалён");
+    let parsed: Value =
+        serde_json::from_str(&fs::read_to_string(&target).expect("прочитать")).expect("JSON");
+    assert_eq!(parsed["name"], "locked");
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_save_part_detects_external_change_and_expected_revision() {
+    let root = scratch_dir("extchange");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call(
+        "new_part",
+        json!({ "name": "ext", "path": "ext/part.json" }),
+    );
+    assert_eq!(created["isError"], false, "{created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [10, 10, 10], "at": [0, 0, 0] },
+            "expected_revision": 0,
+        }),
+    );
+    assert_eq!(added["isError"], false, "{added}");
+    assert_eq!(revision_of(&added), 1);
+    let target = root.join("ext/part.json");
+
+    let stale = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "expected_revision": 0 }),
+    );
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert_eq!(structured(&stale)["error"]["code"], "E_CONFLICT");
+    assert!(
+        !target.exists(),
+        "save с устаревшей ревизией не должен писать файл"
+    );
+
+    let saved = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "expected_revision": 1 }),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+    assert_eq!(revision_of(&saved), 2, "save_part поднимает ревизию");
+    assert!(target.is_file());
+
+    // Внешний процесс (например CLI) меняет файл.
+    let mut value: Value =
+        serde_json::from_str(&fs::read_to_string(&target).expect("прочитать")).expect("JSON");
+    value["name"] = json!("changed_by_cli");
+    fs::write(
+        &target,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&value).expect("сериализовать")
+        ),
+    )
+    .expect("внешняя запись");
+
+    let conflict = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "expected_revision": 2 }),
+    );
+    assert_eq!(
+        conflict["isError"], true,
+        "внешняя правка обязана дать конфликт: {conflict}"
+    );
+    let err = &structured(&conflict)["error"];
+    assert_eq!(err["code"], "E_CONFLICT", "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("изменён другим процессом"),
+        "{err}"
+    );
+    let on_disk: Value =
+        serde_json::from_str(&fs::read_to_string(&target).expect("прочитать")).expect("JSON");
+    assert_eq!(
+        on_disk["name"], "changed_by_cli",
+        "файл не должен перезаписаться при конфликте"
+    );
+
+    // reload перечитывает файл, после чего save снова работает.
+    let reloaded = client.call(
+        "open_part",
+        json!({ "path": "ext/part.json", "reload": true }),
+    );
+    assert_eq!(reloaded["isError"], false, "reload: {reloaded}");
+    assert_eq!(structured(&reloaded)["name"], "changed_by_cli");
+    let revision_after_reload = revision_of(&reloaded);
+    let saved_again = client.call(
+        "save_part",
+        json!({ "part_id": part_id, "expected_revision": revision_after_reload }),
+    );
+    assert_eq!(
+        saved_again["isError"], false,
+        "save после reload: {saved_again}"
+    );
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_apply_edits_supports_all_operations() {
+    let root = scratch_dir("apply-ops");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call("new_part", json!({ "name": "ops" }));
+    assert_eq!(created["isError"], false, "{created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    let applied = client.call(
+        "apply_edits",
+        json!({
+            "part_id": part_id,
+            "expected_revision": 0,
+            "edits": [
+                { "op": "set_parameters", "parameters": { "w": 20 } },
+                { "op": "add_feature", "feature": { "type": "box", "name": "first", "size": ["w", 20, 20], "at": [0, 0, 0] } },
+                { "op": "add_feature", "feature": { "type": "box", "name": "second", "size": [10, 10, 10], "at": [7, 0, 0] } },
+                { "op": "update_feature", "index": 0, "patch": { "name": "base" } },
+                { "op": "reorder_feature", "from": 1, "to": 0 },
+                { "op": "freeze_feature", "through": 1 }
+            ],
+        }),
+    );
+    assert_eq!(applied["isError"], false, "{applied}");
+    let sc = structured(&applied);
+    assert_eq!(sc["applied"], 6);
+    assert_eq!(sc["revision"], 1);
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    let listed_sc = structured(&listed);
+    assert_eq!(feature_types(&listed), vec!["box", "box"]);
+    assert_eq!(
+        listed_sc["active_through"], 0,
+        "freeze_feature внутри пакета не сработал"
+    );
+    assert_eq!(
+        listed_sc["features"][1]["name"], "base",
+        "update_feature внутри пакета не сработал"
+    );
+
+    let deleted = client.call(
+        "apply_edits",
+        json!({
+            "part_id": part_id,
+            "expected_revision": 1,
+            "edits": [
+                { "op": "delete_feature", "index": 0, "check": false },
+                { "op": "freeze_feature", "through": null, "evaluate": false }
+            ],
+        }),
+    );
+    assert_eq!(deleted["isError"], false, "{deleted}");
+    assert_eq!(structured(&deleted)["revision"], 2);
+    let listed2 = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(
+        structured(&listed2)["features"]
+            .as_array()
+            .expect("features")
+            .len(),
+        1
+    );
+    assert_eq!(structured(&listed2)["features"][0]["name"], "base");
+    let evaluated = client.call("evaluate", json!({ "part_id": part_id }));
+    assert_eq!(evaluated["isError"], false, "evaluate: {evaluated}");
+    assert_eq!(structured(&evaluated)["active_features"], 1);
 
     client.shutdown();
     let _ = fs::remove_dir_all(&root);

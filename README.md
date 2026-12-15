@@ -18,7 +18,7 @@
 - **Пакетная обработка:** `qc batch` (таблица/JSON/CSV/Markdown-отчёт по каталогу деталей) и `qc csv` (N вариантов из `part.json` и CSV-таблицы параметров).
 - **Печать:** 3MF (`-f 3mf`, `--parts`, `--place-on-bed`), точная тесселяция с нормализацией сетки (сварка вершин, удаление вырожденных и дубликатов, согласованный обход — замкнутый манифолд в STL/3MF, объём сходится с B-rep < 0.5 %), `qc check-print` (манифолд, объём, габариты, стол; `--dfm` — нависания, рекомендация ориентации, оценка тонких стенок), preflight перед `qc slice` (сетка/стол/профили), `qc slice` через OrcaSlicer CLI, `qc print` — печатный пакет одной командой (3MF + G-code + `report.json` с SHA-256, временем, пластиком и ценой), `qc gcode-info` (слои, время, пластик, цена).
 - **GUI:** окно на eframe/egui — правка параметров фич, скетчер, мастер отверстий, палитра команд, undo/redo, автосохранение и восстановление после краша, разрез вьюпорта по `z = const`, 3D-вьюпорт и экспорт STEP/STL.
-- **MCP-сервер `qc-mcp`:** 22 инструмента для ИИ-агента (включая `set_parameters`, `validate`, `measure`, `export_*`, `render_snapshot`). См. [docs/MCP.md](docs/MCP.md).
+- **MCP-сервер `qc-mcp`:** 23 инструмента для ИИ-агента (включая `apply_edits` с `expected_revision`/`idempotency_key`, `set_parameters`, `validate`, `measure`, `export_*`, `render_snapshot`). См. [docs/MCP.md](docs/MCP.md).
 - **Диагностика и установка:** `qc doctor` (версия, права, конфиг, OrcaSlicer, glibc, диск, примеры и шаблоны), `qc repair` (диагностика и безопасная починка `part.json`: дубли `id`, `rollback`/`next_feature_id`, миграция v1→v2, битые выражения и осиротевшие `step.path`, с бэкапом `<file>.bak`), сборка `.deb` (`scripts/build-deb.sh`).
 - **Экспорт:** STEP, STL и 3MF.
 

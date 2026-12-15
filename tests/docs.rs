@@ -176,7 +176,7 @@ fn kebab_case(name: &str) -> String {
 fn mcp_tools_table_matches_tool_names() {
     let expected = tool_names_from_source();
     let documented = mcp_tool_table();
-    assert_eq!(expected.len(), 22, "TOOL_NAMES: {expected:?}");
+    assert_eq!(expected.len(), 23, "TOOL_NAMES: {expected:?}");
     assert_eq!(
         documented.len(),
         expected.len(),
@@ -230,8 +230,8 @@ fn usage_lists_all_cli_commands() {
         );
     }
     assert!(
-        README_DOC.contains("22 инструмент"),
-        "README должен упоминать 22 MCP-инструмента"
+        README_DOC.contains("23 инструмент"),
+        "README должен упоминать 23 MCP-инструмента"
     );
 }
 

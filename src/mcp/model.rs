@@ -1755,6 +1755,10 @@ pub struct PartDoc {
     pub material: Option<Value>,
     /// Текст последней ошибки построения.
     pub last_error: Option<String>,
+    /// Хеш содержимого файла на диске на момент открытия/последнего
+    /// сохранения: по нему `save_part` ловит внешнюю правку (CLI/другой
+    /// процесс) и возвращает `E_CONFLICT`.
+    pub disk_hash: Option<u64>,
 }
 
 impl PartDoc {
@@ -1772,6 +1776,7 @@ impl PartDoc {
             cached_key: None,
             material: None,
             last_error: None,
+            disk_hash: None,
         }
     }
 
@@ -1908,4 +1913,15 @@ fn not_found_doc(id: &str) -> ToolError {
     ToolError::new(E_NOT_FOUND, format!("деталь «{id}» не найдена"))
         .with_hint("вызовите open_part или new_part и используйте выданный part_id")
         .with_retryable(false)
+}
+
+/// Детерминированный хеш содержимого файла (FNV-1a 64) для сверки ревизий
+/// между процессами без внешних зависимостей.
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
 }

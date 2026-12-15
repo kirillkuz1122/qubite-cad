@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use qubite_cad::Solid;
+use qubite_cad::atomic::{LockError, PartLock};
 use qubite_cad::error::CadError;
 use qubite_cad::io;
 use qubite_cad::materials;
@@ -15,8 +16,8 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     E_CONFLICT, E_INTERNAL, E_IO, E_LIMIT, E_MODEL, E_NOT_FOUND, E_PATH, E_SCHEMA, E_STATE,
-    MAX_FEATURES, MAX_NAME_LEN, PartDoc, ToolError, build_solid, cad_error_tool, feature_mode,
-    feature_summary, feature_type_name, feature_value, geometry_value, parse_feature,
+    MAX_FEATURES, MAX_NAME_LEN, PartDoc, ToolError, build_solid, cad_error_tool, content_hash,
+    feature_mode, feature_summary, feature_type_name, feature_value, geometry_value, parse_feature,
     validate_feature_value,
 };
 use super::render::{self, base64_encode};
@@ -24,7 +25,7 @@ use super::sandbox::MAX_MODEL_BYTES;
 use super::server::Server;
 
 /// Имена всех инструментов MCP-сервера.
-pub const TOOL_NAMES: [&str; 22] = [
+pub const TOOL_NAMES: [&str; 23] = [
     "new_part",
     "open_part",
     "save_part",
@@ -34,6 +35,7 @@ pub const TOOL_NAMES: [&str; 22] = [
     "reorder_feature",
     "freeze_feature",
     "set_parameters",
+    "apply_edits",
     "list_features",
     "get_feature",
     "evaluate",
@@ -100,6 +102,22 @@ fn through_prop() -> Value {
 
 fn bool_prop(description: &str) -> Value {
     json!({ "type": "boolean", "description": description })
+}
+
+fn expected_revision_prop() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Ожидаемая ревизия детали (из прошлого ответа); при расхождении — E_CONFLICT и правка не применяется. Синоним: if_revision",
+    })
+}
+
+fn idempotency_key_prop() -> Value {
+    json!({
+        "type": "string",
+        "maxLength": 256,
+        "description": "Ключ идемпотентности: повторный вызов с тем же ключом в этой сессии вернёт сохранённый результат без повторного применения",
+    })
 }
 
 fn schema_object(properties: Value, required: &[&str]) -> Value {
@@ -192,6 +210,7 @@ pub fn list_tools() -> Vec<Value> {
                     "part_id": part_id_prop(),
                     "path": path_prop("Путь относительно --root (по умолчанию путь документа)"),
                     "overwrite": bool_prop("Перезаписать чужой существующий файл (по умолчанию false)"),
+                    "expected_revision": expected_revision_prop(),
                 }),
                 &["part_id"],
             ),
@@ -208,6 +227,8 @@ pub fn list_tools() -> Vec<Value> {
                     "feature": feature_schema(),
                     "index": { "type": "integer", "minimum": 0, "description": "Позиция вставки (по умолчанию в конец)" },
                     "check": bool_prop("Проверить построение тела до применения (по умолчанию true)"),
+                    "expected_revision": expected_revision_prop(),
+                    "idempotency_key": idempotency_key_prop(),
                 }),
                 &["part_id", "feature"],
             ),
@@ -228,6 +249,7 @@ pub fn list_tools() -> Vec<Value> {
                     },
                     "check": bool_prop("Проверить построение префикса до применения (по умолчанию true)"),
                     "sketch_id": { "type": "string", "description": "Зарезервировано под подстановку SketchSpec (скетчи пока не поддерживаются)" },
+                    "expected_revision": expected_revision_prop(),
                 }),
                 &["part_id", "index", "patch"],
             ),
@@ -243,6 +265,7 @@ pub fn list_tools() -> Vec<Value> {
                     "part_id": part_id_prop(),
                     "index": { "type": "integer", "minimum": 0, "description": "Индекс удаляемой фичи (0-based)" },
                     "check": bool_prop("Проверить построение префикса до применения (по умолчанию true)"),
+                    "expected_revision": expected_revision_prop(),
                 }),
                 &["part_id", "index"],
             ),
@@ -259,6 +282,7 @@ pub fn list_tools() -> Vec<Value> {
                     "from": { "type": "integer", "minimum": 0, "description": "Текущий индекс фичи (0-based)" },
                     "to": { "type": "integer", "minimum": 0, "description": "Новый индекс фичи в итоговом списке (0-based)" },
                     "check": bool_prop("Проверить построение префикса до применения (по умолчанию true)"),
+                    "expected_revision": expected_revision_prop(),
                 }),
                 &["part_id", "from", "to"],
             ),
@@ -278,6 +302,7 @@ pub fn list_tools() -> Vec<Value> {
                         "description": "Сколько первых фич считать активными (0 — ничего, len — все); null — снять ограничение",
                     },
                     "evaluate": bool_prop("Построить активный префикс и вернуть геометрию (по умолчанию true)"),
+                    "expected_revision": expected_revision_prop(),
                 }),
                 &["part_id"],
             ),
@@ -297,8 +322,42 @@ pub fn list_tools() -> Vec<Value> {
                         "additionalProperties": { "type": ["number", "string"] },
                     },
                     "evaluate": bool_prop("Проверить построение тела после изменения (по умолчанию true)"),
+                    "expected_revision": expected_revision_prop(),
                 }),
                 &["part_id", "parameters"],
+            ),
+            false,
+            true,
+        ),
+        tool_entry(
+            "apply_edits",
+            "Пакет правок",
+            "Атомарно применить пакет правок (add_feature/update_feature/delete_feature/reorder_feature/freeze_feature/set_parameters): всё или ничего, при ошибке модель откатывается к исходной; поддерживает expected_revision и idempotency_key.",
+            schema_object(
+                json!({
+                    "part_id": part_id_prop(),
+                    "expected_revision": expected_revision_prop(),
+                    "idempotency_key": idempotency_key_prop(),
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Правки по порядку; каждая — объект с op = add_feature|update_feature|delete_feature|reorder_feature|freeze_feature|set_parameters и полями этой операции (без part_id)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": [
+                                        "add_feature", "update_feature", "delete_feature",
+                                        "reorder_feature", "freeze_feature", "set_parameters"
+                                    ]
+                                }
+                            },
+                            "required": ["op"]
+                        }
+                    }
+                }),
+                &["part_id", "edits"],
             ),
             false,
             true,
@@ -582,6 +641,88 @@ fn need_index(obj: &Map<String, Value>, key: &str) -> Result<usize, ToolError> {
         ToolError::arg(format!("{key}: обязательное целое неотрицательное число"))
             .with_path(format!("/{key}"))
     })
+}
+
+/// Опциональная ожидаемая ревизия: `expected_revision` или его синоним `if_revision`.
+fn opt_expected_revision(
+    obj: &Map<String, Value>,
+) -> Result<Option<(u64, &'static str)>, ToolError> {
+    for key in ["expected_revision", "if_revision"] {
+        match obj.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(value) => {
+                let Some(number) = value.as_u64() else {
+                    return Err(ToolError::arg(format!(
+                        "{key}: ожидается целое неотрицательное число"
+                    ))
+                    .with_path(format!("/{key}"))
+                    .with_retryable(false));
+                };
+                return Ok(Some((number, key)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Сверяет ожидаемую ревизию с текущей ревизией документа.
+fn check_expected_revision(
+    doc: &PartDoc,
+    expected: Option<&(u64, &'static str)>,
+) -> Result<(), ToolError> {
+    let Some((expected, field)) = expected else {
+        return Ok(());
+    };
+    if *expected != doc.revision {
+        return Err(ToolError::new(
+            E_CONFLICT,
+            format!(
+                "файл изменён другим процессом — перечитайте: ожидалась ревизия {expected}, текущая {}",
+                doc.revision
+            ),
+        )
+        .with_path(format!("/{field}"))
+        .with_hint("вызовите info или open_part и повторите операцию с актуальной revision")
+        .with_retryable(false));
+    }
+    Ok(())
+}
+
+/// Опциональный ключ идемпотентности (непустая строка до 256 символов).
+fn opt_idempotency_key<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, ToolError> {
+    match opt_str(obj, key)? {
+        None => Ok(None),
+        Some("") => Err(ToolError::arg(format!("{key}: пустая строка"))
+            .with_path(format!("/{key}"))
+            .with_retryable(false)),
+        Some(text) if text.chars().count() > 256 => Err(ToolError::new(
+            E_LIMIT,
+            format!("{key}: длиннее 256 символов"),
+        )
+        .with_path(format!("/{key}"))
+        .with_retryable(false)),
+        Some(text) => Ok(Some(text)),
+    }
+}
+
+/// Ошибка захвата lock-файла → доменная ошибка инструмента.
+fn lock_to_tool_error(err: LockError) -> ToolError {
+    match err {
+        LockError::Busy { .. } => ToolError::new(
+            E_CONFLICT,
+            format!("{err} — дождитесь завершения другой операции или повторите позже"),
+        )
+        .with_hint("устаревший part.json.lock от мёртвого процесса удаляется автоматически; проверьте `qc doctor`")
+        .with_retryable(true),
+        LockError::Io { path, source } => ToolError::new(
+            E_IO,
+            format!("не удалось взять блокировку {}: {source}", path.display()),
+        )
+        .with_retryable(true),
+    }
 }
 
 fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, ToolError> {
@@ -980,6 +1121,7 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
             validate_loaded_step_features(server, &part, &base_dir)?;
             part.base_dir = Some(base_dir);
             let material = extract_material(&text);
+            let hash = content_hash(text.as_bytes());
             let doc = server.store.get_mut(&id)?;
             doc.part = part;
             doc.material = material;
@@ -989,6 +1131,7 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
             doc.cached_key = None;
             doc.last_error = None;
             doc.path_owned = true;
+            doc.disk_hash = Some(hash);
         }
         let doc = server.store.get(&id)?;
         return Ok(open_result(doc));
@@ -1003,11 +1146,13 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
     validate_loaded_step_features(server, &part, &base_dir)?;
     part.base_dir = Some(base_dir);
     let material = extract_material(&text);
+    let hash = content_hash(text.as_bytes());
     let id = server
         .store
         .insert(part, Some(abs), Some(rel_text), material)?;
     let doc = server.store.get_mut(&id)?;
     doc.path_owned = true;
+    doc.disk_hash = Some(hash);
     let doc = server.store.get(&id)?;
     Ok(open_result(doc))
 }
@@ -1016,9 +1161,11 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
     let part_id = need_str(obj, "part_id")?.to_string();
     let overwrite = opt_bool(obj, "overwrite", false)?;
     let path_arg = opt_str(obj, "path")?.map(str::to_string);
+    let expected = opt_expected_revision(obj)?;
 
-    let (abs, rel, own, text, revision, new_base, saved_part) = {
+    let (abs, rel, own, text, _revision, new_base, saved_part, known_hash) = {
         let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
         if doc.part.features.is_empty() {
             return Err(ToolError::new(
                 E_STATE,
@@ -1045,6 +1192,11 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
         } else {
             None
         };
+        let known_hash = if doc.path.as_deref() == Some(abs.as_path()) {
+            doc.disk_hash
+        } else {
+            None
+        };
         let new_base = abs.parent().map(Path::to_path_buf);
         let mut saved_part = doc.part.clone();
         if let Some(dir) = &new_base {
@@ -1066,19 +1218,74 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
             doc.revision,
             new_base,
             saved_part,
+            known_hash,
         )
     };
 
+    // Взаимное исключение с CLI (`part.json.lock`): lock держим от сверки
+    // файла на диске до атомарной записи.
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent).map_err(|source| {
+            ToolError::new(
+                E_IO,
+                format!("не удалось создать каталог для {rel}: {source}"),
+            )
+            .with_path("/path")
+        })?;
+    }
+    let lock = PartLock::acquire(&abs).map_err(lock_to_tool_error)?;
+    if let Some(expected_hash) = known_hash {
+        match fs::read(&abs) {
+            Ok(bytes) => {
+                if content_hash(&bytes) != expected_hash {
+                    return Err(ToolError::new(
+                        E_CONFLICT,
+                        format!(
+                            "{rel}: файл изменён другим процессом — перечитайте (open_part с reload:true) или сохраните в другой path"
+                        ),
+                    )
+                    .with_path("/path")
+                    .with_hint("файл на диске отличается от последнего открытого/сохранённого состояния")
+                    .with_retryable(false));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ToolError::new(
+                    E_CONFLICT,
+                    format!(
+                        "{rel}: файл удалён другим процессом — перечитайте или сохраните заново"
+                    ),
+                )
+                .with_path("/path")
+                .with_retryable(false));
+            }
+            Err(source) => {
+                return Err(ToolError::new(
+                    E_IO,
+                    format!("не удалось прочитать {rel} перед сохранением: {source}"),
+                )
+                .with_path("/path"));
+            }
+        }
+    }
     server
         .sandbox
         .write_atomic(&abs, &rel, text.as_bytes(), overwrite, own.as_deref())?;
+    drop(lock);
     let doc = server.store.get_mut(&part_id)?;
     doc.part = saved_part;
     doc.part.base_dir = new_base;
     doc.path = Some(abs);
     doc.rel_path = Some(rel.clone());
     doc.path_owned = true;
+    doc.disk_hash = Some(content_hash(text.as_bytes()));
     doc.dirty = false;
+    doc.revision += 1;
+    let revision = doc.revision;
+    if doc.cached.is_some() {
+        let count = doc.active_count();
+        doc.cached_key = Some((revision, count));
+    }
     Ok(json!({
         "path": rel,
         "bytes": text.len(),
@@ -1178,9 +1385,17 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         .ok_or_else(|| ToolError::arg("feature: обязательное поле").with_path("/feature"))?;
     let index_arg = opt_usize(obj, "index")?;
     let check = opt_bool(obj, "check", true)?;
+    let expected = opt_expected_revision(obj)?;
+    let idempotency_key = opt_idempotency_key(obj, "idempotency_key")?;
+    if let Some(key) = idempotency_key
+        && let Some(cached) = server.idempotent_get("add_feature", &part_id, key)
+    {
+        return Ok(cached);
+    }
 
     let (base_part, len, rollback) = {
         let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
         (doc.part.clone(), doc.part.features.len(), doc.part.rollback)
     };
     let resolved_value = resolve_feature_value(feature_json, &base_part.parameters, "/feature")
@@ -1302,19 +1517,24 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
         None if check => json!({ "ok": true }),
         None => json!({ "ok": true, "checked": false }),
     };
-    Ok(json!({
+    let result = json!({
         "index": index,
         "feature_count": feature_count,
         "active_through": active_through,
         "revision": revision,
         "evaluation": evaluation,
-    }))
+    });
+    if let Some(key) = idempotency_key {
+        server.idempotent_put("add_feature", &part_id, key, &result);
+    }
+    Ok(result)
 }
 
 fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
     let part_id = need_str(obj, "part_id")?.to_string();
     let index = need_index(obj, "index")?;
     let check = opt_bool(obj, "check", true)?;
+    let expected = opt_expected_revision(obj)?;
     if let Some(sketch_id) = opt_str(obj, "sketch_id")? {
         return Err(ToolError::arg(format!(
             "sketch_id «{sketch_id}»: скетчи пока не поддерживаются, задайте параметры фичи в patch"
@@ -1333,6 +1553,7 @@ fn tool_update_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
 
     let (old_feature, base_part, base_features, rollback_cur) = {
         let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
         let feature = doc.part.features.get(index).cloned().ok_or_else(|| {
             ToolError::arg(format!(
                 "index: фичи #{index} нет (всего {})",
@@ -1467,8 +1688,10 @@ fn tool_delete_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
     let part_id = need_str(obj, "part_id")?.to_string();
     let index = need_index(obj, "index")?;
     let check = opt_bool(obj, "check", true)?;
+    let expected = opt_expected_revision(obj)?;
     let (base_part, mut features, rollback_cur) = {
         let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
         let len = doc.part.features.len();
         if index >= len {
             return Err(
@@ -1539,8 +1762,10 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
     let from = need_index(obj, "from")?;
     let to = need_index(obj, "to")?;
     let check = opt_bool(obj, "check", true)?;
+    let expected = opt_expected_revision(obj)?;
     let (base_part, base_features, rollback_cur) = {
         let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
         let len = doc.part.features.len();
         if from >= len {
             return Err(
@@ -1573,12 +1798,14 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
         let solid = checked_solid(&candidate, count, check)?;
         let evaluation = evaluation_value(solid.as_ref(), check && count > 0);
         let order: Vec<&'static str> = candidate.features.iter().map(feature_type_name).collect();
+        let revision = server.store.get(&part_id)?.revision;
         return Ok(json!({
             "from": from,
             "to": to,
             "order": order,
             "active_through": count.checked_sub(1),
             "evaluation": evaluation,
+            "revision": revision,
         }));
     }
 
@@ -1634,8 +1861,10 @@ fn tool_reorder_feature(server: &mut Server, obj: &Map<String, Value>) -> Result
 fn tool_freeze_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
     let part_id = need_str(obj, "part_id")?.to_string();
     let evaluate = opt_bool(obj, "evaluate", true)?;
+    let expected = opt_expected_revision(obj)?;
     let (base_part, len) = {
         let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
         (doc.part.clone(), doc.part.features.len())
     };
     let through = match obj.get("through") {
@@ -1708,6 +1937,7 @@ fn tool_freeze_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
 fn tool_set_parameters(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
     let part_id = need_str(obj, "part_id")?.to_string();
     let evaluate = opt_bool(obj, "evaluate", true)?;
+    let expected = opt_expected_revision(obj)?;
     let raw = obj
         .get("parameters")
         .ok_or_else(|| ToolError::arg("parameters: обязательное поле").with_path("/parameters"))?;
@@ -1741,7 +1971,11 @@ fn tool_set_parameters(server: &mut Server, obj: &Map<String, Value>) -> Result<
         }
     }
 
-    let base_part = server.store.get(&part_id)?.part.clone();
+    let base_part = {
+        let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
+        doc.part.clone()
+    };
     let mut parameters = base_part.parameters.clone();
     for (name, value) in updates {
         parameters.insert(name, value);
@@ -1778,6 +2012,183 @@ fn tool_set_parameters(server: &mut Server, obj: &Map<String, Value>) -> Result<
         "revision": revision,
         "feature_count": feature_count,
     }))
+}
+
+/// Максимум правок в одном `apply_edits`.
+const MAX_APPLY_EDITS: usize = 1000;
+
+struct DocSnapshot {
+    part: Part,
+    revision: u64,
+    dirty: bool,
+    last_error: Option<String>,
+}
+
+fn snapshot_doc(doc: &PartDoc) -> DocSnapshot {
+    DocSnapshot {
+        part: doc.part.clone(),
+        revision: doc.revision,
+        dirty: doc.dirty,
+        last_error: doc.last_error.clone(),
+    }
+}
+
+fn restore_doc(server: &mut Server, part_id: &str, snapshot: &DocSnapshot) {
+    if let Ok(doc) = server.store.get_mut(part_id) {
+        doc.part = snapshot.part.clone();
+        doc.revision = snapshot.revision;
+        doc.dirty = snapshot.dirty;
+        doc.last_error = snapshot.last_error.clone();
+        doc.cached = None;
+        doc.cached_key = None;
+    }
+}
+
+fn edit_error(index: usize, op: Option<&str>, mut err: ToolError) -> ToolError {
+    let prefix = match op {
+        Some(op) => format!("edits[{index}] ({op}): "),
+        None => format!("edits[{index}]: "),
+    };
+    err.message = format!("{prefix}{}", err.message);
+    err.path = Some(match err.path.take() {
+        Some(path) => format!("/edits/{index}{path}"),
+        None => format!("/edits/{index}"),
+    });
+    err
+}
+
+fn apply_one_edit(
+    server: &mut Server,
+    part_id: &str,
+    op: &str,
+    edit: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    const OPS: [&str; 6] = [
+        "add_feature",
+        "update_feature",
+        "delete_feature",
+        "reorder_feature",
+        "freeze_feature",
+        "set_parameters",
+    ];
+    if !OPS.contains(&op) {
+        return Err(ToolError::arg(format!(
+            "op: неизвестная операция «{op}» (допустимо: {})",
+            OPS.join(", ")
+        ))
+        .with_path("/op")
+        .with_retryable(false));
+    }
+    let mut args = edit.clone();
+    args.remove("op");
+    args.remove("expected_revision");
+    args.remove("if_revision");
+    args.remove("idempotency_key");
+    args.insert("part_id".to_string(), json!(part_id));
+    match op {
+        "add_feature" => tool_add_feature(server, &args),
+        "update_feature" => tool_update_feature(server, &args),
+        "delete_feature" => tool_delete_feature(server, &args),
+        "reorder_feature" => tool_reorder_feature(server, &args),
+        "freeze_feature" => tool_freeze_feature(server, &args),
+        "set_parameters" => tool_set_parameters(server, &args),
+        _ => unreachable!("op проверен выше"),
+    }
+}
+
+fn tool_apply_edits(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
+    let part_id = need_str(obj, "part_id")?.to_string();
+    let expected = opt_expected_revision(obj)?;
+    let idempotency_key = opt_idempotency_key(obj, "idempotency_key")?;
+    if let Some(key) = idempotency_key
+        && let Some(cached) = server.idempotent_get("apply_edits", &part_id, key)
+    {
+        return Ok(cached);
+    }
+    let raw_edits = obj.get("edits").ok_or_else(|| {
+        ToolError::arg("edits: обязательное поле (массив правок)")
+            .with_path("/edits")
+            .with_retryable(false)
+    })?;
+    let Some(edits) = raw_edits.as_array() else {
+        return Err(ToolError::arg("edits: ожидается массив объектов правок")
+            .with_path("/edits")
+            .with_retryable(false));
+    };
+    if edits.is_empty() {
+        return Err(ToolError::arg("edits: нужна хотя бы одна правка")
+            .with_path("/edits")
+            .with_retryable(false));
+    }
+    if edits.len() > MAX_APPLY_EDITS {
+        return Err(ToolError::new(
+            E_LIMIT,
+            format!("edits: {} правок — предел {MAX_APPLY_EDITS}", edits.len()),
+        )
+        .with_path("/edits")
+        .with_retryable(false));
+    }
+
+    let snapshot = {
+        let doc = server.store.get(&part_id)?;
+        check_expected_revision(doc, expected.as_ref())?;
+        snapshot_doc(doc)
+    };
+    let start_revision = snapshot.revision;
+    let mut results: Vec<Value> = Vec::with_capacity(edits.len());
+    for (index, raw_edit) in edits.iter().enumerate() {
+        let Some(edit_obj) = raw_edit.as_object() else {
+            restore_doc(server, &part_id, &snapshot);
+            return Err(edit_error(
+                index,
+                None,
+                ToolError::arg(format!("edits[{index}]: ожидается объект правки"))
+                    .with_retryable(false),
+            ));
+        };
+        let Some(op) = edit_obj.get("op").and_then(Value::as_str) else {
+            restore_doc(server, &part_id, &snapshot);
+            return Err(edit_error(
+                index,
+                None,
+                ToolError::arg(format!("edits[{index}].op: обязательное поле"))
+                    .with_retryable(false),
+            ));
+        };
+        match apply_one_edit(server, &part_id, op, edit_obj) {
+            Ok(result) => results.push(result),
+            Err(err) => {
+                restore_doc(server, &part_id, &snapshot);
+                return Err(edit_error(index, Some(op), err));
+            }
+        }
+    }
+
+    // Одна транзакция — одна новая ревизия; кэш сбрасываем, чтобы он не
+    // ссылался на промежуточные ревизии вложенных правок.
+    let final_revision = start_revision + 1;
+    {
+        let doc = server.store.get_mut(&part_id)?;
+        doc.revision = final_revision;
+        doc.dirty = true;
+        doc.cached = None;
+        doc.cached_key = None;
+        doc.last_error = None;
+    }
+    for result in &mut results {
+        if let Some(map) = result.as_object_mut() {
+            map.insert("revision".to_string(), json!(final_revision));
+        }
+    }
+    let response = json!({
+        "revision": final_revision,
+        "applied": results.len(),
+        "results": results,
+    });
+    if let Some(key) = idempotency_key {
+        server.idempotent_put("apply_edits", &part_id, key, &response);
+    }
+    Ok(response)
 }
 
 fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
@@ -2454,6 +2865,7 @@ pub fn call_tool(
         "reorder_feature" => Ok(ToolOutput::ok(tool_reorder_feature(server, obj)?)),
         "freeze_feature" => Ok(ToolOutput::ok(tool_freeze_feature(server, obj)?)),
         "set_parameters" => Ok(ToolOutput::ok(tool_set_parameters(server, obj)?)),
+        "apply_edits" => Ok(ToolOutput::ok(tool_apply_edits(server, obj)?)),
         "list_features" => Ok(ToolOutput::ok(tool_list_features(server, obj)?)),
         "get_feature" => Ok(ToolOutput::ok(tool_get_feature(server, obj)?)),
         "evaluate" => Ok(ToolOutput::ok(tool_evaluate(server, obj)?)),

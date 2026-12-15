@@ -40,13 +40,13 @@ mcp_servers:
 
 Для других MCP-клиентов (Claude Desktop и т.п.) — тот же блок `command` + `args`.
 
-## Инструменты (22)
+## Инструменты (23)
 
 | Инструмент | Что делает |
 |---|---|
 | `new_part` | новая деталь в памяти (`name`, `path`) |
 | `open_part` | открыть `part.json` из песочницы |
-| `save_part` | атомарно сохранить (v2, с `id`/`name`) |
+| `save_part` | атомарно сохранить (v2, с `id`/`name`); уважает `part.json.lock` и внешние правки файла |
 | `import_step` | импортировать STEP из sandbox как готовое тело без истории (`path`, `name?`) |
 | `add_feature` | добавить фичу + сразу проверить, что тело строится (откат при ошибке) |
 | `update_feature` | изменить параметры фичи (merge patch, `type` менять нельзя), с проверкой и откатом |
@@ -54,6 +54,7 @@ mcp_servers:
 | `reorder_feature` | переставить фичу (`from` → `to`) с проверкой истории |
 | `freeze_feature` | rollback-бар: считать активными первые N фич (`through: null` — снять) |
 | `set_parameters` | задать именованные параметры (`parameters`) и пересчитать выражения фич |
+| `apply_edits` | атомарный пакет правок (`add_feature`/`update_feature`/`delete_feature`/`reorder_feature`/`freeze_feature`/`set_parameters`): всё или ничего |
 | `list_features` | компактный список истории |
 | `get_feature` | полный JSON одной фичи |
 | `evaluate` | построить тело → объём, габариты, грани, рёбра |
@@ -77,6 +78,38 @@ mcp_servers:
 `handedness?`, `clearance?`) описаны в `docs/USAGE.md` §4.5; `text` (`text`, `height`, `depth`,
 `at?`, `mode`) и `rib` (`start`, `end`, `thickness`, `height`, `mode`) — там же;
 `scale` (`factor`, `center?`), `split` (`point`, `normal`, `keep`) и `offset` (`distance`) — в §4.6.
+
+## Транзакции и блокировки
+
+- **`revision`** — счётчик ревизий документа в сессии: растёт на каждой мутации
+  (`add_feature`, `update_feature`, `delete_feature`, `reorder_feature`,
+  `freeze_feature`, `set_parameters`, `save_part`, `apply_edits`) и возвращается в
+  ответе. `open_part`/`reload` тоже увеличивают его.
+- **`expected_revision`** (синоним `if_revision`) — необязательное поле у всех
+  мутирующих инструментов. Если ревизия не совпадает с текущей, инструмент
+  возвращает `E_CONFLICT` с текстом «файл изменён другим процессом — перечитайте»
+  и ничего не меняет. Сначала получите актуальную ревизию (`info` или ответ
+  предыдущей операции), затем передайте её.
+- **`apply_edits`** — пакетная атомарная правка:
+  `{"part_id": "p1", "expected_revision": 3, "idempotency_key": "tx-1",
+  "edits": [{"op": "add_feature", "feature": {...}},
+  {"op": "update_feature", "index": 0, "patch": {...}}]}`.
+  Правки применяются по порядку; при ошибке любой из них модель откатывается к
+  исходной (файл не пишется), возвращается ошибка с путём `/edits/<i>/...`.
+  Успешный пакет поднимает ревизию ровно на 1 и возвращает
+  `{"revision": N, "applied": k, "results": [...]}`.
+- **`idempotency_key`** — необязательный ключ у `apply_edits` и `add_feature`.
+  Повторный вызов с тем же ключом в этой сессии возвращает сохранённый ответ
+  (тот же `revision` и `results`) без повторного применения правок; ключи
+  хранятся в памяти сервера до перезапуска.
+- **Общий lock с CLI:** `save_part` перед записью берёт тот же
+  `part.json.lock` (`O_EXCL`, внутри PID), что и `qc feature`/`qc rollback`.
+  Если lock держит живой процесс — `E_CONFLICT` с PID владельца; осиротевший
+  lock от мёртвого PID (или пустой старше 60 с) удаляется автоматически, как в
+  CLI/`qc doctor`. Под lock MCP также сверяет хеш файла с последним
+  открытым/сохранённым состоянием: если файл изменил другой процесс (CLI,
+  другой агент), `save_part` вернёт `E_CONFLICT` и не перезапишет правку —
+  перечитайте файл через `open_part` с `reload:true`.
 
 ## Пример сессии
 
