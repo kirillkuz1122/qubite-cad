@@ -185,6 +185,24 @@ try {
   const formulaSaved=JSON.parse((await download('Сохранить JSON')).toString());
   assert.equal(formulaSaved.components[0].body.part.features[0].height,'2+6');
 
+  const relationsJson=await fs.readFile(new URL('../../tests/fixtures/persisted-linear-relations.qcad.json',import.meta.url));
+  const related=JSON.parse(relationsJson);
+  const relatedFeature=related.components[0].body.part.features[0];
+  const relatedOpen=direct({version:1,action:{id:'document.open'},document:relationsJson.toString()});
+  assert.equal(relatedOpen.history[0].rectangle,null);
+  assert.match(relatedOpen.history[0].edit_blocked,/сохранённые связи/);
+  const deniedRelated=direct({version:1,action:{id:'solid.extrude',profile,height:14},document:relatedOpen.document,feature_id:52});
+  assert.match(deniedRelated.error,/сохранённые связи/);
+  assert.ok(!('document' in deniedRelated));
+  await page.locator('input[type=file]').setInputFiles({name:'relations.qcad.json',mimeType:'application/json',buffer:relationsJson});
+  await page.getByText('6,5 мм',{exact:true}).waitFor();
+  assert.equal(await extrude.isDisabled(),true);
+  assert.match(await page.locator('[data-field=edit-blocked]').textContent(),/сохранённые связи/);
+  const relationSaved=JSON.parse((await download('Сохранить JSON')).toString());
+  assert.deepEqual(relationSaved.components[0].body.part.features[0].profile,relatedFeature.profile);
+  assert.equal(relationSaved.components[0].body.part.features[0].height,'thick');
+  if(process.env.QUBITE_WEB_RELATIONS_SCREENSHOT)await page.screenshot({path:process.env.QUBITE_WEB_RELATIONS_SCREENSHOT});
+
   // Independent host authority: injecting a request cannot bypass read-only.
   authority={status:'available',flags:{read:true,write:false}};
   await page.evaluate(()=>window.fixtureRefreshAccess());

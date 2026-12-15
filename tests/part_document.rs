@@ -273,3 +273,266 @@ fn native_changes_extrusion_of_actual_browser_document_and_preserves_every_sketc
     assert!((reopened.volume().unwrap() - expected_volume).abs() < 1e-6);
     assert!((measure_json(&output)["volume_mm3"].as_f64().unwrap() - expected_volume).abs() < 1e-6);
 }
+
+const RELATION_FIXTURE: &str = include_str!("fixtures/persisted-linear-relations.qcad.json");
+const RELATION_PART: &str = "/components/0/body/part";
+const RELATION_SKETCH: &str = "/features/0/profile/sketch";
+
+fn persisted_relation_part() -> Value {
+    serde_json::from_str::<Value>(RELATION_FIXTURE)
+        .unwrap()
+        .pointer(RELATION_PART)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn persisted_relations_validate_without_moving_geometry_and_keep_ids_and_source() {
+    use qubite_cad::{
+        expr::ParamValue,
+        history::{self, HistoryCommand},
+        part::Part,
+    };
+
+    let raw = persisted_relation_part();
+    let part = Part::from_json(&raw.to_string()).unwrap();
+    let volume = part.evaluate().unwrap().volume();
+    assert!((volume - (960.0 - 9.0 * std::f64::consts::PI) * 6.5).abs() < 1e-6);
+    let normalized = part.to_value().unwrap();
+    let rel = format!("{RELATION_SKETCH}/relations");
+    assert_eq!(normalized.pointer(&rel), raw.pointer(&rel));
+    assert_eq!(
+        normalized["features"][0]["profile"],
+        raw["features"][0]["profile"]
+    );
+    assert_eq!(normalized["features"][0]["height"], "thick");
+
+    let doc = Document::from_json(RELATION_FIXTURE).unwrap();
+    let reopened = Document::from_json(&doc.to_json().unwrap()).unwrap();
+    let mut native_part = reopened.editable_root_part().unwrap();
+    let unchanged = native_part.to_value().unwrap();
+    let mut broken = native_part.parameters.clone();
+    broken.insert("drift".into(), ParamValue::Number(1.0));
+    let err = native_part.set_parameters(broken).unwrap_err().to_string();
+    assert!(
+        err.contains("saved relation #11") && err.contains("not horizontal"),
+        "{err}"
+    );
+    assert_eq!(native_part.to_value().unwrap(), unchanged);
+    assert!((native_part.evaluate().unwrap().volume() - volume).abs() < 1e-6);
+
+    // This would have been a valid, visibly different wire without the
+    // declared relationship. A silently projected or dropped link cannot pass.
+    let mut unprotected = raw.clone();
+    unprotected["parameters"]["drift"] = json!(1.0);
+    unprotected
+        .pointer_mut(RELATION_SKETCH)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("relations");
+    assert!(
+        Part::from_json(&unprotected.to_string())
+            .unwrap()
+            .evaluate()
+            .is_ok()
+    );
+
+    // A generic feature edit may not silently replace the accepted set.
+    let legacy_kind = Part::from_json(&unprotected.to_string())
+        .unwrap()
+        .features
+        .remove(0)
+        .kind;
+    let err = history::apply(
+        &mut native_part,
+        HistoryCommand::Update {
+            position: 0,
+            kind: legacy_kind,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("existing saved SketchV1 relations"), "{err}");
+    assert_eq!(native_part.to_value().unwrap(), unchanged);
+
+    // Reusing a bound curve ID for the other horizontal edge would still
+    // satisfy the equation, but must not silently retarget the relation.
+    let mut relabelled = raw.clone();
+    let curves = relabelled
+        .pointer_mut(&format!("{RELATION_SKETCH}/outer/curves"))
+        .unwrap();
+    curves[0]["id"] = json!(91);
+    curves[2]["id"] = json!(71);
+    let relabelled = Part::from_json(&relabelled.to_string()).unwrap();
+    assert!(relabelled.evaluate().is_ok());
+    let err = history::apply(
+        &mut native_part,
+        HistoryCommand::Update {
+            position: 0,
+            kind: relabelled.features[0].kind.clone(),
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("bound line #71 endpoints cannot be replaced"),
+        "{err}"
+    );
+    assert_eq!(native_part.to_value().unwrap(), unchanged);
+
+    let mut okay = native_part.parameters.clone();
+    okay.insert("thick".into(), ParamValue::Number(7.0));
+    native_part.set_parameters(okay).unwrap();
+    let updated = native_part.to_value().unwrap();
+    assert_eq!(
+        updated["features"][0]["profile"],
+        raw["features"][0]["profile"]
+    );
+    assert_eq!(updated["features"][0]["height"], "thick");
+    assert!((native_part.evaluate().unwrap().volume() - volume * 7. / 6.5).abs() < 1e-6);
+}
+
+#[test]
+fn persisted_relations_reject_unknown_fields_versions_and_invalid_references_on_read() {
+    use qubite_cad::part::Part;
+
+    let cases: &[(&str, Value, &str)] = &[
+        (
+            "/relations/version",
+            json!(2),
+            "unsupported SketchV1 relation version",
+        ),
+        (
+            "/relations/items/0/type",
+            json!("tangent"),
+            "unknown variant",
+        ),
+        ("/relations/items/0/xy/0", json!("-20"), "invalid type"),
+        (
+            "/relations/items/0/point",
+            json!(500),
+            "point #500 does not exist",
+        ),
+        ("/relations/items/1/line", json!(171), "not a straight line"),
+        ("/relations/items/1/id", json!(2), "duplicate"),
+        (
+            "/relations/next_relation_id",
+            json!(19),
+            "not below next_relation_id",
+        ),
+        (
+            "/relations/items/0/xy/0",
+            json!(-19.),
+            "fixed point #11 requires",
+        ),
+        ("/points/2/xy/0", json!(21.), "not vertical"),
+        ("/relations", Value::Null, "invalid type"),
+    ];
+    for (suffix, value, needle) in cases {
+        let mut raw = persisted_relation_part();
+        *raw.pointer_mut(&format!("{RELATION_SKETCH}{suffix}"))
+            .unwrap() = value.clone();
+        let err = Part::from_json(&raw.to_string()).unwrap_err().to_string();
+        assert!(err.contains(needle), "{suffix}: {err}");
+    }
+    for suffix in ["/relations", "/relations/items/0"] {
+        let mut raw = persisted_relation_part();
+        raw.pointer_mut(&format!("{RELATION_SKETCH}{suffix}"))
+            .unwrap()["unknown_future_data"] = json!({"payload": 37});
+        let err = Part::from_json(&raw.to_string()).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{suffix}: {err}");
+    }
+    let mut disabled = persisted_relation_part();
+    disabled["features"][0]["enabled"] = json!(false);
+    disabled["rollback"] = json!(0);
+    disabled["parameters"]["drift"] = json!(1.);
+    let err = Part::from_json(&disabled.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("saved relation #11"), "{err}");
+}
+
+#[test]
+fn cli_reopens_and_refuses_a_relation_breaking_parameter_write_without_geometry_flag() {
+    let fixture = Fixture::new();
+    let raw = persisted_relation_part();
+    let path = fixture.write("saved.part.json", &raw);
+    let bytes = fs::read(&path).unwrap();
+    let change = |assignment| {
+        Command::new(env!("CARGO_BIN_EXE_qubite-cad"))
+            .args(["params", "set"])
+            .arg(&path)
+            .arg(assignment)
+            .output()
+            .unwrap()
+    };
+    let failed = change("drift=1");
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("saved relation #11"),
+        "{failed:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let okay = change("thick=7");
+    assert!(okay.status.success(), "{okay:?}");
+    let revised: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        revised["features"][0]["profile"],
+        raw["features"][0]["profile"]
+    );
+    assert_eq!(revised["features"][0]["height"], "thick");
+    let canonical = fixture.write(
+        "saved.qcad.json",
+        &serde_json::from_str::<Value>(RELATION_FIXTURE).unwrap(),
+    );
+    assert_size(&measure_json(&canonical)["size_mm"], [40., 24., 6.5]);
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn native_reopens_canonical_saved_relations_and_rejects_parameter_change_atomically() {
+    use qubite_cad::gui::QcApp;
+
+    let fixture = Fixture::new();
+    let raw: Value = serde_json::from_str(RELATION_FIXTURE).unwrap();
+    let source = fixture.write("source.qcad.json", &raw);
+    let copy = fixture.0.join("native-copy.qcad.json");
+    let mut original = QcApp::new(None);
+    original.set_recent_path(fixture.0.join("recent.json"));
+    original.load_part(&source).unwrap();
+    original.save_part(&copy).unwrap();
+    drop(original);
+
+    let bytes = fs::read(&copy).unwrap();
+    let mut reopened = QcApp::new(None);
+    reopened.set_recent_path(fixture.0.join("reopened-recent.json"));
+    reopened.load_part(&copy).unwrap();
+    let part_before = reopened.part().unwrap().to_value().unwrap();
+    let volume_before = reopened.volume().unwrap();
+    assert!(!reopened.has_unsaved_changes());
+    let err = reopened
+        .set_parameter("drift", "1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("saved relation #11"), "{err}");
+    assert_eq!(reopened.part().unwrap().to_value().unwrap(), part_before);
+    assert_eq!(reopened.volume().unwrap(), volume_before);
+    assert!(!reopened.has_unsaved_changes());
+    assert_eq!(fs::read(&copy).unwrap(), bytes);
+    reopened.set_parameter("thick", "7").unwrap();
+    assert!(reopened.has_unsaved_changes());
+    assert!((reopened.volume().unwrap() - volume_before * 7. / 6.5).abs() < 1e-6);
+    reopened.save_part(&copy).unwrap();
+    let revised: Value = serde_json::from_slice(&fs::read(&copy).unwrap()).unwrap();
+    assert_eq!(revised["root"], 7);
+    assert_eq!(revised["next_component_id"], 19);
+    assert_eq!(revised["next_instance_id"], 11);
+    let part_after = revised.pointer(RELATION_PART).unwrap();
+    assert_eq!(
+        part_after["features"][0]["profile"],
+        part_before["features"][0]["profile"]
+    );
+    assert_eq!(part_after["parameters"]["drift"], 0.0);
+    assert_eq!(part_after["parameters"]["thick"], 7.0);
+}
