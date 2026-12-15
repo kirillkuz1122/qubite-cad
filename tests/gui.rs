@@ -763,7 +763,7 @@ fn sketch_plate_with_two_holes_matches_volume() {
             mode,
             ..
         } => {
-            assert!(matches!(profile, Profile::Plate { holes, .. } if holes.len() == 2));
+            assert!(matches!(profile, Profile::SketchV1 { sketch } if sketch.holes.len() == 2));
             assert!((height - 5.0).abs() < 1e-9, "{height}");
             assert_eq!(*at, [0.0, 0.0, 0.0]);
             assert_eq!(*mode, Mode::Add);
@@ -903,6 +903,20 @@ fn sketch_arc_joins_line_into_closed_profile() {
         }
         other => panic!("ожидался Polygon, получено {other:?}"),
     }
+}
+
+#[test]
+fn sketch_arc_picking_uses_the_circle_not_the_segment_approximation() {
+    let mut editor = SketchEditor::new();
+    let radius = 100.0;
+    let x = 995_000.0;
+    editor
+        .add_arc([x + radius, 0.0], [x, radius], [x - radius, 0.0])
+        .unwrap();
+    let angle = std::f64::consts::PI / 24.0;
+    let radius_point = [x + radius * angle.cos(), radius * angle.sin()];
+    assert_eq!(editor.pick(radius_point, 80.0), Some(0));
+    assert_eq!(editor.pick([radius_point[0], -radius_point[1]], 80.0), None);
 }
 
 #[test]

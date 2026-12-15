@@ -82,7 +82,7 @@ impl StudioOperation {
             Self::Cone => "Радиус основания, высота и положение. Направление +Z.",
             Self::Extrude => "Замкнутый контур, плоскость и расстояние. E в эскизе.",
             Self::Revolve => {
-                "Линейный замкнутый контур в координатах радиус–высота, вращение вокруг Z. X эскиза не должен быть меньше нуля."
+                "Замкнутый контур XY в координатах радиус–высота, X ≥ 0. Вокруг Z. Дуги при вращении заменяются отрезками."
             }
             Self::Hole => "Отверстие вдоль −Z. Пустая глубина означает насквозь.",
             Self::Fillet => "Один радиус для всех рёбер тела в этой версии.",
@@ -116,6 +116,7 @@ impl StudioOperation {
 /// A draft is independent of the selected history step and does not change it.
 pub(super) struct OperationDraft {
     pub(super) operation: StudioOperation,
+    approximate_revolve: bool,
     base: Feature,
     editor: FeatureEditor,
     origin: u64,
@@ -133,6 +134,18 @@ struct OperationPreview {
 }
 
 impl OperationDraft {
+    pub(super) fn requires_explicit_apply(&self) -> bool {
+        self.approximate_revolve
+    }
+
+    fn result_label(&self) -> &'static str {
+        if self.approximate_revolve {
+            "Вращение (прибл.)"
+        } else {
+            self.operation.label()
+        }
+    }
+
     pub(super) fn preview_mesh(&self) -> Option<&MeshData> {
         self.preview.as_ref().map(|p| &p.mesh)
     }
@@ -254,32 +267,18 @@ impl QcApp {
                 let session = self.sketch.as_ref().ok_or_else(|| {
                     CadError::InvalidParameter("Сначала создайте замкнутый контур в эскизе.".into())
                 })?;
-                let profile = session
-                    .editor
-                    .build_profile()
-                    .map_err(CadError::InvalidParameter)?
-                    .profile;
-                let origin = if matches!(profile, Profile::Circle { .. }) {
-                    session
-                        .editor
-                        .entities
-                        .iter()
-                        .find_map(|entity| {
-                            if let SketchEntity::Circle { center, .. } = entity {
-                                Some([center[0], center[1], 0.0])
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or([0.0; 3])
-                } else {
-                    [0.0; 3]
-                };
                 if operation == StudioOperation::Revolve {
-                    if !matches!(&profile, Profile::Polygon { points } if points.iter().all(|p| p[0] >= 0.0))
+                    let profile = session
+                        .editor
+                        .build_profile()
+                        .map_err(CadError::InvalidParameter)?
+                        .profile;
+                    if session.plane != SketchPlanePreset::Xy
+                        || !session.editor.pending.is_empty()
+                        || !matches!(&profile, Profile::Polygon { points } if points.iter().all(|p| p[0] >= 0.0))
                     {
                         return Err(CadError::InvalidParameter(
-                            "Вращение требует один линейный замкнутый контур с X ≥ 0 (X — радиус, Y — высота).".into(),
+                            "Для вращения нужен замкнутый контур без отверстий в XY при X ≥ 0 (X — радиус, Y — высота). Для точных дуг выберите выдавливание.".into(),
                         ));
                     }
                     FeatureKind::Revolve {
@@ -290,11 +289,13 @@ impl QcApp {
                     }
                 } else {
                     FeatureKind::Extrude {
-                        profile,
+                        profile: session
+                            .exact_profile()
+                            .map_err(CadError::InvalidParameter)?,
                         height: session.editor.height,
                         symmetric: false,
                         on_plane: None,
-                        at: origin,
+                        at: [0.0; 3],
                         mode: session.editor.mode,
                     }
                 }
@@ -319,16 +320,30 @@ impl QcApp {
             Ok(kind) => Feature::with_kind(kind, 1),
             Err(err) => {
                 if let Some(session) = self.sketch.as_mut() {
-                    session.message = Some(err.to_string());
+                    let message = err.to_string();
+                    session.message = Some(message.clone());
+                    session.blocked_preview = Some(message);
                 }
                 self.status = Status::Error(err.to_string());
                 return;
             }
         };
+        if operation.needs_profile() {
+            self.studio.next_sketch_operation = operation;
+        }
+        let approximate_revolve = operation == StudioOperation::Revolve
+            && self.sketch.as_ref().is_some_and(|session| {
+                session
+                    .editor
+                    .entities
+                    .iter()
+                    .any(|entity| matches!(entity, SketchEntity::Arc { .. }))
+            });
         let mut editor = FeatureEditor::new();
         editor.select(Some(0), Some(&base), None);
         self.operation = Some(OperationDraft {
             operation,
+            approximate_revolve,
             base,
             editor,
             origin: self.change_seq,
@@ -368,7 +383,7 @@ impl QcApp {
         let index = part.position_of(id).ok_or_else(|| {
             CadError::InvalidParameter("Новая операция не найдена в истории.".into())
         })?;
-        part.features[index].name = Some(draft.operation.label().to_string());
+        part.features[index].name = Some(draft.result_label().to_string());
         if let Some(source) = source {
             part.set_feature_expression_source(id, source);
         }
@@ -435,7 +450,7 @@ impl QcApp {
             self.operation = Some(draft);
             return;
         };
-        let snapshot = self.snapshot(draft.operation.label());
+        let snapshot = self.snapshot(draft.result_label());
         self.part = Some(preview.part);
         self.apply_report_parts(preview.report, Some((preview.stats, preview.mesh)));
         if let Some(snapshot) = snapshot {
@@ -473,8 +488,14 @@ impl QcApp {
             return PanelAction::None;
         };
         super::workbench::eyebrow(ui, "АКТИВНАЯ КОМАНДА", colors);
-        ui.heading(draft.operation.label());
+        ui.heading(draft.result_label());
         ui.label(draft.operation.description());
+        if draft.approximate_revolve {
+            ui.colored_label(colors.primary, "Приближённое вращение");
+            ui.weak(format!(
+                "Каждая дуга заменяется {ARC_SEGMENTS} отрезками. Выдавливание сохраняет точные дуги."
+            ));
+        }
         ui.add_space(6.0);
         ui.separator();
 
@@ -500,7 +521,7 @@ impl QcApp {
                 format!("Предпросмотр: {:.2} мм³", preview.stats.volume),
             );
         } else {
-            ui.weak("Поля изменены. Пересчитайте предпросмотр или нажмите «Применить».");
+            ui.weak("Поля изменены. Пересчитайте предпросмотр или примените операцию.");
         }
         ui.add_space(5.0);
         let mut action = PanelAction::None;
@@ -511,7 +532,12 @@ impl QcApp {
             if ui.button("Отмена").clicked() {
                 action = PanelAction::CancelOperation;
             }
-            if super::workbench::accent_button(ui, "Применить", colors).clicked() {
+            let apply = if draft.approximate_revolve {
+                "Применить приближённо"
+            } else {
+                "Применить"
+            };
+            if super::workbench::accent_button(ui, apply, colors).clicked() {
                 action = PanelAction::ApplyOperation;
             }
         });
