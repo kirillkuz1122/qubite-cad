@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use qubite_cad::command_catalog::{RESOURCE_URI, catalog};
 use serde_json::{Value, json};
 
 use super::model::{DocStore, E_INTERNAL, ToolError};
@@ -220,7 +221,17 @@ fn handle_request(server: &mut Server, request: &Value) -> Option<Value> {
         "initialize" => Some(success(id, initialize_result())),
         "ping" => Some(success(id, json!({}))),
         "tools/list" => Some(success(id, json!({ "tools": tools::list_tools() }))),
-        "resources/list" => Some(success(id, json!({ "resources": [] }))),
+        "resources/list" => Some(success(
+            id,
+            json!({ "resources": [{
+            "uri": RESOURCE_URI,
+            "name": "qubite-cad-command-catalog",
+            "title": "Каталог команд Qubite CAD",
+            "description": "Стабильные ID моделирования, аргументы и привязки к существующим инструментам.",
+            "mimeType": "application/json",
+        }] }),
+        )),
+        "resources/read" => Some(read_catalog_resource(id, &params)),
         "resources/templates/list" => Some(success(id, json!({ "resourceTemplates": [] }))),
         "prompts/list" => Some(success(id, json!({ "prompts": [] }))),
         "tools/call" => Some(handle_tools_call(server, id, &params)),
@@ -229,6 +240,25 @@ fn handle_request(server: &mut Server, request: &Value) -> Option<Value> {
             METHOD_NOT_FOUND,
             format!("метод «{other}» не поддерживается"),
         )),
+    }
+}
+
+fn read_catalog_resource(id: Value, params: &Value) -> Value {
+    // Match a single static resource, never dereference a client-supplied URI.
+    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+        return error(id, INVALID_PARAMS, "params.uri: ожидается строка");
+    };
+    if uri != RESOURCE_URI {
+        return error(id, -32002, "ресурс не найден");
+    }
+    match serde_json::to_string(&catalog(None)) {
+        Ok(text) => success(
+            id,
+            json!({ "contents": [{
+            "uri": RESOURCE_URI, "mimeType": "application/json", "text": text,
+        }] }),
+        ),
+        Err(_) => error(id, -32603, "не удалось сериализовать каталог"),
     }
 }
 
@@ -249,7 +279,7 @@ fn initialize_result() -> Value {
                          добавляйте и правьте фичи (add_feature, update_feature, delete_feature, \
                          reorder_feature, freeze_feature), проверяйте геометрию (evaluate, \
                          measure, validate), смотрите превью (render_snapshot) и \
-                         экспортируйте STEP/STL/3MF.",
+                         экспортируйте STEP/STL/3MF. Каталог ID: qubite://cad/command-catalog.",
     })
 }
 

@@ -5,6 +5,8 @@
 
 Полный дизайн и дорожная карта — [docs/ideas/mcp-server.md](ideas/mcp-server.md).
 
+Структурированный каталог существующих команд: [COMMAND-CATALOG.md](COMMAND-CATALOG.md).
+
 ## Быстрый старт
 
 ```bash
