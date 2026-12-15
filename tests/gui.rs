@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime};
 use qubite_cad::gui::{
     AUTOSAVE_INTERVAL_SECS, EXAMPLE_PARTS, PALETTE_COMMANDS, PaletteCommand, QcApp, Shortcut,
     SketchEditor, SketchEntity, SketchTool, SnapKind, Status, UNDO_LIMIT, ViewPreset,
-    autosave_cache_dir, autosave_path_for, bolt_hole_feature, load_autosave, needs_autosave,
-    palette_filter, resolve_shortcut, should_restore, write_autosave,
+    autosave_cache_dir, autosave_path_for, bolt_hole_feature, clip_triangles_by_z,
+    default_section_z, load_autosave, needs_autosave, palette_filter, resolve_shortcut,
+    should_restore, write_autosave,
 };
 use qubite_cad::part::{FeatureKind, Mode, Part, Profile};
 
@@ -1090,4 +1091,160 @@ fn autosave_roundtrip_and_restore_scenario() {
         "после сохранения autosave должен удалиться"
     );
     assert!(!should_restore(&part_path, &autosave_path, now));
+}
+
+// ==================== Разрез вьюпорта по Z ====================
+
+/// Площадь треугольника по векторному произведению рёбер.
+fn triangle_area(triangle: [[f32; 3]; 3]) -> f32 {
+    let [a, b, c] = triangle;
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let cross = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ];
+    0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+}
+
+#[test]
+fn clip_triangles_keeps_triangle_below_plane() {
+    let triangle = [[0.0, 0.0, 0.0], [2.0, 0.0, 1.0], [0.0, 2.0, 2.0]];
+    let clipped = clip_triangles_by_z(&[triangle], 2.5);
+    assert_eq!(clipped.len(), 1, "нижний треугольник должен остаться");
+    assert_eq!(clipped[0], triangle, "вершины ниже плоскости не меняются");
+    assert_eq!(clipped[0].len(), 3);
+}
+
+#[test]
+fn clip_triangles_drops_triangles_above_plane() {
+    let triangle = [[0.0, 0.0, 3.0], [2.0, 0.0, 4.0], [0.0, 2.0, 5.0]];
+    assert!(
+        clip_triangles_by_z(&[triangle], 2.0).is_empty(),
+        "треугольник выше плоскости должен исчезнуть"
+    );
+    // Треугольник целиком на плоскости (z == clip) остаётся на границе.
+    let flat = [[0.0, 0.0, 2.0], [2.0, 0.0, 2.0], [0.0, 2.0, 2.0]];
+    assert_eq!(clip_triangles_by_z(&[flat], 2.0).len(), 1);
+}
+
+#[test]
+fn clip_triangles_interpolates_crossing_triangle() {
+    let triangle = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 2.0]];
+    let clipped = clip_triangles_by_z(&[triangle], 1.0);
+    assert_eq!(clipped.len(), 2, "разрезанный пополам треугольник даёт два");
+    let mut area = 0.0;
+    for clipped_triangle in &clipped {
+        for vertex in clipped_triangle {
+            assert!(
+                vertex[2] <= 1.0 + 1e-6,
+                "вершина выше плоскости разреза: {vertex:?}"
+            );
+        }
+        area += triangle_area(*clipped_triangle);
+    }
+    let vertex_count: usize = clipped.iter().map(|triangle| triangle.len()).sum();
+    assert_eq!(vertex_count, 6, "два треугольника по три вершины");
+    // Исходная площадь 2√2, после среза на z=1 — 1.5√2.
+    assert!(
+        (area - 1.5 * 2.0_f32.sqrt()).abs() < 1e-4,
+        "площадь среза {area}"
+    );
+}
+
+#[test]
+fn clip_triangles_handles_empty_and_boundary_cases() {
+    assert!(clip_triangles_by_z(&[], 0.0).is_empty());
+
+    // Одна вершина на плоскости, две ниже — треугольник остаётся целиком.
+    let touching_below = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    assert_eq!(clip_triangles_by_z(&[touching_below], 1.0).len(), 1);
+
+    // Две вершины на плоскости, третья выше — от треугольника остаётся ребро.
+    let touching_above = [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 2.0]];
+    assert!(clip_triangles_by_z(&[touching_above], 1.0).is_empty());
+
+    // Неконечная плоскость не обрезает треугольники.
+    assert_eq!(clip_triangles_by_z(&[touching_above], f32::NAN).len(), 1);
+}
+
+#[test]
+fn default_section_z_is_middle_of_bbox() {
+    let bbox = ([-1.0, -2.0, -3.0], [5.0, 6.0, 9.0]);
+    assert!((default_section_z(bbox) - 3.0).abs() < 1e-6);
+    // Перепутанные min/max дают ту же середину.
+    let swapped = ([5.0, 6.0, 9.0], [-1.0, -2.0, -3.0]);
+    assert!((default_section_z(swapped) - 3.0).abs() < 1e-6);
+    // Неконечный габарит — безопасный ноль.
+    let broken = ([0.0, 0.0, f32::NAN], [0.0, 0.0, f32::INFINITY]);
+    assert_eq!(default_section_z(broken), 0.0);
+}
+
+#[test]
+fn section_clips_displayed_mesh_and_ui_pass_survives() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON)
+        .expect("куб должен загружаться");
+    let full = app.mesh().expect("сетка куба").clone();
+    let min_z = full
+        .positions
+        .iter()
+        .map(|position| position[2])
+        .fold(f32::INFINITY, f32::min);
+    let max_z = full
+        .positions
+        .iter()
+        .map(|position| position[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(min_z < max_z, "куб должен иметь толщину по Z");
+
+    app.set_section_enabled(true);
+    assert!(app.section_enabled());
+    let mid_z = default_section_z(([-1.0, -1.0, min_z], [1.0, 1.0, max_z]));
+    assert!(
+        (app.section_z() - mid_z).abs() < 1e-4,
+        "при включении z — середина габарита: {} vs {mid_z}",
+        app.section_z()
+    );
+
+    let clipped = app.displayed_mesh().expect("обрезанная сетка");
+    assert!(!clipped.is_empty());
+    assert_eq!(clipped.positions.len(), clipped.normals.len());
+    assert_eq!(clipped.indices.len() % 3, 0);
+    assert!(
+        clipped
+            .positions
+            .iter()
+            .all(|position| position[2] <= app.section_z() + 1e-4),
+        "в обрезанной сетке не должно быть вершин выше плоскости"
+    );
+    assert!(
+        clipped
+            .positions
+            .iter()
+            .any(|position| (position[2] - app.section_z()).abs() <= 1e-4),
+        "на срезе должны появиться вершины с z = section_z"
+    );
+
+    app.set_section_z(min_z - 100.0);
+    assert!(
+        (app.section_z() - min_z).abs() < 1e-4,
+        "z зажимается в габарит детали"
+    );
+    app.set_section_z(max_z);
+    let whole = app.displayed_mesh().expect("сетка на максимуме");
+    assert_eq!(
+        whole.triangle_count(),
+        full.triangle_count(),
+        "на z = max деталь целая"
+    );
+
+    app.set_section_z(mid_z);
+    app.ui_pass();
+
+    app.set_section_enabled(false);
+    assert!(!app.section_enabled());
+    let restored = app.displayed_mesh().expect("полная сетка");
+    assert_eq!(restored.positions.len(), full.positions.len());
 }
