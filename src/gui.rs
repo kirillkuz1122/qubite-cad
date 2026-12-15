@@ -2903,6 +2903,8 @@ impl QcApp {
         if let Err(err) = validate_kind(&feature.kind) {
             return self.fail(err);
         }
+        let id = feature.id;
+        part.clear_feature_expression_source(id);
         let label = format!("изменить {key}");
         self.commit_part(part, &label)
     }
@@ -2930,6 +2932,22 @@ impl QcApp {
             )));
         };
         feature.set_mode(mode);
+        if let Err(err) = validate_kind(&feature.kind) {
+            return self.fail(err);
+        }
+        let report = part.evaluate_report();
+        if report.failed_at == Some(index) {
+            let message = match report.statuses.get(index) {
+                Some(FeatureStatus::Error { message }) => message.clone(),
+                _ => format!(
+                    "режим {} недопустим для фичи {}",
+                    mode_label(mode),
+                    index + 1
+                ),
+            };
+            self.status = Status::Error(message.clone());
+            return Err(CadError::InvalidParameter(message));
+        }
         self.commit_part(part, "изменить режим")
     }
 
@@ -2987,7 +3005,9 @@ impl QcApp {
         if let Err(err) = validate_kind(&edited.kind) {
             return self.fail(err);
         }
+        let id = edited.id;
         part.features[index] = edited;
+        part.clear_feature_expression_source(id);
         self.commit_part(part, "изменить параметры фичи")
     }
 
@@ -2999,6 +3019,35 @@ impl QcApp {
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
             .cloned();
         self.editor.select(selected, feature.as_ref());
+    }
+
+    /// Вставляет фичу в активную часть истории: на позицию маркера `rollback`
+    /// (как [`HistoryCommand::Add`]), сдвигая маркер за новую фичу. Если
+    /// фича не построилась, возвращает текст ошибки, не трогая `self.part`.
+    fn insert_active_feature(
+        part: &mut Part,
+        kind: FeatureKind,
+        name: Option<&str>,
+    ) -> Result<usize, String> {
+        let at = part.rollback.unwrap_or(part.features.len());
+        let change = history::apply(part, HistoryCommand::Add { kind, at })
+            .map_err(|err| err.to_string())?;
+        let index = change
+            .focus_id
+            .and_then(|id| part.position_of(id))
+            .unwrap_or(at);
+        if let Some(name) = name {
+            part.features[index].name = Some(name.to_string());
+        }
+        let report = part.evaluate_report();
+        if report.failed_at == Some(index) {
+            let message = match report.statuses.get(index) {
+                Some(FeatureStatus::Error { message }) => message.clone(),
+                _ => format!("фича {} не построилась", index + 1),
+            };
+            return Err(message);
+        }
+        Ok(index)
     }
 
     /// Добавляет в историю отверстие под стандартный крепёж (JSON-фича из
@@ -3031,25 +3080,18 @@ impl QcApp {
             Ok(value) => value,
             Err(message) => return self.fail(CadError::InvalidParameter(message)),
         };
-        let mut feature: Feature = match serde_json::from_value(value) {
-            Ok(feature) => feature,
+        let kind = match serde_json::from_value::<Feature>(value) {
+            Ok(feature) => feature.kind,
             Err(err) => return self.fail(CadError::Json(err)),
         };
-        let index = part.features.len();
-        let id = part.next_feature_id.max(1);
-        feature.id = id;
-        feature.name = Some(format!("Отверстие {}", bolt.trim()));
-        part.features.push(feature);
-        part.next_feature_id = id.saturating_add(1);
-        let report = part.evaluate_report();
-        if report.failed_at == Some(index) {
-            let message = match report.statuses.get(index) {
-                Some(FeatureStatus::Error { message }) => message.clone(),
-                _ => "отверстие не построилось".to_string(),
-            };
-            self.status = Status::Error(message.clone());
-            return Err(CadError::InvalidParameter(message));
-        }
+        let name = format!("Отверстие {}", bolt.trim());
+        let index = match Self::insert_active_feature(&mut part, kind, Some(&name)) {
+            Ok(index) => index,
+            Err(message) => {
+                self.status = Status::Error(message.clone());
+                return Err(CadError::InvalidParameter(message));
+            }
+        };
         self.commit_part(part, "отверстие под крепёж")?;
         let _ = self.select_feature(Some(index));
         if let Some((name, diameter)) = BOLT_TABLE
@@ -3080,21 +3122,13 @@ impl QcApp {
         if let Err(err) = validate_kind(&kind) {
             return self.fail(err);
         }
-        let index = part.features.len();
-        let id = part.next_feature_id.max(1);
-        let mut feature = Feature::with_kind(kind, id);
-        feature.name = Some(name.to_string());
-        part.features.push(feature);
-        part.next_feature_id = id.saturating_add(1);
-        let report = part.evaluate_report();
-        if report.failed_at == Some(index) {
-            let message = match report.statuses.get(index) {
-                Some(FeatureStatus::Error { message }) => message.clone(),
-                _ => format!("фича {} не построилась", index + 1),
-            };
-            self.status = Status::Error(message.clone());
-            return Err(CadError::InvalidParameter(message));
-        }
+        let index = match Self::insert_active_feature(&mut part, kind, Some(name)) {
+            Ok(index) => index,
+            Err(message) => {
+                self.status = Status::Error(message.clone());
+                return Err(CadError::InvalidParameter(message));
+            }
+        };
         self.commit_part(part, label)?;
         let _ = self.select_feature(Some(index));
         Ok(())
@@ -3460,21 +3494,14 @@ impl QcApp {
 
         if let Some(part) = self.part.clone() {
             let mut candidate = part;
-            let index = candidate.features.len();
-            let id = candidate.next_feature_id.max(1);
-            let mut feature = Feature::with_kind(kind, id);
-            feature.name = Some("Эскиз".to_string());
-            candidate.features.push(feature);
-            candidate.next_feature_id = id.saturating_add(1);
-            let report = candidate.evaluate_report();
-            if report.failed_at == Some(index) {
-                let message = match report.statuses.get(index) {
-                    Some(FeatureStatus::Error { message }) => message.clone(),
-                    _ => format!("фича {} не построилась", index + 1),
-                };
-                self.status = Status::Error(format!("Эскиз: {message}"));
-                return Err(CadError::InvalidParameter(message));
-            }
+            let index = match Self::insert_active_feature(&mut candidate, kind, Some("Эскиз"))
+            {
+                Ok(index) => index,
+                Err(message) => {
+                    self.status = Status::Error(format!("Эскиз: {message}"));
+                    return Err(CadError::InvalidParameter(message));
+                }
+            };
             self.commit_part(candidate, "эскиз: выдавливание")?;
             self.sketch = None;
             let _ = self.select_feature(Some(index));
