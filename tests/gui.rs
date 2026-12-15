@@ -4,6 +4,7 @@
 //! логика приложения — создание, загрузка детали, ошибки разбора и экспорт.
 #![cfg(feature = "gui")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -2371,4 +2372,231 @@ fn app_plate_missing_file_and_empty_export_are_errors() {
     assert!(!out.exists(), "файл не должен создаваться");
     let message = app.plate_message().expect("сообщение об ошибке");
     assert!(message.starts_with("Ошибка"), "{message}");
+}
+
+/// Каталог встроенных шаблонов в исходниках крейта.
+fn template_catalog_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/templates")
+}
+
+/// Приложение с каталогом шаблонов и отдельным каталогом раскрытия.
+fn app_with_templates(name: &str) -> (QcApp, PathBuf) {
+    let out = scratch_dir(name);
+    let mut app = QcApp::new(None);
+    app.set_templates_directory(template_catalog_dir());
+    app.set_template_output_dir(out.clone());
+    (app, out)
+}
+
+#[test]
+fn gui_templates_list_shows_builtin_templates() {
+    let (mut app, _out) = app_with_templates("templates-list");
+    let cards = app.templates_list().expect("каталог шаблонов");
+    assert!(!cards.is_empty());
+    let names: Vec<&str> = cards.iter().map(|card| card.name.as_str()).collect();
+    assert!(names.contains(&"enclosure"), "{names:?}");
+    assert!(names.contains(&"gridfinity-box"), "{names:?}");
+
+    let enclosure = cards
+        .iter()
+        .find(|card| card.name == "enclosure")
+        .expect("карточка enclosure");
+    assert!(enclosure.title.contains("Корпус"), "{}", enclosure.title);
+    assert!(!enclosure.description.is_empty());
+    assert_eq!(enclosure.parts, vec!["body.json", "lid.json"]);
+    let length = enclosure
+        .params
+        .iter()
+        .find(|param| param.name == "length")
+        .expect("параметр length");
+    assert_eq!(length.default, 100.0);
+    assert_eq!(length.min, Some(60.0));
+    assert_eq!(length.max, Some(220.0));
+    assert!(!length.label.is_empty());
+
+    let grid = cards
+        .iter()
+        .find(|card| card.name == "gridfinity-box")
+        .expect("карточка gridfinity-box");
+    assert_eq!(grid.parts, vec!["box.json"]);
+    assert!(
+        grid.variants
+            .iter()
+            .any(|variant| variant.name == "variant"
+                && variant.options.contains(&"plain".to_string())),
+        "{:?}",
+        grid.variants
+    );
+}
+
+#[test]
+fn gui_template_create_enclosure_writes_two_parts_and_opens_body() {
+    let (mut app, _out) = app_with_templates("templates-enclosure");
+    let paths = app
+        .template_create("enclosure", &BTreeMap::new())
+        .expect("создать enclosure");
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.iter().all(|path| path.is_file()), "{paths:?}");
+    let names: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .expect("имя файла")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["body.json", "lid.json"]);
+    let manifest = paths[0]
+        .parent()
+        .expect("каталог раскрытия")
+        .join("manifest.json");
+    assert!(manifest.is_file(), "{}", manifest.display());
+
+    let part = app.part().expect("body открыт как текущая деталь");
+    assert_eq!(part.name, "enclosure_body");
+    let volume = app.volume().expect("объём body");
+    assert!(volume > 30_000.0 && volume < 45_000.0, "{volume}");
+}
+
+#[test]
+fn gui_template_create_changed_length_changes_volume_and_manifest() {
+    let (mut app, _out) = app_with_templates("templates-length");
+    app.template_create("enclosure", &BTreeMap::new())
+        .expect("default");
+    let default_volume = app.volume().expect("объём default");
+
+    let mut params = BTreeMap::new();
+    params.insert("length".to_string(), 120.0);
+    let paths = app
+        .template_create("enclosure", &params)
+        .expect("length=120");
+    let changed_volume = app.volume().expect("объём length=120");
+    assert!(
+        (changed_volume - default_volume).abs() > 1_000.0,
+        "default {default_volume}, length=120 {changed_volume}"
+    );
+    assert!(
+        changed_volume > default_volume,
+        "длиннее корпус — больше объём"
+    );
+    let manifest_path = paths[0]
+        .parent()
+        .expect("каталог раскрытия")
+        .join("manifest.json");
+    let text = std::fs::read_to_string(&manifest_path).expect("manifest.json");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("JSON манифеста");
+    assert_eq!(value["params"]["length"], serde_json::json!(120.0));
+    assert_eq!(app.part().expect("body открыт").name, "enclosure_body");
+}
+
+#[test]
+fn gui_template_plate_add_enclosure_adds_two_parts_to_plate() {
+    let (mut app, _out) = app_with_templates("templates-plate");
+    app.plate_set_bed((250.0, 210.0));
+    let paths = app
+        .template_plate_add("enclosure", &BTreeMap::new())
+        .expect("на плиту");
+    assert_eq!(paths.len(), 2);
+    assert_eq!(app.plate_len(), 2);
+    assert!(app.part().is_none(), "текущая деталь не меняется");
+    let names: Vec<&str> = app
+        .plate_items()
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["enclosure_body", "enclosure_lid"]);
+    for item in app.plate_items() {
+        assert!(item.placement.is_some(), "деталь разложена: {}", item.name);
+    }
+    let bounds = app.plate_bounds().expect("габарит плиты");
+    assert!(
+        bounds.1[0] <= 250.0 + 1e-6 && bounds.1[1] <= 210.0 + 1e-6,
+        "{bounds:?}"
+    );
+    assert!(app.plate_mesh().is_some());
+}
+
+#[test]
+fn gui_template_create_gridfinity_opens_box_and_plain_variant_differs() {
+    let (mut app, _out) = app_with_templates("templates-gridfinity");
+    let paths = app
+        .template_create("gridfinity-box", &BTreeMap::new())
+        .expect("gridfinity");
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        paths[0].file_name().expect("имя файла"),
+        std::ffi::OsStr::new("box.json")
+    );
+    assert_eq!(app.part().expect("box открыт").name, "gridfinity_box");
+    let magnet_volume = app.volume().expect("объём magnet");
+
+    let mut variants = BTreeMap::new();
+    variants.insert("variant".to_string(), "plain".to_string());
+    app.template_create_with("gridfinity-box", &BTreeMap::new(), &variants)
+        .expect("variant=plain");
+    let plain_volume = app.volume().expect("объём plain");
+    assert!(
+        (plain_volume - magnet_volume).abs() > 100.0,
+        "magnet {magnet_volume}, plain {plain_volume}"
+    );
+}
+
+#[test]
+fn gui_template_errors_keep_part_and_plate_unchanged() {
+    let (mut app, out) = app_with_templates("templates-errors");
+    app.load_part_str(CUBE_JSON).expect("куб");
+    let before_volume = app.volume().expect("объём куба");
+    let before_name = app.part().expect("куб").name.clone();
+
+    let err = app
+        .template_create("no-such-template", &BTreeMap::new())
+        .expect_err("неизвестный шаблон");
+    assert!(err.contains("не найден"), "{err}");
+
+    let mut bad_param = BTreeMap::new();
+    bad_param.insert("unknown_param".to_string(), 1.0);
+    let err = app
+        .template_create("enclosure", &bad_param)
+        .expect_err("неизвестный параметр");
+    assert!(err.contains("unknown_param"), "{err}");
+
+    let mut out_of_range = BTreeMap::new();
+    out_of_range.insert("length".to_string(), 10.0);
+    let err = app
+        .template_create("enclosure", &out_of_range)
+        .expect_err("параметр вне диапазона");
+    assert!(err.contains("length"), "{err}");
+
+    let err = app
+        .template_plate_add("no-such-template", &BTreeMap::new())
+        .expect_err("неизвестный шаблон на плиту");
+    assert!(err.contains("не найден"), "{err}");
+
+    assert_eq!(
+        app.part().map(|part| part.name.as_str()),
+        Some(before_name.as_str())
+    );
+    let after_volume = app.volume().expect("объём куба после ошибок");
+    assert!((after_volume - before_volume).abs() < 1e-6);
+    assert_eq!(app.plate_len(), 0);
+
+    app.set_templates_directory(out.join("no-such-catalog"));
+    let err = app.templates_list().expect_err("нет каталога шаблонов");
+    assert!(!err.is_empty());
+}
+
+#[test]
+fn gui_templates_dialog_ui_pass_does_not_panic() {
+    let (mut app, _out) = app_with_templates("templates-ui");
+    app.open_templates_dialog();
+    app.ui_pass();
+    let cards = app.templates_list().expect("карточки после UI-прохода");
+    assert!(cards.iter().any(|card| card.name == "enclosure"));
+
+    app.template_create("gridfinity-box", &BTreeMap::new())
+        .expect("создать бокс");
+    app.open_templates_dialog();
+    app.ui_pass();
+    assert_eq!(app.part().expect("бокс открыт").name, "gridfinity_box");
 }

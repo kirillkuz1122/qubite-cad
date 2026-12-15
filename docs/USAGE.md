@@ -97,6 +97,24 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 `plate_items`, `plate_bounds`, `plate_mesh`; чистая функция раскладки —
 `qubite_cad::pack::pack_plate(&[PackItem], (X, Y), gap)` (доступна без фичи `gui`).
 
+### 1.7 Шаблоны печати в GUI
+
+«Файл → Шаблоны…» (или кнопка «Шаблоны… (печать)» на стартовом экране) открывает окно
+«Шаблоны печати» с карточками из каталога `examples/templates` (тот же каталог, что у
+`qc template`): название, тип, описание частей и миниатюра-заглушка (контур детали/крышки;
+полноценный 3D-рендер на карточке не выполняется). В карточке — числовые параметры с
+дефолтами и диапазонами из `template.json` (поля ввода) и переключатели вариантов.
+**Создать** раскрывает шаблон в отдельный временный каталог (`<tmp>/qubite-cad-templates/
+<шаблон>-…`, там же `manifest.json`) и открывает первую часть (`body`/`box`) как текущую
+деталь. **На плиту** раскрывает шаблон и добавляет все его части на плиту с автораскладкой
+(для `enclosure` — корпус и крышку), не меняя текущую деталь. Ошибки (неизвестный шаблон или
+параметр, значение вне диапазона) показываются в окне, деталь и плита при этом не меняются.
+
+Публичные методы для тестов и автоматизации: `QcApp::templates_list`, `template_create`,
+`template_create_with`, `template_plate_add`, `template_plate_add_with`,
+`set_templates_directory`, `set_template_output_dir`, `open_templates_dialog`; карточка —
+`TemplateCard` (`TemplateParamField`, `TemplateVariantField`).
+
 ---
 
 ## 2. Команды `qc`
