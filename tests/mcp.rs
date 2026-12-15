@@ -2573,3 +2573,53 @@ fn mcp_apply_edits_supports_all_operations() {
     client.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn save_preserves_distinction_between_prefix_and_active_geometry() {
+    let dir = scratch_dir("prefix-save");
+    let mut client = Client::spawn(&dir);
+    let doc = client.call("new_part", json!({"name":"prefixed"}));
+    let id = structured(&doc)["part_id"].as_str().unwrap();
+    let box_result = client.call(
+        "add_feature",
+        json!({
+            "part_id":id, "feature":{"type":"box","mode":"add","size":[10,10,10]}
+        }),
+    );
+    assert_eq!(box_result["isError"], false, "{box_result}");
+    let cut = client.call(
+        "add_feature",
+        json!({
+            "part_id":id,
+            "feature":{"type":"cylinder","mode":"cut","radius":2,"height":20,"at":[0,0,-10]}
+        }),
+    );
+    assert_eq!(cut["isError"], false, "{cut}");
+    let prefix = client.call("evaluate", json!({"part_id":id,"through":0}));
+    let prefix = structured(&prefix)["geometry"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+    assert!((prefix - 1000.0).abs() <= 1e-8);
+    let saved = client.call("save_part", json!({"part_id":id,"path":"prefixed.json"}));
+    assert_eq!(saved["isError"], false, "{saved}");
+    let info = client.call("info", json!({"part_id":id}));
+    assert_eq!(structured(&info)["evaluated"], false, "{info}");
+    assert!(structured(&info).get("geometry").is_none());
+    let full = client.call("evaluate", json!({"part_id":id}));
+    let full = structured(&full);
+    assert_eq!(full["active_features"], 2);
+    assert_eq!(full["cached"], false);
+    let volume = full["geometry"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - (1000.0 - 40.0 * std::f64::consts::PI)).abs() <= 1e-5);
+    let saved = client.call("save_part", json!({"part_id":id}));
+    assert_eq!(saved["isError"], false, "{saved}");
+    let info = client.call("info", json!({"part_id":id}));
+    assert_eq!(structured(&info)["evaluated"], true, "{info}");
+    assert_eq!(
+        structured(&info)["geometry"]["volume_mm3"],
+        full["geometry"]["volume_mm3"]
+    );
+    let hit = client.call("evaluate", json!({"part_id":id}));
+    assert_eq!(structured(&hit)["cached"], true, "{hit}");
+    client.shutdown();
+}

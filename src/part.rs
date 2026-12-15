@@ -738,7 +738,7 @@ pub enum FeatureKind {
     ///
     /// `path` — путь к STEP-файлу относительно каталога `part.json` (для
     /// `Part::from_json` без файла — относительно текущего каталога).
-    /// Тело читается `Solid::read_step`; несколько тел объединяются булевым
+    /// Тело читается `crate::io::read_step`; несколько тел объединяются булевым
     /// объединением. `scale` масштабирует тело относительно начала координат
     /// (по умолчанию 1), затем тело сдвигается на `at`.
     Step {
@@ -1628,9 +1628,9 @@ impl Part {
 
     /// Пересчитывает относительные пути STEP под новый каталог `part.json`.
     ///
-    /// Используется при сохранении детали в другой каталог: путь в фиче
-    /// остаётся относительным, но указывает на тот же файл. Абсолютные пути
-    /// не меняются.
+    /// Используется при сохранении в другой каталог. Относительные пути
+    /// сохраняют источник и остаются относительными, если у каталогов общий
+    /// корень. Абсолютные пути не меняются. Выражения фич сохраняются.
     pub fn rebase_step_paths(&mut self, new_base_dir: &Path) {
         let new_base = absolute_dir(new_base_dir);
         let old_base = self
@@ -1639,15 +1639,30 @@ impl Part {
             .map(absolute_dir)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        for feature in &mut self.features {
-            if let FeatureKind::Step { path, .. } = &mut feature.kind {
+        if new_base != old_base && self.features.iter().any(|feature| {
+            matches!(&feature.kind, FeatureKind::Step { path, .. } if Path::new(path).is_relative())
+        }) {
+            let from = directory_anchor(&new_base);
+            let source = directory_anchor(&old_base);
+            let prefix = relative_path(&from, &source);
+            for feature in &mut self.features {
+                let FeatureKind::Step { path, .. } = &mut feature.kind else {
+                    continue;
+                };
                 let current = Path::new(path.as_str());
                 if current.is_absolute() {
                     continue;
                 }
-                let target = old_base.join(current);
-                if let Some(relative) = relative_path(&new_base, &target) {
-                    *path = relative.to_string_lossy().into_owned();
+                // Не схлопываем `link/../asset.step`: link может вести
+                // в другой каталог, и тогда `..` относится к его цели.
+                let rebased = prefix.as_ref().unwrap_or(&source).join(current);
+                *path = rebased.to_string_lossy().into_owned();
+                // При изменении параметров состояние заново читается из
+                // объекта с выражениями, включая литеральное поле path.
+                if let Some(source) = self.expression_sources.get_mut(&feature.id)
+                    && let Some(obj) = source.as_object_mut()
+                {
+                    obj.insert("path".into(), Value::String(path.clone()));
                 }
             }
         }
@@ -4398,7 +4413,19 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Относительный путь от каталога `from` к пути `to` (лексически).
+/// Раскрывает существующие симлинки каталогов, не требуя, чтобы папка
+/// назначения уже существовала. Импортируемый файл не открывается.
+fn directory_anchor(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let canonical = std::fs::canonicalize(ancestor).ok()?;
+            let suffix = path.strip_prefix(ancestor).ok()?;
+            Some(canonical.join(suffix))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Относительный путь между каталогами (после раскрытия симлинков).
 fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     let from = normalize_lexical(from);
     let to = normalize_lexical(to);
@@ -4409,7 +4436,13 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
         .zip(&to_parts)
         .take_while(|(left, right)| left == right)
         .count();
-    if common == 0 && from.is_absolute() != to.is_absolute() {
+    if from.is_absolute() != to.is_absolute()
+        || (common == 0
+            && matches!(
+                from_parts.first().or(to_parts.first()),
+                Some(std::path::Component::Prefix(_))
+            ))
+    {
         return None;
     }
     let mut relative = PathBuf::new();
@@ -4473,7 +4506,7 @@ fn build_step(
             ))
         }
     })?;
-    let solids = Solid::read_step(&mut file, cadrum::Step::default()).map_err(|err| {
+    let solids = crate::io::read_step(&mut file).map_err(|err| {
         CadError::StepImport(format!(
             "не удалось разобрать STEP {}: {err}",
             resolved.display()

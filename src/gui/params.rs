@@ -9,6 +9,7 @@ pub(crate) enum Dialog {
     None,
     Open,
     SaveAs,
+    OverwriteSaveAs,
     ExportStep,
     ExportStl,
     Export3mf,
@@ -40,7 +41,9 @@ pub(crate) enum ParamsPending {
 pub(crate) enum PanelAction {
     None,
     Load,
-    Save,
+    SubmitSaveAs,
+    ConfirmOverwriteSaveAs,
+    SaveDefault,
     Reload,
     ResetCamera,
     Apply,
@@ -52,7 +55,16 @@ pub(crate) enum PanelAction {
     Undo,
     Redo,
     DeleteSelected,
-    NewPart,
+    RequestDeleteSelected,
+    NewEmpty,
+    OpenPalette,
+    BeginOperation(StudioOperation),
+    PreviewOperation,
+    ApplyOperation,
+    CancelOperation,
+    ShowMeasure,
+    ToggleSection,
+    SetSketchTool(SketchTool),
     OpenDialog,
     SaveAsDialog,
     ExportStepDialog,
@@ -79,10 +91,6 @@ pub(crate) enum PanelAction {
     ImportStepDialog,
     /// Импортировать STEP из указанного пути.
     ImportStep,
-    /// Добавить фичу скругления всех рёбер.
-    AddFilletAll,
-    /// Добавить фичу фаски всех рёбер.
-    AddChamferAll,
     /// Войти в режим 2D-эскиза.
     StartSketch,
     /// Собрать профиль эскиза и создать фичу Extrude.
@@ -229,7 +237,7 @@ fn source_text(
 /// кадрами; разбор и пересборка происходят по кнопке «Применить». Черновик
 /// синхронизируется с моделью при выборе другой фичи, загрузке, Reload,
 /// успешном применении и сбросе полей.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FeatureEditor {
     /// Индекс выбранной фичи в [`Part::features`].
     pub(crate) selected: Option<usize>,
@@ -1174,102 +1182,140 @@ fn parse_edges(raw: &str) -> Result<EdgeSelector, CadError> {
 /// Строка редактора «подпись — текстовое поле» (число или выражение).
 fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(120.0))
-        .on_hover_text("Число или выражение (например, width/2)");
+    ui.add(
+        egui::TextEdit::singleline(value).desired_width(ui.available_width().clamp(62.0, 115.0)),
+    )
+    .on_hover_text("Число или выражение (например, width/2)");
     ui.end_row();
 }
 
-/// Редактор параметров выбранной фичи. Возвращает действие «Применить»/
-/// «Сбросить поля» или [`PanelAction::None`].
-///
-/// Набор полей зависит от типа: `Box` — size x/y/z; `Cylinder`/`Cone` —
-/// radius/height; `Sphere` — radius; `Extrude`/`SketchExtrude` — height;
-/// `Revolve` — угол (хранится в `height` черновика); у всех — at x/y/z и режим.
-pub(crate) fn feature_editor_ui(
+fn choice_row(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[&str]) {
+    ui.label(label);
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(value.to_uppercase())
+        .show_ui(ui, |ui| {
+            for &option in options {
+                if ui
+                    .selectable_label(value == option, option.to_uppercase())
+                    .clicked()
+                {
+                    *value = option.to_string();
+                }
+            }
+        });
+    ui.end_row();
+}
+
+fn source_row(ui: &mut egui::Ui, editor: &mut FeatureEditor, sources: Option<&[(usize, String)]>) {
+    if let Some(sources) = sources.filter(|sources| !sources.is_empty()) {
+        ui.label("Источник");
+        let text = sources
+            .iter()
+            .find(|(index, _)| editor.of.parse::<usize>().ok() == Some(*index))
+            .map_or("Выбрать", |(_, label)| label.as_str());
+        egui::ComboBox::from_id_salt("qc-pattern-source")
+            .width(110.0)
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for (index, label) in sources {
+                    ui.selectable_value(&mut editor.of, index.to_string(), label);
+                }
+            });
+        ui.end_row();
+    } else {
+        number_row(ui, "Индекс источника с 0", &mut editor.of);
+    }
+}
+
+/// Общие числовые поля текущей или новой операции.
+pub(crate) fn feature_fields_ui(
     ui: &mut egui::Ui,
     editor: &mut FeatureEditor,
-    index: usize,
     feature: &Feature,
-) -> PanelAction {
-    let mut action = PanelAction::None;
-
-    ui.horizontal_wrapped(|ui| {
-        ui.monospace(format!("{:02}", index + 1));
-        ui.label(egui::RichText::new(feature.kind.display_name()).strong());
-        ui.weak(format!("[{}]", mode_label(editor.mode)));
-    });
-
+    sources: Option<&[(usize, String)]>,
+    allow_boolean: bool,
+) {
     egui::Grid::new("qc-feature-editor")
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
             match &feature.kind {
                 FeatureKind::Box { .. } => {
-                    number_row(ui, "size x", &mut editor.size[0]);
-                    number_row(ui, "size y", &mut editor.size[1]);
-                    number_row(ui, "size z", &mut editor.size[2]);
+                    number_row(ui, "Ширина X, мм", &mut editor.size[0]);
+                    number_row(ui, "Глубина Y, мм", &mut editor.size[1]);
+                    number_row(ui, "Высота Z, мм", &mut editor.size[2]);
                 }
                 FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } => {
-                    number_row(ui, "radius", &mut editor.radius);
-                    number_row(ui, "height", &mut editor.height);
+                    number_row(ui, "Радиус, мм", &mut editor.radius);
+                    number_row(ui, "Высота, мм", &mut editor.height);
                 }
                 FeatureKind::Sphere { .. } => {
-                    number_row(ui, "radius", &mut editor.radius);
+                    number_row(ui, "Радиус, мм", &mut editor.radius);
                 }
                 FeatureKind::SketchExtrude { .. } => {
-                    number_row(ui, "height", &mut editor.height);
+                    number_row(ui, "Высота, мм", &mut editor.height);
                 }
                 FeatureKind::Revolve { .. } => {
-                    number_row(ui, "angle, °", &mut editor.height);
+                    number_row(ui, "Угол, °", &mut editor.height);
                 }
                 FeatureKind::FilletAll { .. } => {
-                    number_row(ui, "radius", &mut editor.radius);
+                    number_row(ui, "Радиус, мм", &mut editor.radius);
                 }
                 FeatureKind::ChamferAll { .. } => {
-                    number_row(ui, "distance", &mut editor.radius);
+                    number_row(ui, "Отступ, мм", &mut editor.radius);
                 }
                 FeatureKind::Hole { .. } => {
-                    number_row(ui, "radius", &mut editor.radius);
-                    number_row(ui, "depth (пусто — насквозь)", &mut editor.depth);
+                    number_row(ui, "Радиус, мм", &mut editor.radius);
+                    number_row(ui, "Глубина (— насквозь)", &mut editor.depth);
                 }
                 FeatureKind::Extrude { .. } => {
-                    number_row(ui, "height", &mut editor.height);
-                    ui.label("symmetric");
+                    number_row(ui, "Высота, мм", &mut editor.height);
+                    ui.label("Симметрично");
                     ui.checkbox(&mut editor.symmetric, "");
                     ui.end_row();
-                    number_row(ui, "plane (xy/xz/yz)", &mut editor.on_plane);
+                    choice_row(ui, "Плоскость", &mut editor.on_plane, &["xy", "xz", "yz"]);
                 }
                 FeatureKind::Shell { .. } => {
-                    number_row(ui, "thickness", &mut editor.thickness);
-                    ui.label("open top");
+                    number_row(ui, "Толщина, мм", &mut editor.thickness);
+                    ui.label("Открыть верх");
                     ui.checkbox(&mut editor.open_top, "");
                     ui.end_row();
                 }
                 FeatureKind::FilletEdges { .. } => {
-                    number_row(ui, "radius", &mut editor.radius);
-                    number_row(ui, "edges JSON", &mut editor.edges);
+                    number_row(ui, "Радиус, мм", &mut editor.radius);
+                    number_row(ui, "Селектор рёбер", &mut editor.edges);
                 }
                 FeatureKind::ChamferEdges { .. } => {
-                    number_row(ui, "distance", &mut editor.radius);
-                    number_row(ui, "edges JSON", &mut editor.edges);
+                    number_row(ui, "Отступ, мм", &mut editor.radius);
+                    number_row(ui, "Селектор рёбер", &mut editor.edges);
                 }
                 FeatureKind::LinearPattern { .. } => {
-                    number_row(ui, "of (индекс)", &mut editor.of);
-                    number_row(ui, "count", &mut editor.count);
-                    number_row(ui, "dx", &mut editor.step[0]);
-                    number_row(ui, "dy", &mut editor.step[1]);
-                    number_row(ui, "dz", &mut editor.step[2]);
+                    source_row(ui, editor, sources);
+                    number_row(ui, "Количество", &mut editor.count);
+                    number_row(ui, "Шаг X, мм", &mut editor.step[0]);
+                    number_row(ui, "Шаг Y, мм", &mut editor.step[1]);
+                    number_row(ui, "Шаг Z, мм", &mut editor.step[2]);
                 }
                 FeatureKind::CircularPattern { .. } => {
-                    number_row(ui, "of (индекс)", &mut editor.of);
-                    number_row(ui, "count", &mut editor.count);
-                    number_row(ui, "axis (x/y/z)", &mut editor.circular_axis);
+                    source_row(ui, editor, sources);
+                    number_row(ui, "Количество", &mut editor.count);
+                    choice_row(
+                        ui,
+                        "Ось вращения",
+                        &mut editor.circular_axis,
+                        &["x", "y", "z"],
+                    );
                     number_row(ui, "угол °", &mut editor.angle);
                 }
                 FeatureKind::Mirror { .. } => {
-                    number_row(ui, "of (индекс)", &mut editor.of);
-                    number_row(ui, "plane (yz/xz/xy)", &mut editor.mirror_plane);
-                    number_row(ui, "offset", &mut editor.offset);
+                    source_row(ui, editor, sources);
+                    choice_row(
+                        ui,
+                        "Плоскость",
+                        &mut editor.mirror_plane,
+                        &["yz", "xz", "xy"],
+                    );
+                    number_row(ui, "Отступ, мм", &mut editor.offset);
                 }
                 FeatureKind::Step { path, .. } => {
                     ui.label("STEP (без истории)");
@@ -1287,7 +1333,7 @@ pub(crate) fn feature_editor_ui(
                     ui.end_row();
                 }
                 FeatureKind::Coil { .. } => {
-                    number_row(ui, "radius", &mut editor.radius);
+                    number_row(ui, "Радиус, мм", &mut editor.radius);
                 }
                 FeatureKind::Scale { .. }
                 | FeatureKind::Split { .. }
@@ -1300,21 +1346,68 @@ pub(crate) fn feature_editor_ui(
                     ui.end_row();
                 }
             }
-            number_row(ui, "at x", &mut editor.at[0]);
-            number_row(ui, "at y", &mut editor.at[1]);
-            number_row(ui, "at z", &mut editor.at[2]);
-            ui.label("режим");
-            egui::ComboBox::from_id_salt("qc-feature-mode")
-                .selected_text(mode_label(editor.mode))
-                .show_ui(ui, |ui| {
-                    for mode in [Mode::Add, Mode::Cut, Mode::Intersect] {
-                        ui.selectable_value(&mut editor.mode, mode, mode_label(mode));
-                    }
-                });
-            ui.end_row();
+            if matches!(
+                feature.kind,
+                FeatureKind::Box { .. }
+                    | FeatureKind::Cylinder { .. }
+                    | FeatureKind::Sphere { .. }
+                    | FeatureKind::Cone { .. }
+                    | FeatureKind::SketchExtrude { .. }
+                    | FeatureKind::Extrude { .. }
+                    | FeatureKind::Revolve { .. }
+                    | FeatureKind::Coil { .. }
+                    | FeatureKind::Step { .. }
+                    | FeatureKind::Hole { .. }
+                    | FeatureKind::CircularPattern { .. }
+            ) {
+                number_row(ui, "Положение X, мм", &mut editor.at[0]);
+                number_row(ui, "Положение Y, мм", &mut editor.at[1]);
+                if !matches!(feature.kind, FeatureKind::Hole { .. })
+                    || !editor.depth.trim().is_empty()
+                {
+                    number_row(ui, "Положение Z, мм", &mut editor.at[2]);
+                }
+            }
+            if feature.kind.mode().is_some()
+                && !matches!(
+                    feature.kind,
+                    FeatureKind::Hole { .. }
+                        | FeatureKind::Thread { .. }
+                        | FeatureKind::Text { .. }
+                        | FeatureKind::Rib { .. }
+                )
+            {
+                ui.label("Операция");
+                if allow_boolean {
+                    egui::ComboBox::from_id_salt("qc-feature-mode")
+                        .selected_text(super::workbench::studio_mode_label(editor.mode))
+                        .show_ui(ui, |ui| {
+                            for mode in [Mode::Add, Mode::Cut, Mode::Intersect] {
+                                ui.selectable_value(
+                                    &mut editor.mode,
+                                    mode,
+                                    super::workbench::studio_mode_label(mode),
+                                );
+                            }
+                        });
+                } else {
+                    ui.label(super::workbench::studio_mode_label(editor.mode));
+                }
+                ui.end_row();
+            }
         });
+}
 
-    ui.horizontal(|ui| {
+pub(crate) fn feature_editor_ui(
+    ui: &mut egui::Ui,
+    editor: &mut FeatureEditor,
+    _index: usize,
+    feature: &Feature,
+) -> PanelAction {
+    feature_fields_ui(ui, editor, feature, None, true);
+    let mut action = PanelAction::None;
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
         if ui.button("Применить").clicked() {
             action = PanelAction::Apply;
         }
@@ -1322,52 +1415,7 @@ pub(crate) fn feature_editor_ui(
             action = PanelAction::ResetDraft;
         }
     });
-
     action
-}
-
-/// Имя типа фичи для списка.
-pub(crate) fn feature_icon(kind: &FeatureKind) -> &'static str {
-    match kind {
-        FeatureKind::Box { .. } => "▦",
-        FeatureKind::Cylinder { .. } => "◯",
-        FeatureKind::Sphere { .. } => "●",
-        FeatureKind::Cone { .. } => "△",
-        FeatureKind::Extrude { .. } => "⬆",
-        FeatureKind::SketchExtrude { .. } => "✎",
-        FeatureKind::Revolve { .. } => "↻",
-        FeatureKind::FilletAll { .. } => "◜",
-        FeatureKind::ChamferAll { .. } => "◸",
-        FeatureKind::Hole { .. } => "⊙",
-        FeatureKind::Shell { .. } => "▣",
-        FeatureKind::FilletEdges { .. } => "◜",
-        FeatureKind::ChamferEdges { .. } => "◸",
-        FeatureKind::LinearPattern { .. } => "⋯",
-        FeatureKind::CircularPattern { .. } => "◉",
-        FeatureKind::Mirror { .. } => "⇄",
-        FeatureKind::Step { .. } => "⬇",
-        FeatureKind::Loft { .. } => "◫",
-        FeatureKind::Sweep { .. } => "⤳",
-        FeatureKind::Coil { .. } => "◎",
-        FeatureKind::Scale { .. } => "⤢",
-        FeatureKind::Split { .. } => "✂",
-        FeatureKind::Offset { .. } => "⇲",
-        FeatureKind::Thread { .. } => "⌇",
-        FeatureKind::Text { .. } => "T",
-        FeatureKind::Rib { .. } => "▥",
-    }
-}
-
-/// Короткий статус фичи для строки таймлайна.
-pub(crate) fn status_chip(status: Option<&FeatureStatus>) -> &'static str {
-    match status {
-        Some(FeatureStatus::Ok) => "ok",
-        Some(FeatureStatus::Disabled) => "off",
-        Some(FeatureStatus::Error { .. }) => "!",
-        Some(FeatureStatus::Blocked) => "blocked",
-        Some(FeatureStatus::AfterRollback) => "…",
-        None => "",
-    }
 }
 
 /// Название 2D-профиля для списка фич.

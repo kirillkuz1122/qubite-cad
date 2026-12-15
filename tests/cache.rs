@@ -294,3 +294,222 @@ fn repeated_evaluate_is_not_slower_than_cold() {
     }
     assert_eq!(stats(&cache).features_built, 0, "warm ничего не строит");
 }
+
+fn assert_report_parity(part: &Part, cache: &mut EvalCache) {
+    let cold = part.evaluate_report();
+    let cached = cache.evaluate_report(part);
+    assert_eq!(cold.statuses, cached.statuses);
+    assert_eq!(cold.failed_at, cached.failed_at);
+    assert_eq!(cold.last_applied, cached.last_applied);
+    match (cold.solid, cached.solid) {
+        (Some(cold), Some(cached)) => assert_same_body(&cold, &cached, "report body"),
+        (None, None) => {}
+        _ => panic!("cached and uncached reports disagreed about the presence of a body"),
+    }
+}
+
+fn fail_cylinder(part: &mut Part, index: usize) {
+    let qubite_cad::part::FeatureKind::Cylinder { radius, .. } = &mut part.features[index].kind
+    else {
+        unreachable!();
+    };
+    *radius = -1.0;
+}
+
+#[test]
+fn report_preserves_failure_after_valid_prefix_on_cold_and_warm_paths() {
+    use qubite_cad::part::FeatureStatus;
+
+    let mut valid = Part::from_json(FOUR).expect("fixture");
+    valid.features[1].enabled = false;
+    valid.features[2].name = Some("broken hole".to_string());
+    valid.features[3].enabled = false;
+    let mut broken = valid.clone();
+    fail_cylinder(&mut broken, 2);
+
+    for warm in [false, true] {
+        let mut cache = EvalCache::new();
+        if warm {
+            cache.evaluate(&valid).expect("preload complete cache");
+        }
+        assert_report_parity(&broken, &mut cache);
+        assert_eq!(cache.stats().features_reused, usize::from(warm));
+        let report = cache.evaluate_report(&broken);
+        assert_eq!(report.failed_at, Some(2));
+        assert_eq!(report.last_applied, Some(0));
+        assert_eq!(report.statuses[0], FeatureStatus::Ok);
+        assert_eq!(report.statuses[1], FeatureStatus::Disabled);
+        assert!(
+            matches!(&report.statuses[2], FeatureStatus::Error { message } if message.contains("broken hole"))
+        );
+        assert_eq!(
+            report.statuses[3],
+            FeatureStatus::Blocked,
+            "blocked even if disabled"
+        );
+        assert_same_body(
+            &broken.evaluate_prefix(2).expect("last good body"),
+            report.solid.as_ref().expect("preview"),
+            "partial body usable for preview, not complete",
+        );
+        assert_eq!(
+            broken.evaluate().expect_err("cold strict").to_string(),
+            cache
+                .evaluate(&broken)
+                .expect_err("cached strict")
+                .to_string(),
+        );
+        assert_same_body(
+            &broken.evaluate_prefix(4).expect("cold partial"),
+            &cache.evaluate_prefix(&broken, 4).expect("cached partial"),
+            "explicit prefix retains partial semantics",
+        );
+    }
+}
+
+#[test]
+fn intentional_rollback_excludes_a_future_failure_and_explicit_prefix_can_pass_it() {
+    use qubite_cad::part::FeatureStatus;
+
+    let mut part = Part::from_json(FOUR).expect("fixture");
+    let mut warm = EvalCache::new();
+    warm.evaluate(&part).expect("full cache before broken edit");
+    fail_cylinder(&mut part, 3);
+    part.rollback = Some(2);
+
+    for mut cache in [EvalCache::new(), warm] {
+        assert_report_parity(&part, &mut cache);
+        let report = cache.evaluate_report(&part);
+        assert_eq!(report.failed_at, None);
+        assert_eq!(report.last_applied, Some(1));
+        assert_eq!(
+            report.statuses,
+            [
+                FeatureStatus::Ok,
+                FeatureStatus::Ok,
+                FeatureStatus::AfterRollback,
+                FeatureStatus::AfterRollback
+            ]
+        );
+        assert_same_body(
+            &part.evaluate().expect("cold rollback"),
+            &cache.evaluate(&part).expect("cached rollback"),
+            "strict evaluate must stop at intentional rollback",
+        );
+        assert_same_body(
+            &part
+                .evaluate_prefix(4)
+                .expect("cold partial beyond rollback"),
+            &cache
+                .evaluate_prefix(&part, 4)
+                .expect("cached partial beyond rollback"),
+            "explicit prefix beyond rollback",
+        );
+
+        part.rollback = Some(0);
+        assert_report_parity(&part, &mut cache);
+        assert_eq!(
+            part.evaluate()
+                .expect_err("cold empty rollback")
+                .to_string(),
+            cache
+                .evaluate(&part)
+                .expect_err("cached empty rollback")
+                .to_string(),
+        );
+        part.rollback = Some(2);
+    }
+}
+
+#[test]
+fn first_feature_failure_cannot_create_a_body_or_complete_flag() {
+    let mut part = Part::from_json(FOUR).expect("fixture");
+    let mut cache = EvalCache::new();
+    cache.evaluate(&part).expect("existing valid checkpoints");
+    fail_cylinder(&mut part, 0);
+    assert_report_parity(&part, &mut cache);
+    let report = cache.evaluate_report(&part);
+    assert_eq!(report.failed_at, Some(0));
+    assert_eq!(report.last_applied, None);
+    assert!(report.solid.is_none());
+    assert_eq!(
+        part.evaluate().expect_err("cold strict").to_string(),
+        cache
+            .evaluate(&part)
+            .expect_err("cache did not reuse wrong body")
+            .to_string(),
+    );
+}
+
+#[test]
+fn changed_step_rebuilds_dependent_suffix_even_when_used_via_suppressed_tool() {
+    use qubite_cad::{Solid, cadrum::DVec3, io::export_step};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("qc-cache-step-{}", std::process::id()));
+    fs::create_dir(&dir).expect("unique temp dir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let path = dir.join("external.step");
+    let export = |side: f64| {
+        let cube = Solid::cube(DVec3::new(1.0, 1.0, -1.0), DVec3::new(side, side, 11.0));
+        export_step(&cube, &path).expect("STEP");
+    };
+    export(4.0);
+    let doc = |step_active: bool| {
+        let mut features = vec![
+            serde_json::json!({"id": 1, "type": "cylinder", "height": 10, "radius": 20, "mode": "add"}),
+            serde_json::json!({"id": 2, "type": "step", "mode": "cut", "enabled": step_active, "path": "external.step"}),
+        ];
+        if !step_active {
+            features.push(serde_json::json!({"id": 3, "type": "mirror", "of": 1, "plane": "yz"}));
+        }
+        let mut part = Part::from_json(
+            &serde_json::json!({"schema_version": 2, "name": "step refresh", "features": features})
+                .to_string(),
+        )
+        .expect("part");
+        part.base_dir = Some(dir.clone());
+        part
+    };
+    let direct = doc(true);
+    let mirror = doc(false);
+    let mut direct_cache = EvalCache::new();
+    let mut mirror_cache = EvalCache::new();
+    let direct_before = direct_cache.evaluate(&direct).expect("direct before");
+    let mirror_before = mirror_cache.evaluate(&mirror).expect("mirror before");
+    export(6.0);
+    for (part, cache, before) in [
+        (&direct, &mut direct_cache, direct_before),
+        (&mirror, &mut mirror_cache, mirror_before),
+    ] {
+        let after = cache.evaluate(part).expect("replacement");
+        assert_same_body(
+            &part.evaluate().expect("cold replacement"),
+            &after,
+            "replacement",
+        );
+        assert!((before.volume() - after.volume()).abs() > 1.0);
+        assert_eq!(cache.stats().features_reused, 1);
+        assert_eq!(cache.stats().features_built, 1);
+    }
+    fs::remove_file(path).expect("remove STEP");
+    assert_report_parity(&direct, &mut direct_cache);
+    assert_report_parity(&mirror, &mut mirror_cache);
+    assert_eq!(direct_cache.evaluate_report(&direct).failed_at, Some(1));
+    assert_eq!(mirror_cache.evaluate_report(&mirror).failed_at, Some(2));
+    assert!(direct_cache.evaluate(&direct).is_err());
+    assert!(mirror_cache.evaluate(&mirror).is_err());
+    assert_same_body(
+        &direct.evaluate_prefix(1).expect("pure prefix"),
+        &direct_cache
+            .evaluate_prefix(&direct, 2)
+            .expect("last good body"),
+        "STEP disappeared",
+    );
+}
