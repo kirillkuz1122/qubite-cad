@@ -64,6 +64,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc materials [--json]` | справочная таблица материалов: плотность и цена за кг |
 | `qc report <part.json> [--material ID] [--density Г/СМ3] [--out FILE.md\|-\|FILE.json] [--json]` | отчёт о детали в Markdown или JSON |
 | `qc diff <a.json> <b.json> [--exit-code] [--json]` | сравнить две детали: объём, масса, габариты, фичи, параметры |
+| `qc doctor [--json] [--fix]` | диагностика окружения и установки: версия, права, конфиг, glibc, диск; exit 5 при FAIL |
 
 Правила, которые чаще всего нужны на практике:
 
@@ -85,7 +86,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `2` | модель неверна: JSON, схема, параметры, пустое тело | читать сообщение, править JSON |
 | `3` | сбой ядра: булева операция выродилась | править геометрию (см. §7) |
 | `4` | ошибка CLI: неизвестный флаг, нет `-o` | `qc <команда> --help` |
-| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка); `qc batch`/`qc csv`: есть детали или строки с ошибками | смотреть `errors`/`error` в выводе, править модель или CSV |
+| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка); `qc batch`/`qc csv`: есть детали или строки с ошибками; `qc doctor`: есть проверка со статусом `fail` | смотреть `errors`/`error` в выводе, править модель или CSV; для `doctor` — подсказки в строках `[FAIL]` |
 | `6` | `qc slice`: OrcaSlicer не найден, вернул ошибку или сработал таймаут | установить OrcaSlicer / указать `--orca` или `QC_ORCA_SLICER`, проверить профили и лог |
 | `130` | прервано Ctrl+C | — |
 
@@ -154,6 +155,63 @@ EOF
 qc csv base.json variants.csv -o out --json
 # out/small.json, out/big.json; объёмы и отчёт в stdout
 ```
+
+### 2.4 Диагностика: `qc doctor`
+
+`qc doctor [--json] [--fix]` — одна команда, которая показывает, что не так с окружением и
+установкой. Сеть не используется, файлы пользователя не изменяются (кроме явного `--fix`).
+
+Проверки (каждая со статусом `ok`/`warn`/`fail`, понятным текстом и подсказкой):
+
+- версия `qc` и путь к бинарю;
+- чтение и запись в текущий каталог (пробный временный файл удаляется);
+- наличие `examples/parts` рядом с бинарём (`/usr/share/qubite-cad/examples/parts` у `.deb`,
+  `../examples/parts` в репозитории) или в текущем каталоге — иначе `warn` с подсказкой;
+- каталог конфига (`~/.config/qubite-cad`, можно переопределить `QUBITE_CAD_CONFIG_DIR`
+  или `QC_CONFIG_DIR`, а сам файл — `QC_SLICER_CONFIG`): существует ли и доступен ли на запись;
+- `slicer.json`: нет / валиден / повреждён;
+- поиск OrcaSlicer (`--orca`, `QC_ORCA_SLICER`, `slicer.json`, `PATH`, типовые места) — нет
+  OrcaSlicer → `warn`, нарезка недоступна;
+- версия glibc (`ldd --version`, требуется ≥ 2.35);
+- свободное место на диске с текущим каталогом (порог 500 МБ, меньше — `warn`);
+- `qc`/`qubite-cad` в `PATH`.
+
+Текстовый вывод — строки `[OK]`/`[WARN]`/`[FAIL]` и итог «N проверок, OK …, WARN …, FAIL …».
+Код возврата: `0` если `fail` нет, `5` если есть хотя бы один `fail`.
+`--json` печатает массив объектов `{id, status, title, detail, hint}`, где `status` —
+`ok`/`warn`/`fail`, а `hint` — строка или `null`.
+
+`--fix` делает только безопасные починки: создаёт каталог конфига с правами `700`, если его
+нет, и удаляет осиротевший `part.json.lock` в текущем каталоге (PID владельца не жив) или
+пустой lock старше 60 секунд. Живой lock и пользовательские файлы не трогаются; действия
+печатаются отдельным блоком «Починка» (в `--json` — в stderr, чтобы stdout оставался JSON).
+
+```bash
+qc doctor
+qc doctor --json | jq -e 'all(.status != "fail")'
+qc doctor --fix
+```
+
+### 2.5 Пакет `.deb`
+
+`scripts/build-deb.sh` собирает `qubite-cad_<версия>_amd64.deb` из уже собранных
+release-бинарей без внешних зависимостей (нужны только `bash`, `tar`, `ar` из coreutils):
+
+```bash
+cargo build --release --features gui,mcp
+bash scripts/build-deb.sh
+# target/qubite-cad_0.8.0_amd64.deb
+sudo apt install ./target/qubite-cad_0.8.0_amd64.deb
+```
+
+Раскладка пакета: `/usr/bin/qubite-cad`, симлинк `/usr/bin/qc -> qubite-cad`, `/usr/bin/qc-gui`,
+`/usr/bin/qc-mcp`, примеры в `/usr/share/qubite-cad/examples/parts/`, документация в
+`/usr/share/doc/qubite-cad/` (`README.md`, `USAGE.md`, `LICENSE`, `copyright`).
+`Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6` (см. `ldd` бинарей), `Recommends:
+mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой каталог бинарей задаётся `BIN_DIR=...`,
+куда положить `.deb` — `OUT_DIR=...`. Проверить пакет можно через `dpkg-deb -I/-c` или
+`ar t` (члены `debian-binary`, `control.tar.gz`, `data.tar.gz`). В релизном workflow
+`.deb` собирается автоматически и прикладывается к GitHub Release.
 
 ---
 

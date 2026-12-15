@@ -14,13 +14,15 @@
 //! - `measure` — объём, площадь, центр масс, масса и габариты;
 //! - `materials` — справочная таблица материалов;
 //! - `report` — отчёт о детали в Markdown или JSON;
-//! - `diff` — сравнение двух деталей.
+//! - `diff` — сравнение двух деталей;
+//! - `doctor` — диагностика окружения и установки.
 //!
 //! Без подкоманды выполняется `demo` с параметрами по умолчанию.
 //!
 //! Коды возврата: 0 — успех, 2 — ошибка модели/JSON (включая не заданные
 //! профили нарезки), 3 — ошибка ядра (булевы операции, валидация STEP),
-//! 4 — ошибка ввода-вывода, 5 — провал проверки `check-print`, 6 — ошибка
+//! 4 — ошибка ввода-вывода, 5 — провал проверки `check-print`, есть ошибки в
+//! `batch`/`csv` или проваленная проверка `doctor`, 6 — ошибка
 //! слайсера (OrcaSlicer не найден, вернул ошибку или таймаут), 1 — прочее.
 
 use std::process::ExitCode;
@@ -41,6 +43,7 @@ pub use crate::commands::{
     csv::CsvArgs,
     demo::DemoArgs,
     diff::DiffArgs,
+    doctor::DoctorArgs,
     export::{ExportArgs, Format},
     feature::{
         FeatureAddArgs, FeatureArgs, FeatureCommand, FeatureEditArgs, FeatureMoveArgs,
@@ -129,6 +132,8 @@ pub enum Command {
     Report(ReportArgs),
     /// Сравнить две детали: объём, массу, габариты, фичи и параметры.
     Diff(DiffArgs),
+    /// Диагностика окружения и установки: версия, права, конфиг, glibc, диск.
+    Doctor(DoctorArgs),
 }
 
 /// Точка входа бинаря: разбор аргументов, выполнение команды, код возврата.
@@ -170,6 +175,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Materials(args)) => commands::materials::run(cli, args),
         Some(Command::Report(args)) => commands::report::run(cli, args),
         Some(Command::Diff(args)) => commands::diff::run(cli, args),
+        Some(Command::Doctor(args)) => commands::doctor::run(cli, args),
         None => commands::demo::run(cli, &DemoArgs::default()),
     }
 }
