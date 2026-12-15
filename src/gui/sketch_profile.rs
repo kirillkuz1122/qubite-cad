@@ -240,6 +240,7 @@ fn exact_sketch_from_entities(
             points: points.clone(),
             outer: contour.clone(),
             holes: vec![],
+            relations: None,
         };
         let area = isolated.resolve().map_err(|err| err.to_string())?.area_mm2;
         if largest.is_none_or(|(_, size)| area > size) {
@@ -253,6 +254,7 @@ fn exact_sketch_from_entities(
         points,
         outer,
         holes: contours,
+        relations: None,
     };
     sketch
         .resolve()

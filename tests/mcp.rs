@@ -2737,3 +2737,79 @@ fn assembly_edit_stdio_validates_and_reopens_a_transaction() {
     drop(client);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn mcp_retains_saved_sketch_relations_and_checks_parameter_and_feature_writes() {
+    let dir = scratch_dir("persisted-relations");
+    let file = dir.join("plate.json");
+    let document: Value = serde_json::from_str(include_str!(
+        "fixtures/persisted-linear-relations.qcad.json"
+    ))
+    .unwrap();
+    let part = &document["components"][0]["body"]["part"];
+    fs::write(&file, part.to_string()).unwrap();
+    let before_disk = fs::read(&file).unwrap();
+    let mut client = Client::spawn(&dir);
+    let opened = client.call("open_part", json!({"path":"plate.json"}));
+    assert_eq!(opened["isError"], false, "{opened}");
+    let baseline = structured(&opened);
+    let id = baseline["part_id"].as_str().unwrap();
+    let rev = revision_of(&opened);
+
+    let reject_param = client.call(
+        "set_parameters",
+        json!({"part_id":id,"parameters":{"drift":1.0},"evaluate":false,"expected_revision":rev}),
+    );
+    assert_eq!(reject_param["isError"], true, "{reject_param}");
+    assert!(
+        reject_param.to_string().contains("saved relation #11"),
+        "{reject_param}"
+    );
+    let reject_drop = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":0,"patch":{"profile":{"sketch":{"relations":null}}},
+               "check":false,"expected_revision":rev}),
+    );
+    assert_eq!(reject_drop["isError"], true, "{reject_drop}");
+    assert!(
+        reject_drop
+            .to_string()
+            .contains("existing saved SketchV1 relations"),
+        "{reject_drop}"
+    );
+    let mut points = part["features"][0]["profile"]["sketch"]["points"].clone();
+    points[2]["xy"][0] = json!(21.0);
+    let reject_move = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":0,"patch":{"profile":{"sketch":{"points":points}}},
+               "check":false,"expected_revision":rev}),
+    );
+    assert_eq!(reject_move["isError"], true, "{reject_move}");
+    assert!(
+        reject_move.to_string().contains("saved relation #19"),
+        "{reject_move}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), before_disk);
+
+    let change = client.call(
+        "set_parameters",
+        json!({"part_id":id,"parameters":{"thick":7.0},"evaluate":true,"expected_revision":rev}),
+    );
+    assert_eq!(change["isError"], false, "{change}");
+    assert_eq!(revision_of(&change), rev + 1);
+    let expected_volume = (960.0 - 9.0 * std::f64::consts::PI) * 7.0;
+    assert!((volume_of(&change) - expected_volume).abs() < 1e-6);
+    let saved = client.call(
+        "save_part",
+        json!({"part_id":id,"path":"copy.json","expected_revision":rev+1}),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+    let after: Value = serde_json::from_slice(&fs::read(dir.join("copy.json")).unwrap()).unwrap();
+    assert_eq!(
+        after["features"][0]["profile"],
+        part["features"][0]["profile"]
+    );
+    assert_eq!(after["features"][0]["height"], "thick");
+    client.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}

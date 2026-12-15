@@ -594,6 +594,12 @@ impl SavedSketchEdit {
             ),
         );
         ui.weak("Выберите точку на чертеже или поле в списке. Топология и плоскость не меняются.");
+        if let Some(relations) = &self.base.relations {
+            ui.label(format!("Сохранённые связи: {}", relations.items.len()));
+            ui.weak(
+                "Проверяются при перестроении; добавление и удаление связей здесь пока недоступны.",
+            );
+        }
         if !self.straight_lines.is_empty() && ui.button("Выровнять отрезок…").clicked()
         {
             self.toggle_alignment();

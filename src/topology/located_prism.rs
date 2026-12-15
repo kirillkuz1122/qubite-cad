@@ -470,6 +470,56 @@ mod tests {
     }
 
     #[test]
+    fn persisted_rectangular_relations_are_verified_without_projection_or_mutation() {
+        use crate::exact_sketch::relations::Relation;
+        use serde_json::json;
+
+        let mut file: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        file["features"][0]["profile"]["sketch"]["relations"] = json!({
+            "version": 1,
+            "next_relation_id": 4,
+            "items": [
+                {"id": 1, "type": "fixed", "point": 1, "xy": [0.0, 0.0]},
+                {"id": 2, "type": "horizontal", "line": 1},
+                {"id": 3, "type": "vertical", "line": 2}
+            ]
+        });
+        let part = Part::from_json(&file.to_string()).unwrap();
+        let before = part.to_json().unwrap();
+        let prism = LocatedPrism::from_part(&part).unwrap();
+        assert_eq!(prism.mesh_with_faces().unwrap().triangles().count(), 12);
+        assert!(
+            prism
+                .edge_at_endpoints(DVec3::ZERO, DVec3::X * 9.0)
+                .is_some()
+        );
+        assert_eq!(part.to_json().unwrap(), before);
+
+        // A caller can construct a malformed in-memory Part despite file
+        // validation. Keep its rectangle unchanged, and make only a fixed
+        // relation inconsistent. The usual evaluator must reject, not solve.
+        let mut invalid = part.clone();
+        let FeatureKind::Extrude {
+            profile: Profile::SketchV1 { sketch },
+            ..
+        } = &mut invalid.features[0].kind
+        else {
+            unreachable!()
+        };
+        let Relation::Fixed { xy, .. } = &mut sketch.relations.as_mut().unwrap().items[0] else {
+            unreachable!()
+        };
+        *xy = [1.0, 0.0];
+        let invalid_before = invalid.to_json().unwrap();
+        assert!(matches!(
+            LocatedPrism::from_part(&invalid),
+            Err(LocatedPrismError::Evaluate(_))
+        ));
+        assert_eq!(invalid.to_json().unwrap(), invalid_before);
+        assert_eq!(part.to_json().unwrap(), before);
+    }
+
+    #[test]
     fn unknown_and_coincident_input_bodies_are_never_inferred_into_prisms() {
         let mut part = Part::from_json(FIXTURE).unwrap();
         let mut extra = part.features[0].clone();

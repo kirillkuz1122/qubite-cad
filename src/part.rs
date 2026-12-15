@@ -916,6 +916,79 @@ pub enum FeatureKind {
 }
 
 impl FeatureKind {
+    /// Saved constraints are supported only by the exact extrusion profile.
+    pub fn saved_sketch_relations(&self) -> Option<&crate::exact_sketch::relations::RelationSet> {
+        match self {
+            Self::Extrude {
+                profile: Profile::SketchV1 { sketch },
+                ..
+            } => sketch.relations.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Guard a generic feature replacement against discarding or rewriting
+    /// accepted sketch relations. Explicit relation commands can be added
+    /// separately.
+    ///
+    /// # Errors
+    /// If this feature has a saved set and the replacement does not preserve it.
+    pub fn preserve_saved_sketch_relations_on_update(
+        &self,
+        replacement: &Self,
+    ) -> Result<(), CadError> {
+        let Self::Extrude {
+            profile: Profile::SketchV1 { sketch: previous },
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let Some(relations) = &previous.relations else {
+            return Ok(());
+        };
+        if let Self::Extrude {
+            profile: Profile::SketchV1 { sketch: next },
+            ..
+        } = replacement
+            && next.relations.as_ref() == Some(relations)
+        {
+            return previous.preserve_bound_line_endpoints(next);
+        }
+        Err(CadError::InvalidParameter(
+            "update: existing saved SketchV1 relations cannot be replaced by a feature edit".into(),
+        ))
+    }
+
+    /// Validate stored relations without evaluating the solid or moving it.
+    ///
+    /// # Errors
+    /// If relations are unsupported on this feature, invalid, or unsatisfied.
+    pub fn validate_saved_sketch_relations(&self) -> Result<(), CadError> {
+        let unsupported = |profile: &Profile| {
+            if matches!(profile, Profile::SketchV1 { sketch } if sketch.relations.is_some()) {
+                return Err(CadError::InvalidParameter(
+                    "saved SketchV1 relations are supported only by extrude".into(),
+                ));
+            }
+            Ok(())
+        };
+        match self {
+            Self::Extrude {
+                profile: Profile::SketchV1 { sketch },
+                ..
+            } => sketch.validate_relations(),
+            Self::Revolve { profile, .. } | Self::Sweep { profile, .. } => unsupported(profile),
+            Self::Loft { sections, .. } => {
+                for section in sections {
+                    unsupported(&section.profile)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `true`, если фича — операция над телом, а не примитив с `mode`.
     pub fn is_body_operation(&self) -> bool {
         matches!(
@@ -1675,7 +1748,7 @@ impl Part {
     }
 
     /// Разбирает деталь из JSON, разрешает выражения параметров и фич,
-    /// мигрирует v1 → v2 и проверяет метаданные.
+    /// мигрирует v1 → v2 и проверяет метаданные и сохранённые связи SketchV1.
     ///
     /// # Errors
     /// - [`CadError::Json`] — синтаксическая или структурная ошибка JSON;
@@ -2065,6 +2138,17 @@ impl Part {
             if rollback == self.features.len() {
                 self.rollback = None;
             }
+        }
+
+        // A saved relation has to be satisfied by the file as written,
+        // even on disabled or rolled-back steps. Do not solve on read.
+        for (index, feature) in self.features.iter().enumerate() {
+            feature
+                .kind
+                .validate_saved_sketch_relations()
+                .map_err(|error| {
+                    CadError::InvalidParameter(format!("features[{index}]: {error}"))
+                })?;
         }
 
         // Резьба: `standard` должен разбираться, а без него обязательны
