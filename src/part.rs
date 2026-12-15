@@ -4394,7 +4394,7 @@ fn build_step(
             ))
         }
     })?;
-    let solids = Solid::read_step(&mut file, cadrum::Step::default()).map_err(|err| {
+    let solids = crate::io::read_step(&mut file).map_err(|err| {
         CadError::StepImport(format!(
             "не удалось разобрать STEP {}: {err}",
             resolved.display()

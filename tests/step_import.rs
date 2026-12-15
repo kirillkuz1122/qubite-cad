@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 use qubite_cad::Solid;
 use qubite_cad::cadrum::DVec3;
@@ -13,16 +12,6 @@ use qubite_cad::io::{export_step, export_stl};
 use qubite_cad::part::Part;
 
 const BIN: &str = env!("CARGO_BIN_EXE_qubite-cad");
-
-/// OCCT STEP reader/writer не любит одновременных вызовов из потоков одного
-/// процесса — тесты импорта выполняем по очереди.
-static STEP_LOCK: Mutex<()> = Mutex::new(());
-
-fn step_lock() -> MutexGuard<'static, ()> {
-    STEP_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -92,7 +81,6 @@ fn parse_stdout_json(output: &std::process::Output) -> serde_json::Value {
 
 #[test]
 fn step_import_cube_matches_original_volume_and_bbox() {
-    let _guard = step_lock();
     let dir = temp_dir("cube");
     let step = cube_step(&dir, "block.stp");
     let json = part_json(vec![step_feature(&step.to_string_lossy(), "add")]);
@@ -115,7 +103,6 @@ fn step_import_cube_matches_original_volume_and_bbox() {
 
 #[test]
 fn step_import_supports_features_on_top_and_export() {
-    let _guard = step_lock();
     let dir = temp_dir("cut");
     let step = cube_step(&dir, "block.stp");
     let json = part_json(vec![
@@ -152,7 +139,6 @@ fn step_import_supports_features_on_top_and_export() {
 
 #[test]
 fn step_import_errors_are_clean() {
-    let _guard = step_lock();
     let dir = temp_dir("errors");
 
     let missing = dir.join("missing.stp");
@@ -196,7 +182,6 @@ fn step_import_errors_are_clean() {
 
 #[test]
 fn step_path_is_relative_to_part_json_directory() {
-    let _guard = step_lock();
     let root = temp_dir("relative");
     let dir = root.join("out").join("dir");
     fs::create_dir_all(&dir).expect("создать каталог part.json");
@@ -244,7 +229,6 @@ fn step_path_is_relative_to_part_json_directory() {
 
 #[test]
 fn qc_import_creates_part_json_and_copies_step() {
-    let _guard = step_lock();
     let root = temp_dir("cli");
     let src_dir = root.join("src");
     fs::create_dir_all(&src_dir).expect("создать src");
@@ -315,7 +299,6 @@ fn qc_import_creates_part_json_and_copies_step() {
 
 #[test]
 fn import_and_build_preserve_the_step_source_and_validate_before_copying() {
-    let _guard = step_lock();
     let root = temp_dir("safe-import");
     let step = cube_step(&root, "block.step");
     let original = fs::read(&step).unwrap();
@@ -349,7 +332,6 @@ fn import_and_build_preserve_the_step_source_and_validate_before_copying() {
 #[test]
 fn gui_step_save_as_autosave_and_undo_keep_parametric_dependencies() {
     use qubite_cad::gui::{QcApp, load_autosave, write_autosave};
-    let _guard = step_lock();
     let root = temp_dir("gui-step-save-as");
     let step = cube_step(&root, "body.step");
     let original = fs::read(&step).unwrap();
@@ -391,7 +373,6 @@ fn gui_step_save_as_autosave_and_undo_keep_parametric_dependencies() {
 
 #[test]
 fn qc_import_refuses_different_step_overwrite_and_allows_identical() {
-    let _guard = step_lock();
     let root = temp_dir("overwrite");
     let src_a = root.join("a");
     let src_b = root.join("b");

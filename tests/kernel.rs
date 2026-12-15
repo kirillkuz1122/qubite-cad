@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cadrum::{Solid, Step};
+use cadrum::Solid;
 
 use qubite_cad::error::CadError;
 use qubite_cad::io::export_step;
@@ -241,7 +241,7 @@ fn primitives_export_to_valid_step() {
         );
 
         let mut reader = std::fs::File::open(&path).unwrap();
-        let read_back = Solid::read_step(&mut reader, Step::default())
+        let read_back = qubite_cad::io::read_step(&mut reader)
             .unwrap_or_else(|err| panic!("{name}: STEP не читается обратно: {err}"));
         assert_eq!(
             read_back.len(),
