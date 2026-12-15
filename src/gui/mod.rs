@@ -11,7 +11,7 @@
 //! На headless-сервере рендер идёт через lavapipe/llvmpipe и один кадр
 //! 640×480 стоит ~200–400 мс. Поэтому [`OffscreenRenderer::render`] вызывается
 //! только когда картинка устарела (загрузка детали, движение камеры, ресайз),
-//! с троттлингом [`MIN_RENDER_INTERVAL`], а не на каждый кадр egui.
+//! с адаптивным ограничением темпа, а не на каждый кадр egui.
 //!
 //! # eframe 0.38: метод trait-а называется `ui`
 //! В 0.38 `eframe::App::update(&mut self, ctx, frame)` заменён на
@@ -60,6 +60,7 @@ use params::*;
 mod storage;
 pub use storage::*;
 mod appearance;
+mod frame_pacer;
 mod navigation;
 mod onboarding;
 mod render;
@@ -82,8 +83,6 @@ const SIZE_STEP: u32 = 64;
 const ORBIT_SPEED: f32 = 0.008;
 /// Скорость зума: экспонента на единицу прокрутки колеса.
 const ZOOM_SPEED: f32 = 0.0015;
-/// Минимальный интервал между кадрами вьюпорта (software-растеризация).
-const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Допуск тесселяции по умолчанию, мм (нижняя граница для мелких деталей).
 const DEFAULT_TESSELLATION: f64 = 0.02;
@@ -627,8 +626,8 @@ pub struct QcApp {
     view_size: (u32, u32),
     /// Нужен ли новый кадр (деталь/камера/размер изменились).
     dirty: bool,
-    /// Время последнего реального рендера — для троттлинга.
-    last_render_at: Option<Instant>,
+    /// Планировщик отрисовки камеры, учитывающий измеренную стоимость кадра.
+    frame_pacer: frame_pacer::FramePacer,
     /// Панель «Печать»: пути профилей и вывода G-code.
     slice_printer: String,
     slice_process: String,
@@ -760,7 +759,7 @@ impl QcApp {
             confirm_delete: None,
             view_size: (0, 0),
             dirty: false,
-            last_render_at: None,
+            frame_pacer: frame_pacer::FramePacer::default(),
             slice_printer: String::new(),
             slice_process: String::new(),
             slice_filament: String::new(),

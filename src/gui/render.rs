@@ -1,7 +1,7 @@
 //! Рендер 3D-вьюпорта: отрисовка кадра, целевой размер таргета
 //! и допуск тесселяции.
 
-use super::*;
+use super::{frame_pacer::FrameDecision, *};
 
 impl QcApp {
     pub(crate) fn viewport_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
@@ -78,26 +78,28 @@ impl QcApp {
     /// текстуру. Троттлит рендер по времени, чтобы software-растеризация не
     /// блокировала UI на каждом кадре egui.
     fn render_if_needed(&mut self, ctx: &egui::Context, rect: egui::Rect) {
-        if !self.dirty || (self.mesh.is_none() && self.plate_mesh.is_none()) {
+        if self.mesh.is_none() && self.plate_mesh.is_none() {
             self.dirty = false;
-            return;
         }
-        if let Some(last) = self.last_render_at {
-            let elapsed = last.elapsed();
-            if elapsed < MIN_RENDER_INTERVAL {
-                ctx.request_repaint_after(MIN_RENDER_INTERVAL - elapsed);
+        match self.frame_pacer.decision(self.dirty, Instant::now()) {
+            FrameDecision::Idle => return,
+            FrameDecision::Wait(delay) => {
+                ctx.request_repaint_after(delay);
                 return;
             }
+            FrameDecision::Render => {}
         }
 
         let size = target_size(rect, ctx.pixels_per_point());
         if self.renderer.is_none() || self.view_size != size {
+            let attempted = Instant::now();
             match OffscreenRenderer::new(size.0, size.1) {
                 Ok(renderer) => {
                     self.renderer = Some(renderer);
                     self.view_size = size;
                 }
                 Err(err) => {
+                    self.frame_pacer.record(attempted, Instant::now());
                     self.status = Status::Error(format!("вьюпорт не смог создать рендерер: {err}"));
                     self.dirty = false;
                     return;
@@ -140,11 +142,13 @@ impl QcApp {
                         ));
                     }
                 }
-                self.last_frame = Some(started.elapsed());
-                self.last_render_at = Some(Instant::now());
+                let finished = Instant::now();
+                self.last_frame = Some(finished.saturating_duration_since(started));
+                self.frame_pacer.record(started, finished);
                 self.dirty = false;
             }
             Err(err) => {
+                self.frame_pacer.record(started, Instant::now());
                 self.status = Status::Error(format!("рендер кадра: {err}"));
                 self.dirty = false;
             }
@@ -190,3 +194,7 @@ pub(crate) fn quantize(value: f32) -> u32 {
     let steps = (value / SIZE_STEP as f32).round().max(1.0) as u32;
     (steps * SIZE_STEP).clamp(MIN_SIDE, MAX_SIDE)
 }
+
+#[cfg(test)]
+#[path = "pacing_probe.rs"]
+mod pacing_probe;
