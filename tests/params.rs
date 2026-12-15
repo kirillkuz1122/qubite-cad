@@ -8,7 +8,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use qubite_cad::error::CadError;
-use qubite_cad::expr::{self, ParamValue, resolve_parameters, resolve_parameters_detailed};
+use qubite_cad::expr::{
+    self, MAX_PARAMETER_DEPTH, MAX_PARAMETERS, ParamValue, resolve_parameters,
+    resolve_parameters_detailed,
+};
 use qubite_cad::part::Part;
 use serde_json::{Value, json};
 
@@ -244,6 +247,85 @@ fn resolve_parameters_handles_dependencies_and_errors() {
     assert_eq!(resolve_parameters(&empty).unwrap_err().code, "E035");
 }
 
+fn chain_params(len: usize) -> BTreeMap<String, ParamValue> {
+    (0..len)
+        .map(|i| {
+            let name = format!("p{i:05}");
+            let value = if i + 1 == len {
+                ParamValue::Number(0.0)
+            } else {
+                ParamValue::Text(format!("p{:05} + 1", i + 1))
+            };
+            (name, value)
+        })
+        .collect()
+}
+
+#[test]
+fn param_chain_within_limit_resolves() {
+    let mut params = BTreeMap::new();
+    params.insert("p0".to_string(), ParamValue::Number(1.0));
+    for i in 1..=MAX_PARAMETER_DEPTH {
+        params.insert(format!("p{i}"), ParamValue::Text(format!("p{} + 1", i - 1)));
+    }
+    let resolved = resolve_parameters(&params).expect("цепочка длиной в предел разрешается");
+    assert_eq!(
+        resolved[&format!("p{MAX_PARAMETER_DEPTH}")],
+        1.0 + MAX_PARAMETER_DEPTH as f64
+    );
+}
+
+#[test]
+fn param_chain_depth_limit_rejects_without_panic() {
+    // Зависимости идут «вперёд» по алфавиту: первый параметр тянет всю
+    // цепочку и упирается в предел глубины, а не в мемоизацию соседей.
+    let params = chain_params(MAX_PARAMETER_DEPTH + 50);
+    let err = resolve_parameters(&params).expect_err("цепочка длиннее предела");
+    assert_eq!(err.code, "E037", "{err}");
+    assert!(err.message.contains("цепочка"), "{err}");
+    let detailed = resolve_parameters_detailed(&params);
+    assert!(detailed.fatal.is_none());
+    assert!(!detailed.errors.is_empty());
+    assert!(detailed.errors.values().all(|err| err.code == "E037"));
+    assert_eq!(detailed.errors[&"p00000".to_string()].code, "E037");
+}
+
+#[test]
+fn param_chain_1000_and_20k_do_not_overflow_stack() {
+    // 1000 звеньев: отказ по глубине (256), но без stack overflow/паники.
+    let chain_1000 = chain_params(1000);
+    let err = resolve_parameters(&chain_1000).expect_err("глубокая цепочка отклоняется");
+    assert_eq!(err.code, "E037", "{err}");
+
+    // 20 000 звеньев: отказ по пределу числа параметров, без паники.
+    let chain_20k = chain_params(20_000);
+    let err = resolve_parameters(&chain_20k).expect_err("слишком большая таблица отклоняется");
+    assert_eq!(err.code, "E037", "{err}");
+    assert!(err.message.contains("предел"), "{err}");
+    assert!(err.message.contains("параметров"), "{err}");
+    let detailed = resolve_parameters_detailed(&chain_20k);
+    assert!(detailed.values.is_empty());
+    assert!(detailed.errors.is_empty());
+    assert!(detailed.fatal.is_some());
+}
+
+#[test]
+fn param_table_limit_is_exact_and_does_not_break_existing_tables() {
+    let mut params: BTreeMap<String, ParamValue> = (0..MAX_PARAMETERS)
+        .map(|i| (format!("v{i}"), ParamValue::Number(i as f64)))
+        .collect();
+    let resolved = resolve_parameters(&params).expect("ровно предел параметров допустим");
+    assert_eq!(resolved.len(), MAX_PARAMETERS);
+    assert_eq!(
+        resolved[&format!("v{}", MAX_PARAMETERS - 1)],
+        (MAX_PARAMETERS - 1) as f64
+    );
+
+    params.insert("extra".to_string(), ParamValue::Number(1.0));
+    let err = resolve_parameters(&params).expect_err("предел + 1 параметр обязан упасть");
+    assert_eq!(err.code, "E037", "{err}");
+}
+
 // ==================== Part ====================
 
 const PARAMETRIC_PART: &str = r#"{
@@ -350,6 +432,33 @@ fn part_rejects_unknown_and_bad_expressions_with_path() {
     assert!(part.parameters.is_empty());
     let encoded = part.to_json().expect("сериализация");
     assert!(!encoded.contains("parameters"), "{encoded}");
+}
+
+#[test]
+fn part_from_json_deep_parameter_chain_returns_invalid_parameter() {
+    let mut parameters = serde_json::Map::new();
+    for i in 0..20_000 {
+        let name = format!("p{i:05}");
+        let value = if i == 19_999 {
+            json!(0)
+        } else {
+            json!(format!("p{:05} + 1", i + 1))
+        };
+        parameters.insert(name, value);
+    }
+    let doc = json!({
+        "schema_version": 2,
+        "name": "deep",
+        "units": "mm",
+        "parameters": parameters,
+        "features": [{"id": 1, "type": "box", "size": [10, 10, 10]}]
+    });
+    let text = serde_json::to_string(&doc).expect("сериализация");
+    let err = Part::from_json(&text).expect_err("глубокая таблица параметров отклоняется");
+    assert!(
+        matches!(err, CadError::InvalidParameter(ref message) if message.contains("E037")),
+        "{err}"
+    );
 }
 
 // ==================== CLI qc params ====================

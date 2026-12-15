@@ -60,6 +60,86 @@ impl Sandbox {
         Ok((abs, rel_text))
     }
 
+    /// Путь внутри root из относительного пути `raw`, отсчитываемого от
+    /// каталога `base_dir` внутри sandbox (например, каталога `part.json`).
+    ///
+    /// В отличие от [`Sandbox::resolve`], допускает `..` в пределах root: так
+    /// хранятся относительные пути STEP после переноса `part.json` в
+    /// подкаталог. Абсолютные пути, `~`, NUL, выход за root и симлинки наружу
+    /// запрещены.
+    pub fn resolve_from(&self, base_dir: &Path, raw: &str) -> Result<(PathBuf, String), ToolError> {
+        if raw.trim().is_empty() {
+            return Err(ToolError::new(E_ARG, "путь не должен быть пустым").with_path("/path"));
+        }
+        if raw.len() > MAX_PATH_LEN {
+            return Err(ToolError::new(
+                E_LIMIT,
+                format!("путь длиннее предела {MAX_PATH_LEN} символов"),
+            )
+            .with_path("/path"));
+        }
+        if raw.contains('\0') {
+            return Err(ToolError::new(E_PATH, "путь содержит NUL-символ").with_path("/path"));
+        }
+        if raw.starts_with('~') {
+            return Err(ToolError::new(
+                E_PATH,
+                "путь с «~» запрещён: указывайте путь относительно --root",
+            )
+            .with_path("/path"));
+        }
+        let raw_path = Path::new(raw);
+        if raw_path.is_absolute() {
+            return Err(ToolError::new(
+                E_PATH,
+                "абсолютные пути запрещены: указывайте путь относительно --root",
+            )
+            .with_path("/path"));
+        }
+        let base_canonical = fs::canonicalize(base_dir).map_err(|_| {
+            ToolError::new(E_PATH, "путь выходит за пределы sandbox").with_path("/path")
+        })?;
+        let Ok(base_rel) = base_canonical.strip_prefix(&self.root) else {
+            return Err(
+                ToolError::new(E_PATH, "путь выходит за пределы sandbox").with_path("/path")
+            );
+        };
+        let mut rel = base_rel.to_path_buf();
+        for component in raw_path.components() {
+            match component {
+                Component::Normal(part) => rel.push(part),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !rel.pop() {
+                        return Err(ToolError::new(E_PATH, "путь выходит за пределы sandbox")
+                            .with_path("/path"));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(ToolError::new(
+                        E_PATH,
+                        "абсолютные пути запрещены: указывайте путь относительно --root",
+                    )
+                    .with_path("/path"));
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            return Err(ToolError::new(E_PATH, "путь не указывает на файл").with_path("/path"));
+        }
+        let abs = self.root.join(&rel);
+        self.ensure_inside(&abs)?;
+        let rel_text = rel
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok((abs, rel_text))
+    }
+
     /// Читает текстовый файл внутри root с лимитом размера.
     pub fn read_text(
         &self,

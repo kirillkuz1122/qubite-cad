@@ -26,17 +26,17 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --locked --release --verbose
 
       - name: Test
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
       - name: Bench — размер release-бинарника
         run: |
-          cargo build --release
+          cargo build --locked --release
           ls -lh target/release/qubite-cad
           echo "размер в байтах: $(stat -c %s target/release/qubite-cad)"
           du -h target/release/qubite-cad
@@ -45,18 +45,18 @@ jobs:
         run: |
           set -e
           if [ -x /usr/bin/time ]; then
-            /usr/bin/time -v cargo test --release -- --test-threads=1 2>bench.log
+            /usr/bin/time -v cargo test --locked --release -- --test-threads=1 2>bench.log
             grep -Ei "wall clock|maximum resident set size" bench.log || true
           else
             t0=$(date +%s)
-            cargo test --release -- --test-threads=1
+            cargo test --locked --release -- --test-threads=1
             echo "релизные тесты: $(( $(date +%s) - t0 )) с"
           fi
 
       - name: Smoke test — box with through-hole to STEP + STL
         run: |
           mkdir -p examples_output
-          cargo run --release --bin qubite-cad
+          cargo run --locked --release --bin qubite-cad
           ls -la examples_output/
           test -s examples_output/demo.stp
           test -s examples_output/demo.stl
@@ -77,14 +77,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy (mcp)
-        run: cargo clippy --features mcp --all-targets -- -D warnings
+        run: cargo clippy --locked --features mcp --all-targets -- -D warnings
 
       - name: Test qc-mcp
-        run: cargo test --features mcp --test mcp -- --nocapture
+        run: cargo test --locked --features mcp --test mcp -- --nocapture
 
       - name: Smoke — dump-tools
         run: |
-          cargo build --release --features mcp --bin qc-mcp
+          cargo build --locked --release --features mcp --bin qc-mcp
           ./target/release/qc-mcp --dump-tools | head -c 200
           echo
           ./target/release/qc-mcp --dump-tools | grep -c '"name"'
@@ -99,9 +99,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (viewport)
-        run: cargo clippy --features viewport --all-targets -- -D warnings
+        run: cargo clippy --locked --features viewport --all-targets -- -D warnings
       - name: Test viewport
-        run: cargo test --features viewport --test viewport
+        run: cargo test --locked --features viewport --test viewport
 
   gui:
     # Окно eframe/egui: headless-тесты логики и сборка окна.
@@ -113,6 +113,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (gui)
-        run: cargo clippy --features gui --all-targets -- -D warnings
+        run: cargo clippy --locked --features gui --all-targets -- -D warnings
       - name: Test gui
-        run: cargo test --features gui --test gui
+        run: cargo test --locked --features gui --test gui

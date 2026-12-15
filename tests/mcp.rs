@@ -364,6 +364,206 @@ fn mcp_import_step_scenario() {
 }
 
 #[test]
+fn mcp_step_feature_path_is_sandboxed() {
+    let root = scratch_dir("step-sandbox");
+    fs::create_dir_all(root.join("in")).expect("создать in");
+    let cube = Solid::cube(
+        DVec3::new(-10.0, -10.0, -10.0),
+        DVec3::new(10.0, 10.0, 10.0),
+    );
+    io::export_step(&cube, &root.join("in").join("block.stp")).expect("экспорт STEP в root");
+
+    let outside_dir = scratch_dir("step-outside");
+    let outside_step = outside_dir.join("secret.stp");
+    io::export_step(&cube, &outside_step).expect("экспорт STEP вне root");
+    let outside_arg = outside_step.to_string_lossy().into_owned();
+
+    let mut client = Client::spawn(&root);
+    let created = client.call("new_part", json!({ "name": "sandbox" }));
+    assert_eq!(created["isError"], false, "{created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    // Абсолютный путь вне root — отказ без раскрытия существования файла.
+    let absolute = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "step", "path": outside_arg }
+        }),
+    );
+    assert_eq!(absolute["isError"], true, "абсолютный путь: {absolute}");
+    let absolute_error = &structured(&absolute)["error"];
+    assert_eq!(absolute_error["code"], "E_PATH");
+    let absolute_message = absolute_error["message"].as_str().unwrap_or("");
+    assert!(
+        !absolute_message.contains("secret") && !absolute_message.contains("не найден"),
+        "ошибка не должна раскрывать файл: {absolute_message}"
+    );
+
+    // «../» за пределы root — отказ.
+    let escape = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "step", "path": "../secret.stp" }
+        }),
+    );
+    assert_eq!(escape["isError"], true, "../ путь: {escape}");
+    assert_eq!(structured(&escape)["error"]["code"], "E_PATH", "{escape}");
+
+    // Несуществующий файл внутри root — тоже отказ (без паники).
+    let missing = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "step", "path": "in/missing.stp" }
+        }),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert_eq!(
+        structured(&missing)["error"]["code"],
+        "E_NOT_FOUND",
+        "{missing}"
+    );
+
+    // Симлинк наружу не обходит sandbox.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_step, root.join("link.stp")).expect("создать симлинк");
+        let symlink = client.call(
+            "add_feature",
+            json!({
+                "part_id": part_id,
+                "feature": { "type": "step", "path": "link.stp" }
+            }),
+        );
+        assert_eq!(symlink["isError"], true, "симлинк: {symlink}");
+        assert_eq!(structured(&symlink)["error"]["code"], "E_PATH", "{symlink}");
+    }
+
+    // Слишком большой STEP отклоняется по лимиту (64 МБ, файл разреженный).
+    let big = fs::File::create(root.join("big.stp")).expect("создать big.stp");
+    big.set_len(64 * 1024 * 1024 + 1).expect("размер big.stp");
+    drop(big);
+    let oversized = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "step", "path": "big.stp" }
+        }),
+    );
+    assert_eq!(oversized["isError"], true, "{oversized}");
+    assert_eq!(
+        structured(&oversized)["error"]["code"],
+        "E_LIMIT",
+        "{oversized}"
+    );
+
+    // Корректный относительный путь внутри root работает.
+    let valid = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "step", "path": "in/block.stp" }
+        }),
+    );
+    assert_eq!(valid["isError"], false, "валидный STEP: {valid}");
+    let volume = structured(&valid)["evaluation"]["geometry"]["volume_mm3"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!((volume - 8000.0).abs() < 1e-4, "объём: {valid}");
+
+    // update_feature с побегом из sandbox тоже отклоняется.
+    let patch_escape = client.call(
+        "update_feature",
+        json!({
+            "part_id": part_id,
+            "index": 0,
+            "patch": { "path": "../secret.stp" }
+        }),
+    );
+    assert_eq!(patch_escape["isError"], true, "{patch_escape}");
+    assert_eq!(
+        structured(&patch_escape)["error"]["code"],
+        "E_PATH",
+        "{patch_escape}"
+    );
+
+    // open_part: part.json с абсолютным или выходящим из root step.path — отказ.
+    let absolute_part = json!({
+        "schema_version": 2,
+        "name": "abs",
+        "units": "mm",
+        "features": [{
+            "id": 1,
+            "type": "step",
+            "path": outside_arg
+        }]
+    });
+    fs::write(
+        root.join("abs.json"),
+        serde_json::to_string(&absolute_part).expect("JSON"),
+    )
+    .expect("записать abs.json");
+    let opened_abs = client.call("open_part", json!({ "path": "abs.json" }));
+    assert_eq!(opened_abs["isError"], true, "{opened_abs}");
+    assert_eq!(
+        structured(&opened_abs)["error"]["code"],
+        "E_PATH",
+        "{opened_abs}"
+    );
+
+    let escape_part = json!({
+        "schema_version": 2,
+        "name": "esc",
+        "units": "mm",
+        "features": [{
+            "id": 1,
+            "type": "step",
+            "path": "../secret.stp"
+        }]
+    });
+    fs::write(
+        root.join("esc.json"),
+        serde_json::to_string(&escape_part).expect("JSON"),
+    )
+    .expect("записать esc.json");
+    let opened_escape = client.call("open_part", json!({ "path": "esc.json" }));
+    assert_eq!(opened_escape["isError"], true, "{opened_escape}");
+    assert_eq!(
+        structured(&opened_escape)["error"]["code"],
+        "E_PATH",
+        "{opened_escape}"
+    );
+
+    // Корректный part.json с относительным путём внутри root открывается.
+    let valid_part = json!({
+        "schema_version": 2,
+        "name": "valid",
+        "units": "mm",
+        "features": [{
+            "id": 1,
+            "type": "step",
+            "path": "in/block.stp"
+        }]
+    });
+    fs::write(
+        root.join("valid.json"),
+        serde_json::to_string(&valid_part).expect("JSON"),
+    )
+    .expect("записать valid.json");
+    let opened_valid = client.call("open_part", json!({ "path": "valid.json" }));
+    assert_eq!(opened_valid["isError"], false, "{opened_valid}");
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
 fn mcp_tools_cover_required_names() {
     let dir = scratch_dir("dump");
     let output = Command::new(env!("CARGO_BIN_EXE_qc-mcp"))

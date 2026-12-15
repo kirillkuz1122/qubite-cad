@@ -1270,11 +1270,31 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 return Err(ToolError::new(E_ARG, "поле path обязательно")
                     .with_path(format!("{BASE}/path")));
             };
-            if !path.as_str().is_some_and(|text| !text.trim().is_empty()) {
+            let Some(path_text) = path.as_str().filter(|text| !text.trim().is_empty()) else {
                 return Err(
                     ToolError::new(E_ARG, "path: ожидается непустой путь к STEP-файлу")
                         .with_path(format!("{BASE}/path")),
                 );
+            };
+            if path_text.contains('\0')
+                || path_text.starts_with('~')
+                || Path::new(path_text).is_absolute()
+            {
+                return Err(ToolError::new(
+                    E_PATH,
+                    "path: путь должен быть относительным внутри sandbox (без абсолютных путей, «~» и NUL)",
+                )
+                .with_path(format!("{BASE}/path")));
+            }
+            if path_text.len() > super::sandbox::MAX_PATH_LEN {
+                return Err(ToolError::new(
+                    E_LIMIT,
+                    format!(
+                        "path: путь длиннее предела {} символов",
+                        super::sandbox::MAX_PATH_LEN
+                    ),
+                )
+                .with_path(format!("{BASE}/path")));
             }
             optional_at(obj, BASE)?;
             if let Some(scale) = obj.get("scale").filter(|value| !value.is_null()) {

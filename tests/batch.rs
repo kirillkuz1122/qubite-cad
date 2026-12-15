@@ -237,13 +237,32 @@ fn batch_through_limits_evaluated_features() {
     let path = dir.join("plate.json");
     write_file(&path, PARAMETRIC_PART);
 
+    // --through 0: только первая фича (box 80×80×6), без отверстия.
+    let output = run(&["batch", as_arg(&path), "--through", "0", "--json"]);
+    assert_exit(&output, 0);
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("JSON");
+    let row = &rows[0];
+    assert_eq!(row["status"], "ok");
+    assert!((row["volume_mm3"].as_f64().unwrap() - 38_400.0).abs() < 0.5);
+
+    // --through 1: активны обе фичи (0-based включительно, как в measure/MCP).
     let output = run(&["batch", as_arg(&path), "--through", "1", "--json"]);
     assert_exit(&output, 0);
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("JSON");
     let row = &rows[0];
     assert_eq!(row["status"], "ok");
-    // Только box 80×80×6, без отверстия.
-    assert!((row["volume_mm3"].as_f64().unwrap() - 38_400.0).abs() < 0.5);
+    assert!((row["volume_mm3"].as_f64().unwrap() - expected_volume(80.0)).abs() < 0.5);
+
+    // --through за пределами истории — ошибка строки, а не молчаливый обрез.
+    let output = run(&["batch", as_arg(&path), "--through", "5", "--json"]);
+    assert_exit(&output, 5);
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(rows[0]["status"], "error");
+    assert!(
+        rows[0]["error"].as_str().unwrap().contains("вне диапазона"),
+        "{}",
+        rows[0]
+    );
 
     let output = run(&["batch", as_arg(&path), "--json"]);
     assert_exit(&output, 0);

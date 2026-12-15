@@ -26,7 +26,7 @@ pub struct BatchArgs {
     #[arg(long)]
     pub csv: bool,
 
-    /// Считать активными только первые N фич каждой детали.
+    /// Считать активной историю до фичи N включительно (0-based, как в MCP и measure).
     #[arg(long, value_name = "N")]
     pub through: Option<usize>,
 
@@ -105,12 +105,6 @@ impl BatchRow {
 
 /// `qc batch`: собирает все детали и печатает отчёт.
 pub fn run(cli: &Cli, args: &BatchArgs) -> Result<ExitCode, CadError> {
-    if args.through == Some(0) {
-        return Err(CadError::InvalidParameter(
-            "--through: ожидается число больше нуля".to_string(),
-        ));
-    }
-
     let mut files = Vec::new();
     for path in &args.paths {
         let metadata = fs::metadata(path).map_err(|source| {
@@ -239,8 +233,17 @@ fn process_file(path: &Path, through: Option<usize>, strict: bool) -> BatchRow {
         Ok(part) => part,
         Err(err) => return BatchRow::failed(path.to_path_buf(), name_hint, None, err.to_string()),
     };
-    if let Some(limit) = through {
-        part.rollback = Some(limit.min(part.features.len()));
+    if let Some(last) = through {
+        let len = part.features.len();
+        if last >= len {
+            return BatchRow::failed(
+                path.to_path_buf(),
+                name_hint,
+                Some(len),
+                format!("through: индекс {last} вне диапазона фич (всего {len})"),
+            );
+        }
+        part.rollback = Some(last + 1);
     }
     let features = part.features.len();
     let name = if part.name.is_empty() {

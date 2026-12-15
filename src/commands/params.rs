@@ -128,7 +128,7 @@ fn run_list(cli: &Cli, args: &ParamsListArgs) -> Result<ExitCode, CadError> {
         .unwrap_or("")
         .to_string();
     let table = expr::resolve_parameters_detailed(&parameters);
-    let ok = table.errors.is_empty();
+    let ok = table.errors.is_empty() && table.fatal.is_none();
 
     if cli.json {
         let mut rows = Vec::new();
@@ -142,7 +142,12 @@ fn run_list(cli: &Cli, args: &ParamsListArgs) -> Result<ExitCode, CadError> {
                 "expression": expression,
                 "value": table.values.get(param_name).map(|v| json!(v)).unwrap_or(Value::Null),
                 "unit": unit,
-                "error": table.errors.get(param_name).map(|e| json!(e.to_string())).unwrap_or(Value::Null),
+                "error": table
+                    .errors
+                    .get(param_name)
+                    .map(|e| json!(e.to_string()))
+                    .or_else(|| table.fatal.as_ref().map(|e| json!(e.to_string())))
+                    .unwrap_or(Value::Null),
             }));
         }
         print_json(&json!({
@@ -153,11 +158,17 @@ fn run_list(cli: &Cli, args: &ParamsListArgs) -> Result<ExitCode, CadError> {
             "ok": ok,
         }))?;
     } else if cli.quiet {
+        if let Some(err) = &table.fatal {
+            eprintln!("{err}");
+        }
         for (param_name, err) in &table.errors {
             eprintln!("{param_name}: {err}");
         }
     } else {
         println!("Параметры «{name}»:");
+        if let Some(err) = &table.fatal {
+            println!("  ошибка: {err}");
+        }
         if parameters.is_empty() {
             println!("  параметров нет");
         } else {
