@@ -503,6 +503,7 @@ impl QcApp {
 
     pub(super) fn clear_studio_project(&mut self) {
         self.assembly = None;
+        self.part_document = None;
         self.cancel_studio_operation();
         self.part = None;
         self.part_path = None;
@@ -643,11 +644,15 @@ impl QcApp {
     }
 
     pub(super) fn open_save_as(&mut self) {
-        self.save_as_path = if self.assembly.is_some() {
+        self.save_as_path = if self.assembly.is_some() || self.part_document.is_some() {
             self.part_path
                 .as_deref()
                 .unwrap_or_else(|| Path::new("assembly.qcad.json"))
-                .with_file_name("assembly-copy.qcad.json")
+                .with_file_name(if self.assembly.is_some() {
+                    "assembly-copy.qcad.json"
+                } else {
+                    "part-copy.qcad.json"
+                })
                 .display()
                 .to_string()
         } else {
@@ -689,6 +694,8 @@ impl QcApp {
         };
         let outcome = if self.assembly.is_some() {
             self.save_assembly_copy(&target).map(|()| true)
+        } else if self.part_document.is_some() {
+            self.save_project_part(&target).map(|()| true)
         } else {
             self.try_save_as(&target, overwrite)
         };
@@ -910,7 +917,10 @@ impl QcApp {
 impl QcApp {
     /// Проверяет, не пора ли записать автосохранение текущей детали.
     pub(crate) fn poll_autosave(&mut self) {
-        if self.part.is_none() || self.change_seq == self.autosaved_seq {
+        if self.part.is_none()
+            || self.part_document.is_some()
+            || self.change_seq == self.autosaved_seq
+        {
             return;
         }
         let now = self.now_secs();

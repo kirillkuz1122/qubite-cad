@@ -1222,3 +1222,85 @@ fn workbench_legacy_extrude_does_not_offer_saved_exact_sketch_edit() {
     );
     assert!(test.contains("Высота, мм"));
 }
+
+#[test]
+fn workbench_saved_sketch_edit_roundtrips_an_actual_browser_part_document() {
+    use crate::document::Document;
+
+    let fixture = GuardFixture::new();
+    let path = fixture.path("browser-edit.qcad.json");
+    // Actual browser-generated geometry, with non-default wrapper fields
+    // and formulas added here to prove they survive native sketch editing.
+    let mut source: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/browser-circle-edit.qcad.json"
+    ))
+    .unwrap();
+    source["name"] = serde_json::json!("Контроль обмена");
+    source["root"] = serde_json::json!(7);
+    source["next_component_id"] = serde_json::json!(19);
+    source["next_instance_id"] = serde_json::json!(11);
+    source["parameters"] = serde_json::json!({"project_note":"2+2"});
+    source["components"][0]["id"] = serde_json::json!(7);
+    source["components"][0]["name"] = serde_json::json!("Исходный компонент");
+    let part = &mut source["components"][0]["body"]["part"];
+    part["parameters"] = serde_json::json!({"thick":5.0,"hole_y":-2.0});
+    part["features"][0]["height"] = serde_json::json!("thick");
+    part["features"][0]["profile"]["sketch"]["points"][0]["xy"][1] = serde_json::json!("hole_y");
+    fs::write(&path, serde_json::to_string(&source).unwrap()).unwrap();
+    let before_disk = fs::read(&path).unwrap();
+    let (wrapped_before, _) = Document::open_project(&path).unwrap();
+    let before: serde_json::Value =
+        serde_json::from_str(&wrapped_before.to_json().unwrap()).unwrap();
+
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.app.set_recent_path(fixture.path("recent.json"));
+    test.app.load_part(&path).unwrap();
+    test.idle();
+    let source_volume = test.app.volume().unwrap();
+    test.click_text("01 Эскиз");
+    test.click_text("Редактировать эскиз");
+    test.click_sketch([7.0, -2.0]);
+    assert!(test.contains("hole_y = -2"));
+    test.set_numeric_text("qc-saved-sketch-first", "8,25");
+    test.click_text("Точка №1");
+    test.click_text("Радиус окружности №1");
+    test.set_numeric_text("qc-saved-sketch-first", "7.25");
+    test.click_text("К предпросмотру правки");
+    assert!(
+        test.app
+            .operation
+            .as_ref()
+            .and_then(OperationDraft::preview_mesh)
+            .is_some()
+    );
+    assert_eq!(test.app.volume(), Some(source_volume));
+    assert_eq!(fs::read(&path).unwrap(), before_disk);
+
+    test.click_text("Применить к эскизу");
+    assert!(test.app.has_unsaved_changes());
+    assert_eq!(test.app.part_path.as_deref(), Some(path.as_path()));
+    let final_volume = (56.0 * 30.0 - std::f64::consts::PI * 7.25_f64.powi(2)) * 5.0;
+    assert!((test.app.volume().unwrap() - final_volume).abs() < 1e-6);
+    assert_eq!(fs::read(&path).unwrap(), before_disk);
+    test.key(Key::S, Modifiers::COMMAND);
+    assert!(!test.app.has_unsaved_changes(), "{:?}", test.app.status());
+
+    let (wrapped_after, _) = Document::open_project(&path).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&wrapped_after.to_json().unwrap()).unwrap();
+    let mut expected = before;
+    let sketch = &mut expected["components"][0]["body"]["part"]["features"][0]["profile"]["sketch"];
+    sketch["points"][0]["xy"][0] = serde_json::json!(8.25);
+    sketch["holes"][0]["curves"][0]["radius"] = serde_json::json!(7.25);
+    assert_eq!(
+        saved, expected,
+        "wrapper, counters, all IDs, plane and formulas are unchanged"
+    );
+
+    let mut reopened = QcApp::new(None);
+    reopened.set_recent_path(fixture.path("reopened-recent.json"));
+    reopened.load_part(&path).unwrap();
+    assert_eq!(reopened.part().unwrap().features[0].id, 1);
+    assert!((reopened.volume().unwrap() - final_volume).abs() < 1e-6);
+    reopened.set_parameter("thick", "7").unwrap();
+    assert!((reopened.volume().unwrap() - final_volume / 5.0 * 7.0).abs() < 1e-6);
+}

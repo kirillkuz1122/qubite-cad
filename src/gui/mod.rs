@@ -62,6 +62,7 @@ pub use storage::*;
 mod assembly;
 mod direct_viewport;
 mod face_probe;
+mod part_document;
 mod render;
 use render::*;
 mod operation;
@@ -664,6 +665,7 @@ impl UndoStack {
 pub struct QcApp {
     part: Option<Part>,
     assembly: Option<assembly::AssemblyWorkspace>,
+    part_document: Option<part_document::PartDocument>,
     studio: StudioState,
     operation: Option<OperationDraft>,
     /// Камера отрисованного изображения, чтобы попадание при орбите не опережало кадр.
@@ -821,6 +823,7 @@ impl QcApp {
         let mut app = Self {
             part: None,
             assembly: None,
+            part_document: None,
             studio: StudioState::default(),
             operation: None,
             frame_camera: None,
@@ -1059,8 +1062,8 @@ impl QcApp {
     /// камеру. При ошибке статус становится [`Status::Error`], а уже
     /// показанная деталь остаётся на экране.
     pub fn load_part(&mut self, path: &Path) -> Result<(), CadError> {
-        if assembly::is_assembly_path(path) {
-            return self.open_assembly_file(path);
+        if crate::document::is_project_path(path) {
+            return self.open_project_file(path);
         }
         let part = match Part::from_file(path) {
             Ok(part) => part,
@@ -1114,8 +1117,8 @@ impl QcApp {
                     Some(FeatureStatus::Error { message }) => Some(message.clone()),
                     _ => None,
                 });
-            return self.fail(CadError::StepImport(
-                reason.unwrap_or_else(|| "не удалось построить тело из STEP".to_string()),
+            return self.fail(CadError::InvalidParameter(
+                reason.unwrap_or_else(|| "не удалось построить полное тело".to_string()),
             ));
         }
         let meshed = match Self::report_mesh(&report) {
@@ -1129,6 +1132,7 @@ impl QcApp {
         self.studio.picked_point = None;
         self.eval_cache = cache;
         self.assembly = None;
+        self.part_document = None;
         self.part = Some(part);
         self.apply_report_parts(report, meshed);
         if let Some(stats) = self.stats {
@@ -1735,6 +1739,14 @@ impl QcApp {
     }
 
     fn write_saved_part(&mut self, path: &Path, replace: bool) -> Result<(), CadError> {
+        if self.part_document.is_some() {
+            return self.save_project_part(path);
+        }
+        if crate::document::is_project_path(path) {
+            return Err(CadError::InvalidParameter(
+                "Обычная деталь сохраняется как part.json, а не как .qcad.json".into(),
+            ));
+        }
         let mut part = self.part.clone().ok_or_else(|| {
             CadError::InvalidParameter("нет загруженной детали — сохранять нечего".into())
         })?;
@@ -1840,6 +1852,8 @@ impl QcApp {
                 mode: Mode::Add,
             }],
         );
+        self.part_document = None;
+        self.assembly = None;
         self.part_path = None;
         self.pending_restore = None;
         self.path_input = "part.json".to_string();
@@ -2339,7 +2353,10 @@ impl QcApp {
         if self.assembly.is_none() {
             self.poll_palette_open(ui.ctx());
         }
-        if self.part.is_some() && self.change_seq != self.autosaved_seq {
+        if self.part.is_some()
+            && self.part_document.is_none()
+            && self.change_seq != self.autosaved_seq
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
 
@@ -2857,7 +2874,7 @@ impl QcApp {
                 egui::Modal::new(egui::Id::unique("qc-save-as")).show(ctx, |ui| {
                     ui.set_min_width(420.0);
                     ui.heading("Сохранить как");
-                    ui.label(if self.assembly.is_some() {
+                    ui.label(if self.assembly.is_some() || self.part_document.is_some() {
                         "Путь к новой копии .qcad.json:"
                     } else {
                         "Путь для сохранения part.json:"

@@ -153,9 +153,12 @@ impl AssemblyWorkspace {
 }
 
 impl QcApp {
-    pub(super) fn open_assembly_file(&mut self, path: &Path) -> Result<(), CadError> {
+    pub(super) fn open_assembly_document(
+        &mut self,
+        path: &Path,
+        doc: Document,
+    ) -> Result<(), CadError> {
         let candidate = (|| {
-            let doc = Document::from_file(path).map_err(document_error)?;
             let session = AssemblySession::new(doc).map_err(document_error)?;
             let (leaves, mesh, bounds) = leaf_geometry(&session)?;
             Ok((
@@ -215,7 +218,7 @@ impl QcApp {
         let Some(workspace) = self.assembly.as_ref() else {
             return Ok(());
         };
-        if !is_assembly_path(target) {
+        if !crate::document::is_project_path(target) {
             return Err(CadError::InvalidParameter(
                 "укажите новое имя в формате .qcad.json".into(),
             ));
@@ -374,12 +377,6 @@ impl QcApp {
         self.run_action(action, ui.ctx());
         self.flush_close(ui.ctx());
     }
-}
-
-pub(super) fn is_assembly_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".qcad.json"))
 }
 
 #[cfg(test)]
