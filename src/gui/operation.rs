@@ -132,7 +132,7 @@ struct OperationPreview {
     report: EvalReport,
     stats: ModelStats,
     mesh: MeshData,
-    face_ids: Vec<u64>,
+    provenance: crate::viewport::MeshProvenance,
 }
 
 impl OperationDraft {
@@ -472,7 +472,7 @@ impl QcApp {
         let face_probe::PartMesh {
             stats,
             mesh,
-            face_ids,
+            provenance,
         } = face_probe::PartMesh::new(solid)?;
         Ok(OperationPreview {
             part,
@@ -480,7 +480,7 @@ impl QcApp {
             report,
             stats,
             mesh,
-            face_ids,
+            provenance,
         })
     }
 
@@ -531,7 +531,7 @@ impl QcApp {
             Some(face_probe::PartMesh {
                 stats: preview.stats,
                 mesh: preview.mesh,
-                face_ids: preview.face_ids,
+                provenance: preview.provenance,
             }),
         );
         if let Some(snapshot) = snapshot {

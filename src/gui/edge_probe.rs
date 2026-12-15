@@ -1,13 +1,13 @@
-//! Ephemeral Part edge inspection. The first slice only admits native bodies
-//! whose B-rep edges are known straight, so projection and length need no
-//! unbounded kernel sampling. Tessellation is used only as a visibility test.
+//! Ephemeral Part edge inspection for a native box or a geometrically
+//! verified rectangular extrusion. The actual B-rep edges are straight;
+//! tessellation is used only as a visibility test.
 
 use std::collections::{BTreeMap, HashMap};
 
-use cadrum::DVec3;
+use cadrum::{DVec3, Edge};
 use glam::{Vec3, Vec4};
 
-use crate::topology::{EdgePick, TopologySnapshot};
+use crate::topology::{EdgePick, TopologySnapshot, located_prism::LocatedPrism};
 
 use super::*;
 
@@ -27,9 +27,9 @@ pub(super) fn supports_part(part: &Part) -> bool {
     if features.next().is_some() {
         return false;
     }
-    // A native Box has distinct located edge/face topology with straight
-    // endpoints. Even a rectangular extrusion can reuse cap TShape IDs:
-    // accepting that requires a location-aware mesh provenance contract.
+    // Only the native Box uses the legacy raw-tag adjacency path.
+    // Rectangular extrusions may share cap TShape IDs and therefore use
+    // the separately verified located constructor.
     matches!(
         &feature.kind,
         FeatureKind::Box {
@@ -74,15 +74,7 @@ impl EdgeProbe {
             if edges.len() == MAX_EDGES || indices.insert(edge.id(), edges.len()).is_some() {
                 return None;
             }
-            let endpoints = [edge.start_point(), edge.end_point()].map(to_vec3);
-            if endpoints.iter().any(|p| !p.is_finite()) || endpoints[0] == endpoints[1] {
-                return None;
-            }
-            edges.push(Segment {
-                pick,
-                endpoints,
-                adjacent_faces: 0,
-            });
+            edges.push(Segment::new(pick, edge, 0)?);
         }
         if edges.is_empty() {
             return None;
@@ -97,6 +89,17 @@ impl EdgeProbe {
             .iter()
             .all(|edge| edge.adjacent_faces != 0)
             .then_some(Self { edges })
+    }
+
+    pub(super) fn from_located(prism: &LocatedPrism) -> Option<Self> {
+        let edges = prism
+            .edge_boundaries()
+            .map(|(pick, adjacent)| {
+                let edge = prism.snapshot().resolve_edge(&pick).ok()?;
+                Segment::new(pick, edge, adjacent)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (edges.len() == MAX_EDGES).then_some(Self { edges })
     }
 
     pub(super) fn pick(
@@ -170,6 +173,17 @@ impl EdgeProbe {
         (length.is_finite() && length > 0.0).then_some(EdgeDetails {
             length,
             point: hit.world.to_array(),
+        })
+    }
+}
+
+impl Segment {
+    fn new(pick: EdgePick, edge: &Edge, adjacent_faces: u64) -> Option<Self> {
+        let endpoints = [edge.start_point(), edge.end_point()].map(to_vec3);
+        (endpoints.iter().all(|p| p.is_finite()) && endpoints[0] != endpoints[1]).then_some(Self {
+            pick,
+            endpoints,
+            adjacent_faces,
         })
     }
 }

@@ -1193,18 +1193,13 @@ impl QcApp {
             Some(face_probe::PartMesh {
                 stats,
                 mesh,
-                face_ids,
+                provenance,
             }) => {
                 if report.failed_at.is_none()
                     && let Some(solid) = &report.solid
                 {
-                    let straight = self.part.as_ref().is_some_and(edge_probe::supports_part);
-                    self.face_probe = face_probe::FaceProbe::new(
-                        solid,
-                        face_ids,
-                        mesh.triangle_count(),
-                        straight,
-                    );
+                    self.face_probe =
+                        face_probe::FaceProbe::new(solid, self.part.as_ref(), &mesh, provenance);
                 }
                 self.mesh = Some(mesh);
                 self.stats = Some(stats);

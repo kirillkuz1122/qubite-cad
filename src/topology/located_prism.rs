@@ -64,6 +64,17 @@ impl LocatedPrism {
     pub fn from_part(part: &Part) -> Result<Self> {
         let bounds = Bounds::from_part(part)?;
         let solid = part.evaluate().map_err(LocatedPrismError::Evaluate)?;
+        Self::verify(bounds, solid)
+    }
+
+    /// The caller must pass the successful current evaluation of this Part.
+    /// No kernel evaluation or meshing happens here.
+    #[cfg(feature = "gui")]
+    pub(crate) fn from_evaluated(part: &Part, solid: &Solid) -> Result<Self> {
+        Self::verify(Bounds::from_part(part)?, solid.shallow())
+    }
+
+    fn verify(bounds: Bounds, solid: Solid) -> Result<Self> {
         let snapshot = TopologySnapshot::new(solid);
         let mut edges = BTreeMap::new();
         for (pick, edge) in snapshot.edges() {
@@ -147,7 +158,46 @@ impl LocatedPrism {
         })
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn render_face_slots(
+        &self,
+        vertices: &[DVec3],
+        indices: &[u32],
+    ) -> Result<Vec<u32>> {
+        let indices: &[u32; 36] = indices
+            .try_into()
+            .map_err(|_| LocatedPrismError::Unverifiable)?;
+        self.bind_triangle_slots(vertices, &indices.map(|i| i as usize))
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn edge_boundaries(&self) -> impl Iterator<Item = (EdgePick, u64)> + '_ {
+        self.edges.iter().map(|(key, edge)| {
+            let pair = (1 << key[0]) | (1 << key[1]);
+            let adjacent = FACE_CORNERS
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, side)| pair & !side == 0)
+                .fold(0, |mask, (slot, _)| mask | (1 << slot));
+            (edge.clone(), adjacent)
+        })
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn into_render_scope(self) -> (TopologySnapshot, Vec<FacePick>) {
+        (self.snapshot, self.faces.into())
+    }
+
     fn bind_triangles(&self, vertices: &[DVec3], indices: &[usize]) -> Result<Vec<FacePick>> {
+        self.bind_triangle_slots(vertices, indices).map(|slots| {
+            slots
+                .into_iter()
+                .map(|slot| self.faces[slot as usize].clone())
+                .collect()
+        })
+    }
+
+    fn bind_triangle_slots(&self, vertices: &[DVec3], indices: &[usize]) -> Result<Vec<u32>> {
         if indices.len() != 36 || vertices.len() > 24 {
             return Err(LocatedPrismError::Unverifiable);
         }
@@ -177,7 +227,7 @@ impl LocatedPrism {
             } else {
                 first[side] = Some(corners);
             }
-            faces.push(self.faces[side].clone());
+            faces.push(side as u32);
         }
         if !complete.into_iter().all(|side| side) {
             return Err(LocatedPrismError::Unverifiable);

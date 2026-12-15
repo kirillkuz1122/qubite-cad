@@ -3,6 +3,8 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use cadrum::SurfaceKind;
 
+use crate::{topology::located_prism::LocatedPrism, viewport::MeshProvenance};
+
 use super::{
     edge_probe::{EdgeDetails, EdgeProbe, MAX_TRIANGLES},
     *,
@@ -11,17 +13,17 @@ use super::{
 pub(super) struct PartMesh {
     pub(super) stats: ModelStats,
     pub(super) mesh: MeshData,
-    pub(super) face_ids: Vec<u64>,
+    pub(super) provenance: MeshProvenance,
 }
 
 impl PartMesh {
     pub(super) fn new(solid: &Solid) -> Result<Self, CadError> {
         let stats = ModelStats::from_solid(solid);
-        let (mesh, face_ids) = MeshData::from_solid_with_face_ids(solid, stats.tolerance)?;
+        let (mesh, provenance) = MeshData::from_solid_with_provenance(solid, stats.tolerance)?;
         Ok(Self {
             stats,
             mesh,
-            face_ids,
+            provenance,
         })
     }
 }
@@ -46,11 +48,30 @@ pub(super) struct FaceProbe {
 impl FaceProbe {
     pub(super) fn new(
         solid: &Solid,
-        face_ids: Vec<u64>,
-        triangles: usize,
-        straight: bool,
+        part: Option<&Part>,
+        mesh: &MeshData,
+        provenance: MeshProvenance,
     ) -> Option<Self> {
-        if triangles == 0 || face_ids.len() != triangles {
+        let triangles = mesh.triangle_count();
+        if triangles == 0 {
+            return None;
+        }
+        let MeshProvenance {
+            face_ids,
+            small_mesh_world_vertices,
+        } = provenance;
+        // A proven located profile does not consult the colliding raw IDs.
+        // Fall back to the original face/box logic on any unsupported result.
+        if let Some(part) = part
+            && let Some(vertices) = small_mesh_world_vertices
+            && let Ok(prism) = LocatedPrism::from_evaluated(part, solid)
+            && let Ok(by_triangle) = prism.render_face_slots(&vertices, &mesh.indices)
+        {
+            let edges = EdgeProbe::from_located(&prism);
+            let (snapshot, picks) = prism.into_render_scope();
+            return Some(Self::with_scope(snapshot, picks, by_triangle, edges));
+        }
+        if face_ids.len() != triangles {
             return None;
         }
         let snapshot = crate::topology::TopologySnapshot::new(solid.shallow());
@@ -74,12 +95,21 @@ impl FaceProbe {
             .into_iter()
             .map(|id| ids.get(&id).copied().unwrap_or(u32::MAX))
             .collect();
-        let edges = if straight && triangles <= MAX_TRIANGLES {
+        let edges = if part.is_some_and(edge_probe::supports_part) && triangles <= MAX_TRIANGLES {
             EdgeProbe::new(&snapshot, &ids)
         } else {
             None
         };
-        Some(Self {
+        Some(Self::with_scope(snapshot, picks, by_triangle, edges))
+    }
+
+    fn with_scope(
+        snapshot: crate::topology::TopologySnapshot,
+        picks: Vec<crate::topology::FacePick>,
+        by_triangle: Vec<u32>,
+        edges: Option<EdgeProbe>,
+    ) -> Self {
+        Self {
             snapshot,
             picks,
             edges,
@@ -88,7 +118,7 @@ impl FaceProbe {
             by_triangle,
             selected: None,
             presented: false,
-        })
+        }
     }
 
     pub(super) fn invalidate(&mut self) {

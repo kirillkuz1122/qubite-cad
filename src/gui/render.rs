@@ -994,43 +994,121 @@ mod face_probe_tests {
         );
     }
 
-    #[test]
-    fn exact_extrusion_with_shared_cap_ids_stays_face_only() {
+    fn located_rectangle_model() -> QcApp {
+        let mut file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/located-rectangular-extrusion.json"
+        ))
+        .unwrap();
+        file["features"][0]["profile"]["sketch"]["relations"] = serde_json::json!({
+            "version": 1,
+            "next_relation_id": 4,
+            "items": [
+                {"id": 1, "type": "fixed", "point": 1, "xy": [0.0, 0.0]},
+                {"id": 2, "type": "horizontal", "line": 1},
+                {"id": 3, "type": "vertical", "line": 2}
+            ]
+        });
         let mut app = QcApp::new(None);
-        app.load_part_str(r#"{
-            "schema_version":2, "name":"Plate", "units":"mm",
-            "features":[{"id":1,"type":"extrude","height":2,"profile":{
-                "type":"sketch_v1","sketch":{
-                    "points":[{"id":1,"xy":[0,0]},{"id":2,"xy":[9,0]},{"id":3,"xy":[9,6]},{"id":4,"xy":[0,6]}],
-                    "outer":{"id":1,"curves":[{"type":"line","id":1,"start":1,"end":2},
-                        {"type":"line","id":2,"start":2,"end":3},{"type":"line","id":3,"start":3,"end":4},
-                        {"type":"line","id":4,"start":4,"end":1}]}
-                }
-            }}]
-        }"#).unwrap();
-        let solid = app.solid().unwrap();
-        let mut face_ids: Vec<_> = solid.iter_face().map(|face| face.id()).collect();
-        face_ids.sort_unstable();
+        app.load_part_str(&file.to_string()).unwrap();
+        app.camera.eye = [35.0, 23.0, 29.0];
+        app.camera.target = [4.5, 3.0, 1.0];
+        app.camera.up = [0.0, 0.0, 1.0];
+        app
+    }
+
+    #[test]
+    fn rectangular_caps_ignore_shared_ids_and_located_edges_refuse_hidden_or_stale_hits() {
+        let mut app = located_rectangle_model();
+        let before = app.part.as_ref().unwrap().to_json().unwrap();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let size = target_size(rect, 1.0);
+        let aspect = size.0 as f32 / size.1 as f32;
+        let present = |app: &mut QcApp| {
+            app.frame_camera = Some(app.camera);
+            app.view_size = size;
+            app.dirty = false;
+            app.mark_face_probe_presented(true);
+        };
+        // Same raw TShape ID, different real mesh cap positions.
+        {
+            let solid = app.solid().unwrap();
+            let mut caps = solid
+                .iter_face()
+                .filter(|face| face.center().z == 0.0 || face.center().z == 2.0);
+            assert_eq!(caps.next().unwrap().id(), caps.next().unwrap().id());
+        }
+        for (eye_z, cap_z) in [(16.0, 2.0), (-16.0, 0.0)] {
+            app.camera.eye = [4.5, 3.0, eye_z];
+            app.camera.up = [0.0, 1.0, 0.0];
+            present(&mut app);
+            app.viewport_primary_click(rect, size, rect.center());
+            let face = app.fresh_face_details().expect("located cap");
+            assert_eq!(face.kind, "Плоскость");
+            assert!((face.area - 54.0).abs() < 1e-8);
+            assert!((app.studio.picked_point.unwrap()[2] - cap_z).abs() < 1e-3);
+        }
+
+        let probe = app.face_probe.as_mut().unwrap();
+        assert!(probe.edges.is_some());
+        probe.set_edge_mode(true);
+        app.camera.eye = [35.0, 23.0, 29.0];
+        app.camera.up = [0.0, 0.0, 1.0];
+        present(&mut app);
+        let front = screen_point(app.camera, rect, aspect, [9.0, 3.0, 2.0]).unwrap();
+        app.viewport_primary_click(rect, size, front);
+        let edge = app.fresh_edge_details().expect("located top edge");
+        assert!((edge.length - 6.0).abs() < 1e-8);
+        assert!((edge.point[2] - 2.0).abs() < 1e-4);
+
+        app.camera.eye = [4.5, 3.0, 16.0];
+        app.camera.up = [0.0, 1.0, 0.0];
+        app.viewport_primary_click(rect, size, front);
+        assert!(app.fresh_edge_details().is_none());
+        assert!(!app.face_probe.as_ref().unwrap().presented);
+        present(&mut app);
+
+        let back = screen_point(app.camera, rect, aspect, [9.0, 3.0, 0.0]).unwrap();
+        let probe = app.face_probe.as_ref().unwrap();
+        let geom = probe
+            .edges
+            .as_ref()
+            .unwrap()
+            .pick(
+                probe.snapshot(),
+                app.camera,
+                rect,
+                aspect,
+                back,
+                |_, _, _| true,
+            )
+            .expect("located edge is a screen candidate before the depth check");
+        assert!(geom.point[2].abs() < 1e-4);
+        app.viewport_primary_click(rect, size, back);
         assert!(
-            face_ids.windows(2).any(|ids| ids[0] == ids[1]),
-            "the two spatially distinct extrusion caps share an OCCT TShape ID"
+            app.fresh_edge_details().is_none(),
+            "bottom edge is hidden by the top cap"
         );
-        let edges: Vec<_> = solid.iter_edge().collect();
-        assert!(
-            edges
-                .iter()
-                .enumerate()
-                .any(|(i, a)| edges[i + 1..].iter().any(|b| a.id() == b.id()
-                    && a.start_point() != b.start_point()
-                    && a.start_point() != b.end_point())),
-            "top and bottom also share positioned edge IDs"
-        );
-        assert!(app.face_probe.as_ref().unwrap().edges.is_none());
+        assert_eq!(app.part.as_ref().unwrap().to_json().unwrap(), before);
+
         app.load_part_str(include_str!(
             "../../examples/parts/controller-cover-exact.json"
         ))
         .unwrap();
         assert!(app.face_probe.as_ref().unwrap().edges.is_none());
+    }
+
+    #[test]
+    fn presented_viewport_reports_located_rectangle_edge_length_from_egui_input() {
+        let mut app = located_rectangle_model();
+        let before = app.part.as_ref().unwrap().to_json().unwrap();
+        app.face_probe.as_mut().unwrap().set_edge_mode(true);
+        if click_presented_viewport(&mut app, Some([9.0, 3.0, 2.0])) {
+            let edge = app
+                .fresh_edge_details()
+                .expect("real viewport selects located edge");
+            assert!((edge.length - 6.0).abs() < 1e-8);
+        }
+        assert_eq!(app.part.as_ref().unwrap().to_json().unwrap(), before);
     }
 
     fn click_presented_viewport(app: &mut QcApp, target: Option<[f32; 3]>) -> bool {
