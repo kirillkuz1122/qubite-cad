@@ -61,6 +61,7 @@
 .cad-view-tools{left:50%;bottom:10px;transform:translateX(-50%);padding:3px}
 .cad-view-tools button{border-color:transparent;background:transparent}
 .cad-inspector dl{margin:0 0 8px}
+.cad-inspector-note{margin:8px 0;color:var(--cad-mute);overflow-wrap:anywhere}
 .cad-inspector dl>div{display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;background:var(--cad-row);border-radius:5px;padding:6px}
 .cad-inspector dd{margin:0;text-align:right;font-family:'Fira Code',ui-monospace,monospace}
 .cad-inspector form{padding:8px 0 0;border-top:1px solid var(--cad-line)}

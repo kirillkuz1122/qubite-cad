@@ -77,6 +77,7 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
         <section class="cad-inspector" aria-label="Инспектор" tabindex="-1">
           <small>ИНСПЕКТОР / ВЫБОР</small><h2 data-field="inspect-title">Ничего не выбрано</h2>
           <dl data-field="dims"></dl>
+          <p data-field="edit-blocked" class="cad-inspector-note" hidden></p>
           <form hidden>
             <label>Ширина X, мм<input name="x_mm" type="number" step="any" min=".25" max="500" required></label>
             <label>Глубина Y, мм<input name="y_mm" type="number" step="any" min=".25" max="500" required></label>
@@ -145,6 +146,9 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
     field('history').replaceChildren(...(result?.history??[]).map(f=>item(f,'arrow-up-from-line')));
     const params=result?.history.find(f=>f.id===selected);
     field('inspect-title').textContent=edit?'Выдавливание':params?.name??(result?'Тело детали':'Ничего не выбрано');
+    const reason=field('edit-blocked');
+    reason.textContent=params?.edit_blocked??'';
+    reason.hidden=!reason.textContent;
     const dl=field('dims');
     const dims=result?.shown.dimensions??[];
     dl.replaceChildren(...dims.map((v,i)=>{

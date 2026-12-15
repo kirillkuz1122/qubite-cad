@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 const MAX_REQUEST: usize = 96 * 1024;
 const MAX_FEATURES: usize = 24;
 const MAX_TRIANGLES: usize = 40_000;
+const EXPRESSION_EDIT_BLOCK: &str = "Эта операция содержит формулы. Их можно просмотреть, но редактирование в веб-версии пока недоступно.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +161,12 @@ fn revise(doc: Option<Document>, x: f64, y: f64, h: f64, id: Option<u32>) -> Res
         }
         (Some(mut doc), Some(id)) => {
             let mut part = checked_part(&doc)?.clone();
+            // The numeric FeatureKind is the evaluated view. Saving the Part
+            // overlays source formulas on it; do not silently flatten them or
+            // accept an edit that would be reverted by normalization.
+            if part.feature_expression_source(id).is_some() {
+                return Err(EXPRESSION_EDIT_BLOCK.into());
+            }
             let f = part
                 .features
                 .iter_mut()
@@ -183,10 +190,24 @@ fn revise(doc: Option<Document>, x: f64, y: f64, h: f64, id: Option<u32>) -> Res
 
 fn describe(doc: &Document) -> Result<Value> {
     let part = checked_part(doc)?;
-    let history: Vec<Value> = part.features.iter().map(|f| {
-        json!({"id": f.id, "name":f.name.as_deref().unwrap_or(f.kind.display_name()),
-               "kind": f.kind.type_name(), "rectangle": if f.enabled { own_rectangle(&f.kind) } else {None}})
-    }).collect();
+    let history: Vec<Value> = part
+        .features
+        .iter()
+        .map(|f| {
+            let has_formula = part.feature_expression_source(f.id).is_some();
+            let rectangle = f.enabled.then(|| own_rectangle(&f.kind)).flatten();
+            json!({
+                "id": f.id, "name":f.name.as_deref().unwrap_or(f.kind.display_name()),
+                "kind": f.kind.type_name(),
+                "rectangle": if has_formula { None } else { rectangle },
+                "edit_blocked": if has_formula && rectangle.is_some() {
+                    Some(EXPRESSION_EDIT_BLOCK)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
     let mut bodies = doc
         .build_bodies()
         .map_err(|_| "Ядро не смогло построить деталь.")?

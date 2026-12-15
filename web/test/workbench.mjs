@@ -133,6 +133,25 @@ try {
   assert.equal(doc.components[0].body.part.features[0].height,14);
   if(process.env.QUBITE_WEB_SCREENSHOT)await page.screenshot({path:process.env.QUBITE_WEB_SCREENSHOT});
 
+  const formulaDoc=structuredClone(doc);
+  formulaDoc.components[0].body.part.features[0].height='2+6';
+  const formulaJson=JSON.stringify(formulaDoc);
+  const formulaOpened=direct({version:1,action:{id:'document.open'},document:formulaJson});
+  const height=Math.max(...formulaOpened.mesh.positions.map(p=>p[2]))-Math.min(...formulaOpened.mesh.positions.map(p=>p[2]));
+  assert.equal(height,8);
+  assert.equal(JSON.parse(formulaOpened.document).components[0].body.part.features[0].height,'2+6');
+  assert.equal(formulaOpened.history[0].rectangle,null);
+  assert.match(formulaOpened.history[0].edit_blocked,/содержит формулы/);
+  const replacement=direct({version:1,action:{id:'solid.extrude',profile,height:14},document:formulaOpened.document,feature_id:1});
+  assert.match(replacement.error,/содержит формулы/);
+  assert.ok(!('document' in replacement),'reject without returning a replacement document');
+  await page.locator('input[type=file]').setInputFiles({name:'formula.qcad.json',mimeType:'application/json',buffer:Buffer.from(formulaJson)});
+  await page.getByText('8 мм',{exact:true}).waitFor();
+  assert.equal(await extrude.isDisabled(),true);
+  assert.match(await page.locator('[data-field=edit-blocked]').textContent(),/содержит формулы/);
+  const formulaSaved=JSON.parse((await download('Сохранить JSON')).toString());
+  assert.equal(formulaSaved.components[0].body.part.features[0].height,'2+6');
+
   // Independent host authority: injecting a request cannot bypass read-only.
   authority={status:'available',flags:{read:true,write:false}};
   await page.evaluate(()=>window.fixtureRefreshAccess());
