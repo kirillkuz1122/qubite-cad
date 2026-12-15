@@ -194,7 +194,9 @@ class LocalHandler(BaseHTTPRequestHandler):
 
 def default_worker():
     executable = "web_command.exe" if os.name == "nt" else "web_command"
-    for profile in ("release", "debug"):
+    # The quick start builds the debug example. An old release build
+    # must not silently shadow it; --worker always opts into a specific binary.
+    for profile in ("debug", "release"):
         path = ROOT / "target" / profile / "examples" / executable
         if path.is_file():
             return path
