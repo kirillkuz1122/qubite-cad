@@ -69,7 +69,10 @@ function direct(job){
 }
 let browser;
 try {
-  assert.match(direct({version:1,action:{id:'solid.extrude',x_mm:60,y_mm:30,height_mm:7,path:'/tmp/sample'}}).error,/не распознана/);
+  const profile={type:'polygon',points:[[-30,-15],[30,-15],[30,15],[-30,15]]};
+  assert.match(direct({version:1,action:{id:'solid.extrude',profile,height:7,path:'/tmp/sample'}}).error,/не распознана/);
+  assert.match(direct({version:1,action:{id:'solid.extrude',profile:{...profile,points:[[-15,0],[30,-15],[30,15],[-30,15]]},height:7}}).error,/контур XY/);
+  assert.match(direct({version:1,action:{id:'solid.extrude',profile,height:0}}).error,/Размеры/);
   const outsideProject=JSON.stringify({schema_version:1,name:'external',units:'mm',
     features:[{type:'step',path:'/tmp/test.step'}]});
   assert.match(direct({version:1,action:{id:'document.open'},document:outsideProject}).error,/внешних ресурсов/);
@@ -135,7 +138,7 @@ try {
   await page.evaluate(()=>window.fixtureRefreshAccess());
   assert.equal(await extrude.isDisabled(),true);
   const beforeDenied=calls;
-  const deny=await page.evaluate(()=>fetch('/fixture-kernel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:1,action:{id:'solid.extrude',x_mm:5,y_mm:5,height_mm:5}})}).then(x=>x.status));
+  const deny=await page.evaluate(()=>fetch('/fixture-kernel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:1,action:{id:'solid.extrude',profile:{type:'polygon',points:[[-2.5,-2.5],[2.5,-2.5],[2.5,2.5],[-2.5,2.5]]},height:5}})}).then(x=>x.status));
   assert.equal(deny,403);assert.equal(calls,beforeDenied);
   authority={status:'locked',flags:{read:false,write:false}};
   await page.evaluate(()=>window.fixtureRefreshAccess());

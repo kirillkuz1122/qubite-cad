@@ -188,13 +188,13 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
     if(!was&&next)renderer?.preset('iso');
     render();
   }
-  async function send(command, doc, {write=false, onSuccess}={}) {
+  async function send(command, doc, {write=false, featureId=null, onSuccess}={}) {
     if(working || (write&&!canWrite()) || signal.aborted) return;
     working=true;const generation=++epoch;
     pending=new AbortController();
     controls();note('Пересчитываю геометрию…');
     try {
-      const data=await request({version:1,action:command,document:doc},{signal:pending.signal});
+      const data=await request({version:1,action:command,document:doc,feature_id:featureId},{signal:pending.signal});
       if(signal.aborted||generation!==epoch||(write&&!canWrite()))return;
       if(data.error)throw Error(data.error);
       onSuccess(decode(data));
@@ -247,9 +247,10 @@ function createWorkbench(host, request, canWrite, onDirtyChange) {
   form.addEventListener('submit',e=>{
     e.preventDefault();
     if(!edit||!form.reportValidity())return;
-    const args=Object.fromEntries(['x_mm','y_mm','height_mm'].map(k=>[k,form.elements[k].valueAsNumber]));
-    void send({id:'solid.extrude',...args,feature_id:edit.id},result?.document??null,{
-      write:true,onSuccess(next){
+    const [x,y,height]=['x_mm','y_mm','height_mm'].map(k=>form.elements[k].valueAsNumber);
+    const profile={type:'polygon',points:[[-x/2,-y/2],[x/2,-y/2],[x/2,y/2],[-x/2,y/2]]};
+    void send({id:'solid.extrude',profile,height},result?.document??null,{
+      featureId:edit.id,write:true,onSuccess(next){
         undo.push(result);if(undo.length>24)undo.shift();
         redo=[];show(next);note('Геометрия готова. Есть несохранённые изменения.');
       },

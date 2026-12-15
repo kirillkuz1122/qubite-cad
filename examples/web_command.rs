@@ -20,6 +20,7 @@ struct Request {
     version: u16,
     action: Action,
     document: Option<String>,
+    feature_id: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,12 +31,15 @@ enum Action {
     #[serde(rename = "document.open")]
     Open,
     #[serde(rename = "solid.extrude")]
-    Extrude {
-        x_mm: f64,
-        y_mm: f64,
-        height_mm: f64,
-        feature_id: Option<u32>,
-    },
+    Extrude { profile: ProfileInput, height: f64 },
+}
+
+/// Deliberately narrow subset of the shared closed-profile command input.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+enum ProfileInput {
+    #[serde(rename = "polygon")]
+    Polygon { points: [[f64; 2]; 4] },
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -220,11 +224,24 @@ fn handle(request: Request) -> Result<Value> {
         Action::Describe => unreachable!(),
         Action::Open => doc.ok_or("Выберите файл проекта CAD.")?,
         Action::Extrude {
-            x_mm,
-            y_mm,
-            height_mm,
-            feature_id,
-        } => revise(doc, x_mm, y_mm, height_mm, feature_id)?,
+            profile: ProfileInput::Polygon { points },
+            height,
+        } => {
+            let [x, y] = [points[1][0] * 2.0, points[2][1] * 2.0];
+            let FeatureKind::Extrude {
+                profile: Profile::Polygon { points: expected },
+                ..
+            } = rect_kind(x, y, height)
+            else {
+                unreachable!()
+            };
+            if points.as_slice() != expected.as_slice() {
+                return Err(
+                    "Web worker принимает замкнутый прямоугольный контур XY по центру.".into(),
+                );
+            }
+            revise(doc, x, y, height, request.feature_id)?
+        }
     };
     describe(&result)
 }
