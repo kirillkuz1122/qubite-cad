@@ -1,26 +1,53 @@
 import { MAX_BYTES } from './stl.mjs';
 import { createRenderer } from './render.mjs';
 
+const settings=new URLSearchParams(location.search);
+const embedded=settings.get('embed')==='1' && window.parent!==window;
+const origin=location.origin;
+const CHANNEL='qubite-cad-viewer:v1';
+if (embedded) document.documentElement.classList.add('embedded');
+const theme=settings.get('theme')==='light'?'light':'dark';
+document.documentElement.dataset.theme=theme;
+if (embedded && settings.get('tokens')) {
+  try {
+    const url=new URL(settings.get('tokens'),location.href);
+    if (url.origin===origin && /\.css$/i.test(url.pathname)) {
+      const link=document.createElement('link');
+      link.rel='stylesheet'; link.href=url.href;
+      document.head.append(link);
+    }
+  } catch { /* Invalid stylesheet is ignored. Built-in tokens still apply. */ }
+}
+function notifyParent(type,details={}) {
+  if (embedded) window.parent.postMessage({channel:CHANNEL,type,...details},origin);
+}
 const $ = selector => document.querySelector(selector);
 const canvas = $('canvas'), stage = $('#stage'), open = $('#open'), demo = $('#demo'), input = $('#file'), status = $('#status');
 const buttons = [...document.querySelectorAll('[data-view],[data-zoom]')];
-let renderer = null, worker = null, pending = 0, hasMesh = false;
+function selection(view) {
+  for (const button of buttons) if (button.dataset.view) button.setAttribute('aria-pressed',String(button.dataset.view===view));
+}
+let renderer = null, worker = null, pending = 0, hasMesh = false, finishCurrent = null;
 function notice(message, error = false) { status.textContent = message; status.classList.toggle('error', error); }
 try { renderer = createRenderer(canvas); } catch { /* Handled with readable fallback below. */ }
-if (!renderer) {
-  notice('3D недоступно: разрешите WebGL в настройках браузера.', true);
-  open.disabled=true; demo.disabled=true;
-}
+const noRenderer='3D недоступно: разрешите WebGL в настройках браузера.';
+if (!renderer) { notice(noRenderer,true); open.disabled=true; demo.disabled=true; }
 function controls() { for (const b of buttons) b.disabled = !hasMesh; }
-controls();
+controls(); selection('iso');
 const number = new Intl.NumberFormat('ru-RU', { maximumSignificantDigits: 6 });
 const dim = n => n && (Math.abs(n)<.00001 || Math.abs(n)>=1e9) ? n.toExponential(3) : number.format(n);
 function stop() { if (worker) { worker.terminate(); worker=null; } }
-async function load(file) {
-  if (!renderer) return;
+async function load(file, requestId) {
+  function reply(error,model) {
+    if (requestId !== undefined) notifyParent('result',{id:requestId,error,model});
+  }
+  if (!renderer) { reply(noRenderer); return; }
   const id = ++pending;
   stop();
-  if (file && file.size > MAX_BYTES) { notice('Файл больше 24 МиБ. Экспортируйте деталь с более грубой сеткой.',true); return; }
+  if (finishCurrent) finishCurrent('Загрузку заменил другой файл.');
+  finishCurrent=reply;
+  function failed(error) { finishCurrent=null; notice(error,true); reply(error); }
+  if (file && file.size > MAX_BYTES) { failed('Файл больше 24 МиБ. Экспортируйте деталь с более грубой сеткой.'); return; }
   notice('Читаю модель…');
   try {
     const buffer = file ? await file.arrayBuffer() : null;
@@ -29,20 +56,32 @@ async function load(file) {
     worker.onmessage = ({ data }) => {
       if (id !== pending) return;
       stop();
-      if (data.error) { notice(data.error,true); return; }
-      renderer.mesh(data);
+      if (data.error) { failed(data.error); return; }
+      renderer.mesh(data); selection('iso');
       hasMesh=true;
       $('#empty').hidden=true;
-      $('#filename').textContent = file?.name ?? 'Пример: клин';
+      const name=file?(file.name || 'Модель STL'):'Пример: клин';
+      $('#filename').textContent=name;
       data.dimensions.forEach((v,i)=>{ $('#'+['x','y','z'][i]).textContent=dim(v); });
       $('#triangles').textContent=number.format(data.triangles);
       notice(data.skipped ? 'Открыто. Вырожденных граней пропущено: '+number.format(data.skipped)+'.' : 'Модель открыта.');
       controls();
+      const model={name,dimensions:data.dimensions,triangles:data.triangles,skipped:data.skipped};
+      finishCurrent=null;
+      reply(null,model);
+      notifyParent('model',{model});
     };
-    worker.onerror = () => { if (id === pending) { stop(); notice('Не удалось запустить чтение STL.', true); } };
+    worker.onerror = () => { if (id === pending) { stop(); failed('Не удалось запустить чтение STL.'); } };
     worker.postMessage({buffer},buffer?[buffer]:[]);
-  } catch { if (id === pending) { stop(); notice('Не удалось прочитать файл STL.',true); } }
+  } catch { if (id === pending) { stop(); failed('Не удалось прочитать файл STL.'); } }
 }
+if (embedded) window.addEventListener('message',event=>{
+  if (event.source!==window.parent || event.origin!==origin || event.data?.channel!==CHANNEL) return;
+  const {type,id,file}=event.data;
+  if (type==='ping') notifyParent('ready');
+  else if (type==='fit') { renderer?.preset('iso'); selection('iso'); }
+  else if (type==='open' && Number.isSafeInteger(id) && file instanceof Blob) load(file,id);
+});
 open.addEventListener('click',()=>input.click());
 demo.addEventListener('click',()=>load(null));
 input.addEventListener('change',()=>{ if (input.files[0]) load(input.files[0]); input.value=''; });
@@ -62,7 +101,7 @@ document.addEventListener('drop',e=>{ if (isFile(e)) e.preventDefault(); });
 
 for (const b of buttons) b.addEventListener('click',()=>{
   if (!hasMesh) return;
-  if (b.dataset.view) renderer.preset(b.dataset.view); else renderer.zoom(b.dataset.zoom==='in'?1.2:1/1.2);
+  if (b.dataset.view) { renderer.preset(b.dataset.view); selection(b.dataset.view); } else renderer.zoom(b.dataset.zoom==='in'?1.2:1/1.2);
 });
 const pointers = new Map();
 canvas.addEventListener('pointerdown',e=>{
@@ -79,7 +118,7 @@ canvas.addEventListener('pointermove',e=>{
     if (old>4&&next>4) renderer.zoom(next/old);
     renderer.pan(dx/2,dy/2);
   } else if (pointers.size===1) {
-    if (before.pan || e.shiftKey) renderer.pan(dx,dy); else renderer.orbit(dx,dy);
+    if (before.pan || e.shiftKey) renderer.pan(dx,dy); else { renderer.orbit(dx,dy); selection(null); }
   }
   pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,pan:before.pan});
 });
@@ -94,7 +133,11 @@ canvas.addEventListener('wheel',e=>{
 canvas.addEventListener('keydown',e=>{
   if (!hasMesh) return;
   const actions={ ArrowLeft:()=>renderer.orbit(-9,0), ArrowRight:()=>renderer.orbit(9,0), ArrowUp:()=>renderer.orbit(0,-9), ArrowDown:()=>renderer.orbit(0,9), '+':()=>renderer.zoom(1.2), '=':()=>renderer.zoom(1.2), '-':()=>renderer.zoom(1/1.2), f:()=>renderer.preset('iso'), Home:()=>renderer.preset('iso') };
-  if (Object.hasOwn(actions,e.key)) { e.preventDefault(); actions[e.key](); }
+  if (Object.hasOwn(actions,e.key)) {
+    e.preventDefault(); actions[e.key]();
+    if (e.key.startsWith('Arrow')) selection(null);
+    if (e.key==='f' || e.key==='Home') selection('iso');
+  }
 });
 canvas.addEventListener('webglcontextlost',()=>notice('Соединение с WebGL потеряно. Браузер пытается восстановить 3D.',true));
 canvas.addEventListener('webglcontextrestored',()=>notice(hasMesh?'3D восстановлено.':'3D готово.'));

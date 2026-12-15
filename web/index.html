@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="dark">
   <title>Qubite CAD — просмотр STL</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -31,12 +31,14 @@
           <button type="button" data-view="front">Спереди</button>
           <button type="button" data-view="top">Сверху</button>
           <button type="button" data-view="side">Сбоку</button>
-          <button type="button" data-zoom="out" aria-label="Уменьшить">−</button>
-          <button type="button" data-zoom="in" aria-label="Увеличить">+</button>
+          <button type="button" data-zoom="out" aria-label="Уменьшить"><span class="dot-minus" aria-hidden="true"></span></button>
+          <button type="button" data-zoom="in" aria-label="Увеличить"><span class="dot-plus" aria-hidden="true"></span></button>
         </div>
+        <div class="surface">
         <canvas tabindex="0" aria-label="Модель. Стрелки вращают, плюс и минус меняют масштаб. F возвращает исходный вид."></canvas>
         <div id="empty" class="empty"><img src="icon.svg" alt="" width="60" height="60"><h2>Откройте модель</h2><p>Перетащите файл STL сюда или откройте пример.</p></div>
         <div class="hints">Перетащить — вращение <b>·</b> Shift + перетащить — сдвиг <b>·</b> Колесо — масштаб</div>
+        </div>
       </section>
       <aside aria-label="Сведения о модели">
         <h2>Модель</h2>

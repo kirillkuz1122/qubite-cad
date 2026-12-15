@@ -45,7 +45,9 @@ export function createRenderer(canvas) {
       gl.vertexAttribPointer(loc,3,gl.FLOAT,false,24,off);
     }
     gl.enable(gl.DEPTH_TEST);
-    gl.clearColor(.054,.078,.115,1);
+    const light = document.documentElement.dataset.theme === 'light';
+    if (light) gl.clearColor(.91,.886,.839,1);
+    else gl.clearColor(.039,.035,.031,1);
     if (mesh) gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.STATIC_DRAW);
   }
   function draw() {
@@ -61,7 +63,7 @@ export function createRenderer(canvas) {
     if (!mesh) return;
     const c = Math.cos(view.yaw), s = Math.sin(view.yaw), a = Math.cos(view.pitch), b = Math.sin(view.pitch);
     gl.uniformMatrix3fv(state.rotation,false,[c,a*s,-b*s,-s,a*c,-b*c,0,b,a]);
-    const v = 1.06*view.zoom, aspect = width/height;
+    const v = 1.14*view.zoom, aspect = width/height;
     gl.uniform2f(state.projection,v/Math.max(1,aspect),v*Math.min(1,aspect));
     gl.uniform2f(state.pan,view.tx,view.ty);
     gl.drawArrays(gl.TRIANGLES,0,mesh.vertices.length/6);

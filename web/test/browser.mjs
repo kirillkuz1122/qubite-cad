@@ -6,10 +6,12 @@ import fs from 'node:fs/promises';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 const { PNG } = require('pngjs');
-const files = { '/':'index.html','/styles.css':'styles.css','/icon.svg':'icon.svg','/app.mjs':'app.mjs','/render.mjs':'render.mjs','/loader.mjs':'loader.mjs','/stl.mjs':'stl.mjs' };
+const files = { '/':'index.html','/index.html':'index.html','/styles.css':'styles.css','/icon.svg':'icon.svg','/app.mjs':'app.mjs','/render.mjs':'render.mjs','/loader.mjs':'loader.mjs','/stl.mjs':'stl.mjs' };
+for (const name of ['embed.mjs','embed-demo.html','embed-demo.mjs','embed-demo.css']) files['/'+name]=name;
+files['/host-tokens.css']='test/host-tokens.css';
 const mime = { '.html':'text/html; charset=utf-8','.css':'text/css','.mjs':'text/javascript','.svg':'image/svg+xml' };
 const server = createServer(async (req,res)=>{
-  const file=files[req.url];
+  const file=files[new URL(req.url,'http://127.0.0.1').pathname];
   if (!file) { res.writeHead(404).end(); return; }
   res.writeHead(200,{'Content-Type':mime[file.slice(file.lastIndexOf('.'))]});
   res.end(await fs.readFile(new URL('../'+file,import.meta.url)));
@@ -20,7 +22,9 @@ try {
   browser = await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
     args:['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader']});
   const base='http://127.0.0.1:'+server.address().port;
-  const page=await browser.newPage({viewport:{width:1100,height:740}});
+  const captureDir=process.env.QUBITE_SCREENSHOTS;
+  if(captureDir) await fs.mkdir(captureDir,{recursive:true});
+  const page=await browser.newPage({viewport:{width:1440,height:900}});
   const error=[], external=[];
   page.on('pageerror', e=>error.push(String(e)));
   page.on('request',req=>{ if (!req.url().startsWith(base+'/')) external.push(req.url()); });
@@ -58,6 +62,7 @@ try {
     assert.ok(colored(await canvas.screenshot())>1500, 'real Qubite export rendered');
     sample=faces;
   }
+  if(captureDir) await page.screenshot({path:captureDir+'/desktop.png'});
   // 100k triangles, see README for scope of timing. Browser JS is CPU-throttled 4×.
   const cdp=await page.context().newCDPSession(page);
   await cdp.send('Emulation.setCPUThrottlingRate',{rate:4});
@@ -72,15 +77,60 @@ try {
   await page.waitForFunction(()=>document.querySelector('canvas').dataset.rendered==='100000');
   const duration=Math.round(performance.now()-t);
   assert.ok(duration<6000,'100k file should load under 6s end-to-end, got '+duration+'ms');
-  const mobile=await browser.newPage({viewport:{width:360,height:720},hasTouch:true,deviceScaleFactor:3});
+  const mobile=await browser.newPage({viewport:{width:360,height:780},hasTouch:true,deviceScaleFactor:3});
   await mobile.goto(base);
   await mobile.getByRole('button',{name:'Открыть пример'}).click();
   await mobile.waitForFunction(()=>document.querySelector('canvas').dataset.rendered==='12');
   assert.ok(await mobile.evaluate(()=>document.documentElement.scrollWidth===innerWidth));
   assert.ok(await mobile.locator('canvas').evaluate(el=>el.width<=el.clientWidth*1.25));
+  assert.ok(await mobile.locator('canvas').evaluate(el=>el.getBoundingClientRect().left>=16));
+  const embedded=await browser.newPage({viewport:{width:360,height:780},hasTouch:true,deviceScaleFactor:3});
+  embedded.on('pageerror', e=>error.push(String(e)));
+  embedded.on('request',req=>{ if (!req.url().startsWith(base+'/')) external.push(req.url()); });
+  await embedded.goto(base+'/');
+  await embedded.goto(base+'/embed-demo.html');
+  await embedded.getByRole('button',{name:'Открыть модуль'}).click();
+  await embedded.waitForFunction(()=>document.querySelector('#embed-status').textContent==='Модуль подключён.');
+  const iframe=embedded.frameLocator('iframe');
+  assert.equal(await iframe.locator('html').getAttribute('data-theme'),'light');
+  await iframe.getByRole('button',{name:'Открыть пример'}).click();
+  await embedded.waitForFunction(()=>document.querySelector('#embed-status').textContent==='Пример: клин: граней 12.');
+  if (process.env.QUBITE_STL) {
+    await embedded.locator('#host-file').setInputFiles(process.env.QUBITE_STL);
+    await embedded.waitForFunction(n=>document.querySelector('#embed-status').textContent.includes('граней '+n+'.'),sample);
+    assert.equal(await iframe.locator('#filename').textContent(),process.env.QUBITE_STL.split('/').pop());
+  }
+  if(captureDir) await embedded.screenshot({path:captureDir+'/mobile-embed.png'});
+  await iframe.getByRole('button',{name:'Сверху'}).click();
+  await embedded.getByRole('button',{name:'Вписать модель'}).click();
+  await iframe.locator('[data-view=iso][aria-pressed=true]').waitFor();
+  await embedded.getByRole('button',{name:'Закрыть модуль'}).click();
+  assert.equal(await embedded.locator('iframe').count(),0);
+  await embedded.getByRole('button',{name:'Открыть модуль'}).click();
+  await embedded.waitForFunction(()=>document.querySelector('#embed-status').textContent==='Модуль подключён.');
+  assert.equal(await iframe.locator('#filename').textContent(),'Файл не выбран');
+  const hosted=await embedded.evaluate(async ()=>{
+    const {mountCadViewer}=await import('/embed.mjs');
+    const div=document.createElement('div'); document.body.append(div);
+    const viewer=mountCadViewer(div,{tokensCss:'/host-tokens.css'});
+    await viewer.ready;
+    await new Promise((resolve,reject)=>{
+      const link=viewer.iframe.contentDocument.querySelector('link[href$="host-tokens.css"]');
+      if(link?.sheet) resolve(); else if(link) {link.onload=resolve; link.onerror=reject;} else reject(Error('Host stylesheet missing'));
+    });
+    let crossOriginRejected=false;
+    try { mountCadViewer(div,{tokensCss:'https://example.com/tokens.css'}); } catch { crossOriginRejected=true; }
+    const token=viewer.iframe.contentWindow.getComputedStyle(viewer.iframe.contentDocument.documentElement).getPropertyValue('--q-orange').trim();
+    viewer.destroy(); div.remove();
+    return {token,crossOriginRejected};
+  });
+  assert.deepEqual(hosted,{token:'#fead53',crossOriginRejected:true});
+  // Closing an embed does not create history entries that trap the host's Back gesture.
+  await embedded.goBack();
+  assert.equal(embedded.url(),base+'/');
   assert.deepEqual(error,[]);
   assert.deepEqual(external,[]);
-  console.log(JSON.stringify({demo:12,qubiteExportFaces:sample,throttled100kLoadMs:duration,mobileWidth:360,externalRequests:external.length}));
+  console.log(JSON.stringify({demo:12,qubiteExportFaces:sample,throttled100kLoadMs:duration,mobileWidth:360,embedLifecycle:'pass',externalRequests:external.length}));
 } finally {
   await browser?.close();
   await new Promise(r=>server.close(r));
