@@ -67,17 +67,15 @@ mcp_servers:
 | `get_example` | JSON примера (опционально сразу открыть) |
 
 Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`,
-`revolve`, `loft`, `sweep`, `coil`, `scale`, `split`, `offset`, `step`, `hole`, `shell`, `fillet_all`,
-`chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`, `mirror` (22 типа).
-Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`) и `coil`
-(`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) описаны в `docs/USAGE.md` §4.5;
-`scale` (`factor`, `center?`), `split` (`point`, `normal`, `keep`) и `offset` (`distance`) — в §4.6.
-`revolve`, `loft`, `sweep`, `coil`, `thread`, `step`, `hole`, `shell`, `fillet_all`, `chamfer_all`,
-`fillet_edges`, `chamfer_edges`, `linear_pattern`, `mirror` (20 типов).
+`revolve`, `loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`,
+`hole`, `shell`, `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`,
+`mirror` (25 типов).
 Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`),
 `coil` (`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) и `thread`
 (`kind: external|internal`, `standard` или `diameter`+`pitch`, `length`, `at?`, `axis?`,
-`handedness?`, `clearance?`) описаны в `docs/USAGE.md` §4.5.
+`handedness?`, `clearance?`) описаны в `docs/USAGE.md` §4.5; `text` (`text`, `height`, `depth`,
+`at?`, `mode`) и `rib` (`start`, `end`, `thickness`, `height`, `mode`) — там же;
+`scale` (`factor`, `center?`), `split` (`point`, `normal`, `keep`) и `offset` (`distance`) — в §4.6.
 
 ## Пример сессии
 

@@ -2194,7 +2194,9 @@ impl FeatureEditor {
             FeatureKind::Scale { .. }
             | FeatureKind::Split { .. }
             | FeatureKind::Offset { .. }
-            | FeatureKind::Thread { .. } => {}
+            | FeatureKind::Thread { .. }
+            | FeatureKind::Text { .. }
+            | FeatureKind::Rib { .. } => {}
         }
     }
 
@@ -2358,7 +2360,9 @@ impl FeatureEditor {
                 keep,
             },
             FeatureKind::Offset { distance } => FeatureKind::Offset { distance },
-            FeatureKind::Thread { .. } => base.kind.clone(),
+            FeatureKind::Thread { .. } | FeatureKind::Text { .. } | FeatureKind::Rib { .. } => {
+                base.kind.clone()
+            }
         };
         Ok(Feature {
             id: base.id,
@@ -6624,7 +6628,9 @@ fn feature_editor_ui(
                 FeatureKind::Scale { .. }
                 | FeatureKind::Split { .. }
                 | FeatureKind::Offset { .. }
-                | FeatureKind::Thread { .. } => {
+                | FeatureKind::Thread { .. }
+                | FeatureKind::Text { .. }
+                | FeatureKind::Rib { .. } => {
                     ui.label("параметры");
                     ui.weak("задаются в JSON");
                     ui.end_row();
@@ -6682,6 +6688,8 @@ fn feature_icon(kind: &FeatureKind) -> &'static str {
         FeatureKind::Split { .. } => "✂",
         FeatureKind::Offset { .. } => "⇲",
         FeatureKind::Thread { .. } => "⌇",
+        FeatureKind::Text { .. } => "T",
+        FeatureKind::Rib { .. } => "▥",
     }
 }
 
@@ -6908,6 +6916,32 @@ fn feature_params(feature: &Feature) -> String {
             };
             (format!("{size} {kind_label} l={length:.2}"), *mode)
         }
+        FeatureKind::Text {
+            text,
+            height,
+            depth,
+            at,
+            mode,
+        } => (
+            format!(
+                "«{}» h={height:.2} d={depth:.2} @ ({:.2}, {:.2}, {:.2})",
+                text, at[0], at[1], at[2]
+            ),
+            Some(*mode),
+        ),
+        FeatureKind::Rib {
+            start,
+            end,
+            thickness,
+            height,
+            mode,
+        } => (
+            format!(
+                "({:.2}, {:.2}, {:.2})→({:.2}, {:.2}, {:.2}), t={thickness:.2}, h={height:.2}",
+                start[0], start[1], start[2], end[0], end[1], end[2]
+            ),
+            Some(*mode),
+        ),
     };
     let Some(mode) = mode else {
         return params;

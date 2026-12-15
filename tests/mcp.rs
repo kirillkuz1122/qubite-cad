@@ -1490,3 +1490,84 @@ fn mcp_save_and_export_atomic_without_temp_leftovers() {
     client.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mcp_text_and_rib_scenario() {
+    let root = scratch_dir("text-rib");
+    let mut client = Client::spawn(&root);
+
+    let created = client.call("new_part", json!({ "name": "text-rib" }));
+    assert_eq!(created["isError"], false, "new_part: {created}");
+    let part_id = structured(&created)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    let base = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "box", "size": [60, 20, 5], "at": [0, 0, 2.5], "mode": "add" }
+        }),
+    );
+    assert_eq!(base["isError"], false, "box: {base}");
+
+    // AB = 38 клеток, клетка 1 мм, глубина 2 → вырезано 76 мм³.
+    let text = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "text", "text": "AB", "height": 7, "depth": 2, "at": [0, 0, 3], "mode": "cut" }
+        }),
+    );
+    assert_eq!(text["isError"], false, "text: {text}");
+    let after_text = volume_of(&text);
+    assert!(
+        (after_text - (6000.0 - 76.0)).abs() < 0.05,
+        "объём после text: {after_text}"
+    );
+
+    // Ребро 20×3×4 на пластине → +240 мм³.
+    let rib = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": {
+                "type": "rib", "start": [-10, -5, 5], "end": [10, -5, 5],
+                "thickness": 3, "height": 4, "mode": "add"
+            }
+        }),
+    );
+    assert_eq!(rib["isError"], false, "rib: {rib}");
+    assert!(
+        (volume_of(&rib) - (6000.0 - 76.0 + 240.0)).abs() < 0.05,
+        "объём после rib: {}",
+        volume_of(&rib)
+    );
+
+    let listed = client.call("list_features", json!({ "part_id": part_id }));
+    assert_eq!(
+        feature_types(&listed),
+        vec!["box".to_string(), "text".to_string(), "rib".to_string()]
+    );
+    assert!(
+        structured(&listed)["features"][1]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("text")),
+        "{listed}"
+    );
+
+    // Неизвестный символ отвергается схемой с E_ARG до геометрии.
+    let bad = client.call(
+        "add_feature",
+        json!({
+            "part_id": part_id,
+            "feature": { "type": "text", "text": "A@", "height": 7, "depth": 1, "mode": "cut" }
+        }),
+    );
+    assert_eq!(bad["isError"], true, "неизвестный символ: {bad}");
+    assert_eq!(structured(&bad)["error"]["code"], "E_ARG");
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

@@ -15,7 +15,7 @@ const MAX_PART_MS: f64 = 3000.0;
 /// Потолок всего корпуса в debug-сборке, мс.
 const MAX_TOTAL_MS: f64 = 30_000.0;
 /// Минимальный размер корпуса: все `examples/parts` должны присутствовать.
-const MIN_PARTS: usize = 14;
+const MIN_PARTS: usize = 16;
 
 fn corpus() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/parts");

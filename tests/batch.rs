@@ -184,7 +184,7 @@ fn batch_examples_parts_all_ok() {
     let output = run(&["batch", as_arg(&parts), "--json"]);
     assert_exit(&output, 0);
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("JSON-массив");
-    assert_eq!(rows.len(), 14, "в examples/parts должно быть 14 файлов");
+    assert_eq!(rows.len(), 16, "в examples/parts должно быть 16 файлов");
     for row in &rows {
         assert_eq!(row["status"], "ok", "{row}");
         assert!(

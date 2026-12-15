@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use qubite_cad::Solid;
 use qubite_cad::error::CadError;
-use qubite_cad::part::{Feature, FeatureKind, MAX_PATTERN_COUNT, Mode, Part};
+use qubite_cad::part::{Feature, FeatureKind, MAX_PATTERN_COUNT, MAX_TEXT_LEN, Mode, Part};
 use serde_json::{Map, Value, json};
 
 /// Коды доменных ошибок (см. `docs/ideas/mcp-server.md`, §2).
@@ -1184,6 +1184,87 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 positive_number(obj, "pitch", BASE)?;
             }
         }
+        "text" => {
+            let Some(text) = obj.get("text") else {
+                return Err(ToolError::new(E_ARG, "поле text обязательно")
+                    .with_path(format!("{BASE}/text")));
+            };
+            let Some(text) = text.as_str() else {
+                return Err(ToolError::new(E_ARG, "text: ожидается строка")
+                    .with_path(format!("{BASE}/text")));
+            };
+            if text.is_empty() {
+                return Err(ToolError::new(E_ARG, "text: строка не должна быть пустой")
+                    .with_path(format!("{BASE}/text")));
+            }
+            if text.chars().count() > MAX_TEXT_LEN {
+                return Err(ToolError::new(
+                    E_LIMIT,
+                    format!(
+                        "text: длина не больше {MAX_TEXT_LEN} символов, получено {}",
+                        text.chars().count()
+                    ),
+                )
+                .with_path(format!("{BASE}/text")));
+            }
+            let mut visible = false;
+            for ch in text.chars() {
+                let Some(rows) = qubite_cad::font5x7::glyph(ch) else {
+                    return Err(ToolError::new(
+                        E_ARG,
+                        format!(
+                            "text: неизвестный символ «{ch}» (поддерживаются латинские A–Z, \
+                             цифры 0–9, кириллица А–Я/Ё, пробел и знаки - _ . , : / ! ?)"
+                        ),
+                    )
+                    .with_path(format!("{BASE}/text")));
+                };
+                if rows.iter().any(|row| *row != 0) {
+                    visible = true;
+                }
+            }
+            if !visible {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "text: строка не содержит видимых символов (только пробелы)",
+                )
+                .with_path(format!("{BASE}/text")));
+            }
+            positive_number(obj, "height", BASE)?;
+            positive_number(obj, "depth", BASE)?;
+            optional_at(obj, BASE)?;
+            if obj.get("mode").and_then(Value::as_str) == Some("intersect") {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "mode: для text поддерживаются только add и cut",
+                )
+                .with_path(format!("{BASE}/mode")));
+            }
+        }
+        "rib" => {
+            let start = number_array::<3>(obj, "start", BASE)?;
+            let end = number_array::<3>(obj, "end", BASE)?;
+            if (start[2] - end[2]).abs() > 1.0e-9 {
+                return Err(ToolError::new(
+                    E_ARG,
+                    format!(
+                        "rib: ребро должно быть горизонтальным: start[2] = {} и end[2] = {} не совпадают",
+                        start[2], end[2]
+                    ),
+                )
+                .with_path(format!("{BASE}/end")));
+            }
+            let length = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+            if length <= 1.0e-12 {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "rib: длина отрезка start→end по XY должна быть больше нуля",
+                )
+                .with_path(format!("{BASE}/end")));
+            }
+            positive_number(obj, "thickness", BASE)?;
+            positive_number(obj, "height", BASE)?;
+        }
         "step" => {
             let Some(path) = obj.get("path") else {
                 return Err(ToolError::new(E_ARG, "поле path обязательно")
@@ -1292,7 +1373,7 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
                      extrude, sketch_extrude, revolve, loft, sweep, coil, thread, scale, split, \
-                     offset, step, fillet_all, chamfer_all, hole, shell, fillet_edges, \
+                     offset, step, text, rib, fillet_all, chamfer_all, hole, shell, fillet_edges, \
                      chamfer_edges, linear_pattern, mirror"
                 ),
             )
@@ -1341,6 +1422,8 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::ChamferEdges { .. } => "chamfer_edges",
         FeatureKind::LinearPattern { .. } => "linear_pattern",
         FeatureKind::Mirror { .. } => "mirror",
+        FeatureKind::Text { .. } => "text",
+        FeatureKind::Rib { .. } => "rib",
     }
 }
 
@@ -1358,6 +1441,8 @@ pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
         | FeatureKind::Sweep { mode, .. }
         | FeatureKind::Coil { mode, .. }
         | FeatureKind::Step { mode, .. }
+        | FeatureKind::Text { mode, .. }
+        | FeatureKind::Rib { mode, .. }
         | FeatureKind::Hole { mode, .. } => Some(mode_name(*mode)),
         FeatureKind::Thread { kind, .. } => Some(match kind {
             qubite_cad::part::ThreadKind::External => "add",
@@ -1577,6 +1662,32 @@ pub fn feature_summary(feature: &Feature) -> String {
             }
         ),
         FeatureKind::Offset { distance } => format!("offset {}", num(*distance)),
+        FeatureKind::Text {
+            text,
+            height,
+            depth,
+            at,
+            ..
+        } => format!(
+            "text «{}» h={} depth={} @ {}",
+            text,
+            num(*height),
+            num(*depth),
+            vec3_text(*at)
+        ),
+        FeatureKind::Rib {
+            start,
+            end,
+            thickness,
+            height,
+            ..
+        } => format!(
+            "rib {}→{} t={} h={}",
+            vec3_text(*start),
+            vec3_text(*end),
+            num(*thickness),
+            num(*height)
+        ),
     };
     match feature.name.as_deref().filter(|n| !n.is_empty()) {
         Some(name) => format!("{name}: {body}"),

@@ -21,6 +21,7 @@ pub mod check;
 pub mod error;
 pub mod expr;
 pub mod fillet;
+pub mod font5x7;
 pub mod gcode;
 #[cfg(feature = "gui")]
 pub mod gui;
