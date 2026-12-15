@@ -14,6 +14,7 @@
 //! - `gcode-info` — сводка по G-code (слои, время, пластик, цена);
 //! - `measure` — объём, площадь, центр масс, масса и габариты;
 //! - `materials` — справочная таблица материалов;
+//! - `set-material` — задать/сменить/убрать материал детали в `part.json`;
 //! - `report` — отчёт о детали в Markdown или JSON;
 //! - `diff` — сравнение двух деталей;
 //! - `doctor` — диагностика окружения и установки.
@@ -63,6 +64,7 @@ pub use crate::commands::{
     print::PrintArgs,
     report::ReportArgs,
     rollback::RollbackArgs,
+    set_material::SetMaterialArgs,
     slice::SliceArgs,
     template::{TemplateArgs, TemplateCommand, TemplateExpandArgs, TemplateInfoArgs},
     timeline::TimelineArgs,
@@ -139,6 +141,8 @@ pub enum Command {
     Measure(MeasureArgs),
     /// Показать справочную таблицу материалов: плотность и цена за кг.
     Materials(MaterialsArgs),
+    /// Задать/сменить/убрать материал детали в part.json.
+    SetMaterial(SetMaterialArgs),
     /// Сформировать отчёт о детали в Markdown или JSON.
     Report(ReportArgs),
     /// Сравнить две детали: объём, массу, габариты, фичи и параметры.
@@ -182,6 +186,7 @@ fn command_name(cli: &Cli) -> &'static str {
         Some(Command::Csv(_)) => "csv",
         Some(Command::Measure(_)) => "measure",
         Some(Command::Materials(_)) => "materials",
+        Some(Command::SetMaterial(_)) => "set-material",
         Some(Command::Report(_)) => "report",
         Some(Command::Diff(_)) => "diff",
         Some(Command::Doctor(_)) => "doctor",
@@ -217,6 +222,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Csv(args)) => commands::csv::run(cli, args),
         Some(Command::Measure(args)) => commands::measure::run(cli, args),
         Some(Command::Materials(args)) => commands::materials::run(cli, args),
+        Some(Command::SetMaterial(args)) => commands::set_material::run(cli, args),
         Some(Command::Report(args)) => commands::report::run(cli, args),
         Some(Command::Diff(args)) => commands::diff::run(cli, args),
         Some(Command::Doctor(args)) => commands::doctor::run(cli, args),

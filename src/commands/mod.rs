@@ -36,6 +36,7 @@ pub mod plate;
 pub mod print;
 pub mod report;
 pub mod rollback;
+pub mod set_material;
 pub mod slice;
 pub mod template;
 pub mod timeline;

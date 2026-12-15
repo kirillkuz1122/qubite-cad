@@ -180,6 +180,44 @@ fn positive_finite(value: f64, field: &str) -> Result<f64, CadError> {
     }
 }
 
+/// Проверяет положительное конечное значение из CLI (`--density`, `--price`).
+///
+/// # Errors
+/// [`CadError::InvalidParameter`] — не число, `NaN`/`∞` или значение ≤ 0.
+pub fn validate_positive(value: f64, field: &str) -> Result<f64, CadError> {
+    positive_finite(value, field)
+}
+
+/// Идентификаторы материалов таблицы через запятую (`pla, petg, …`).
+pub fn available_ids() -> String {
+    MATERIALS
+        .iter()
+        .map(|material| material.id)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Ошибка «неизвестный материал» с подсказкой доступных идентификаторов.
+pub fn unknown_material_error(id: &str) -> CadError {
+    CadError::InvalidParameter(format!(
+        "material: неизвестный материал «{id}» (доступны: {})",
+        available_ids()
+    ))
+}
+
+/// То же, что [`resolve`], но по типизированному блоку [`PartMaterial`].
+///
+/// # Errors
+/// Как у [`resolve`].
+pub fn resolve_part_material(
+    part_material: Option<&PartMaterial>,
+    material_override: Option<&str>,
+    density_override: Option<f64>,
+) -> Result<ResolvedMaterial, CadError> {
+    let value = part_material.map(PartMaterial::to_value);
+    resolve(value.as_ref(), material_override, density_override)
+}
+
 /// Разбирает число из поля материала `part.json`.
 fn material_number(value: &Value, field: &str) -> Result<Option<f64>, CadError> {
     let Some(raw) = value.get(field) else {
@@ -231,19 +269,12 @@ pub fn resolve(
     };
 
     let base = if let Some(id) = material_override {
-        find(id).ok_or_else(|| {
-            let names: Vec<&str> = MATERIALS.iter().map(|material| material.id).collect();
-            CadError::InvalidParameter(format!(
-                "material: неизвестный материал «{id}» (доступны: {})",
-                names.join(", ")
-            ))
-        })?
+        find(id).ok_or_else(|| unknown_material_error(id))?
     } else if let Some(id) = part_id.as_deref() {
         find(id).ok_or_else(|| {
-            let names: Vec<&str> = MATERIALS.iter().map(|material| material.id).collect();
             CadError::InvalidParameter(format!(
                 "material: неизвестный id «{id}» (доступны: {})",
-                names.join(", ")
+                available_ids()
             ))
         })?
     } else {

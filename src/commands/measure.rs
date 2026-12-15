@@ -21,6 +21,10 @@ pub struct MeasureArgs {
     #[arg(value_name = "PART.json")]
     pub part: PathBuf,
 
+    /// Материал из таблицы `qc materials` (переопределяет part.json).
+    #[arg(long, value_name = "ID")]
+    pub material: Option<String>,
+
     /// Плотность материала, г/см³ (переопределяет материал из part.json).
     #[arg(long, value_name = "Г/СМ3")]
     pub density: Option<f64>,
@@ -121,12 +125,16 @@ pub(crate) fn evaluate_through(part: &Part, through: Option<usize>) -> Result<So
     }
 }
 
-/// `qc measure <part.json> [--density] [--through N] [--json]`.
+/// `qc measure <part.json> [--material] [--density] [--through N] [--json]`.
 pub fn run(cli: &Cli, args: &MeasureArgs) -> Result<ExitCode, CadError> {
     let (part, material_value, _bytes) = read_part_with_material(&args.part)?;
     let solid = evaluate_through(&part, args.through)?;
     let metrics = GeometryMetrics::from_solid(&solid);
-    let material = materials::resolve(material_value.as_ref(), None, args.density)?;
+    let material = materials::resolve(
+        material_value.as_ref(),
+        args.material.as_deref(),
+        args.density,
+    )?;
     let mass_g = metrics.mass_g(material.density_g_cm3);
 
     if cli.json {
