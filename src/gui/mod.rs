@@ -59,6 +59,7 @@ mod params;
 use params::*;
 mod storage;
 pub use storage::*;
+mod onboarding;
 mod render;
 use render::*;
 
@@ -665,6 +666,8 @@ pub struct QcApp {
     check_report: String,
     /// Активная сессия 2D-эскиза (заменяет 3D-вьюпорт в центральной области).
     sketch: Option<SketchSession>,
+    /// Показывать завершающую подсказку для первой детали.
+    first_part_done: bool,
     /// Открыта ли палитра команд (клавиша S).
     palette_open: bool,
     /// Текст фильтра в палитре команд.
@@ -781,6 +784,7 @@ impl QcApp {
             dialog: Dialog::None,
             check_report: String::new(),
             sketch: None,
+            first_part_done: false,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -942,6 +946,7 @@ impl QcApp {
     fn reset_edit_baseline(&mut self) {
         self.unsaved = false;
         self.change_seq = 0;
+        self.first_part_done = false;
         self.autosaved_seq = 0;
         let now = self.now_secs();
         self.last_change_time = now;
@@ -2410,6 +2415,18 @@ impl QcApp {
             }
         });
 
+        if self.first_part_done
+            && self.sketch.is_none()
+            && self.solid().is_some()
+            && self.plate_mesh.is_none()
+        {
+            egui::Panel::top("qc-first-part-completion").show(ui, |ui| {
+                let next_action = self.first_part_next_steps(ui);
+                if next_action != PanelAction::None {
+                    action = next_action;
+                }
+            });
+        }
         egui::Panel::bottom("qc-status-bar").show(ui, |ui| self.status_bar(ui));
 
         if self.sketch.is_some() {
@@ -2417,7 +2434,10 @@ impl QcApp {
                 .resizable(true)
                 .default_size(330.0)
                 .show(ui, |ui| {
-                    let side_action = self.sketch_side_panel(ui);
+                    let side_action = egui::ScrollArea::vertical()
+                        .id_salt("qc-sketch-panel-scroll")
+                        .show(ui, |ui| self.sketch_side_panel(ui))
+                        .inner;
                     if side_action != PanelAction::None {
                         action = side_action;
                     }
@@ -2738,7 +2758,7 @@ impl QcApp {
             && !self.slice_output.trim().is_empty();
         let can_view = self.stats.is_some() || self.plate_mesh.is_some();
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Открыть")
                 .on_hover_text("Открыть part.json (Ctrl+O)")
@@ -2922,102 +2942,6 @@ impl QcApp {
                 }
             });
         });
-    }
-
-    /// Центральный стартовый экран, пока деталь не открыта: заголовок,
-    /// «Новая деталь», «Открыть…», «Шаблоны…» и список встроенных примеров.
-    fn start_screen(&mut self, ui: &mut egui::Ui) -> PanelAction {
-        let mut action = PanelAction::None;
-        ui.vertical_centered(|ui| {
-            ui.add_space(28.0);
-            ui.heading(egui::RichText::new("Qubite CAD").size(38.0));
-            ui.label("Параметрический CAD для Linux — откройте деталь или начните новую");
-            ui.add_space(18.0);
-            if ui
-                .add_sized([240.0, 34.0], egui::Button::new("Новая деталь"))
-                .clicked()
-            {
-                action = PanelAction::NewPart;
-            }
-            ui.add_space(8.0);
-            if ui
-                .add_sized(
-                    [240.0, 34.0],
-                    egui::Button::new("✎ Эскиз (2D → выдавливание)"),
-                )
-                .clicked()
-            {
-                action = PanelAction::StartSketch;
-            }
-            ui.add_space(8.0);
-            if ui
-                .add_sized([240.0, 34.0], egui::Button::new("Открыть…"))
-                .clicked()
-            {
-                action = PanelAction::OpenDialog;
-            }
-            ui.add_space(8.0);
-            if ui
-                .add_sized(
-                    [240.0, 34.0],
-                    egui::Button::new("Плита… (несколько деталей)"),
-                )
-                .clicked()
-            {
-                action = PanelAction::PlateDialog;
-            }
-            ui.add_space(8.0);
-            if ui
-                .add_sized(
-                    [240.0, 34.0],
-                    egui::Button::new("Шаблоны… (печать)"),
-                )
-                .on_hover_text("Каталог печатных шаблонов: задайте параметры и создайте деталь или отправьте части на плиту")
-                .clicked()
-            {
-                action = PanelAction::TemplatesDialog;
-            }
-            ui.add_space(16.0);
-            ui.separator();
-            ui.label(egui::RichText::new("Встроенные примеры").strong());
-            ui.add_space(6.0);
-            egui::Grid::new("qc-start-examples")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    for (position, name) in EXAMPLE_PARTS.iter().enumerate() {
-                        if ui
-                            .add_sized([180.0, 28.0], egui::Button::new(*name))
-                            .clicked()
-                        {
-                            action = PanelAction::OpenExample(name);
-                        }
-                        if position % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
-                    if !EXAMPLE_PARTS.len().is_multiple_of(2) {
-                        ui.end_row();
-                    }
-                });
-            let recent = self.recent.existing();
-            if !recent.is_empty() {
-                ui.add_space(16.0);
-                ui.separator();
-                ui.label(egui::RichText::new("Недавние файлы").strong());
-                ui.add_space(6.0);
-                for (index, path) in recent.iter().enumerate() {
-                    let label = path.display().to_string();
-                    if ui
-                        .add_sized([360.0, 28.0], egui::Button::new(label))
-                        .clicked()
-                    {
-                        action = PanelAction::OpenRecent(index);
-                    }
-                }
-            }
-        });
-        action
     }
 
     /// Диалоговые и информационные окна (`Открыть`, `Сохранить как`,
@@ -4052,7 +3976,7 @@ impl QcApp {
 
         // ---- редактор параметров выбранной фичи ----
         ui.separator();
-        ui.label(egui::RichText::new("Параметры фичи").strong());
+        ui.label(egui::RichText::new("Параметры операции").strong());
         let selected = self.editor.selected;
         let selected_feature = selected
             .and_then(|index| self.part.as_ref().and_then(|part| part.features.get(index)))
@@ -4066,7 +3990,7 @@ impl QcApp {
                 }
             }
             None => {
-                ui.weak("Выберите фичу в списке.");
+                ui.weak("Выберите операцию в списке.");
             }
         }
 
@@ -4273,9 +4197,8 @@ impl QcApp {
                 );
             }
             PanelAction::StartSketch => self.start_sketch(),
-            PanelAction::SketchDone => {
-                let _ = self.finish_sketch();
-            }
+            PanelAction::StartFirstPart => self.start_first_part(),
+            PanelAction::SketchDone => self.finish_sketch_action(),
             PanelAction::SketchCancel => self.cancel_sketch(),
             PanelAction::RestoreAutosave => self.restore_pending_autosave(),
             PanelAction::DiscardAutosave => self.discard_pending_autosave(),

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self'; style-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Встраивание Qubite CAD</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="embed-demo.css">
+  <script type="module" src="embed-demo.mjs"></script>
+</head>
+<body>
+  <main>
+    <h1>Встраивание Qubite CAD</h1>
+    <p>Панель приложения открывает и закрывает просмотрщик. Файл передаётся локально.</p>
+    <div class="demo-actions">
+      <button id="mount" class="accent" type="button">Открыть модуль</button>
+      <button id="close" type="button" disabled>Закрыть модуль</button>
+      <button id="upload" type="button" disabled>Передать STL из приложения</button>
+      <button id="fit" type="button" disabled>Вписать модель</button>
+      <input id="host-file" type="file" accept=".stl,model/stl" hidden>
+    </div>
+    <p id="embed-status" role="status" aria-live="polite">Модуль закрыт.</p>
+    <div id="mount-point" aria-label="Контейнер модуля"></div>
+  </main>
+</body>
+</html>
