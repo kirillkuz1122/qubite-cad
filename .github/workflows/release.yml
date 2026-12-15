@@ -45,6 +45,24 @@ jobs:
       - name: Build .deb
         run: bash scripts/build-deb.sh
 
+      - name: Smoke .deb
+        run: |
+          set -e
+          DEB=$(ls target/qubite-cad_*_amd64.deb)
+          dpkg-deb -c "$DEB" | head -20
+          rm -rf /tmp/debroot && mkdir -p /tmp/debroot
+          dpkg-deb -x "$DEB" /tmp/debroot
+          /tmp/debroot/usr/bin/qubite-cad --version
+          /tmp/debroot/usr/bin/qc-mcp --dump-tools | grep -c '"name"'
+          cd /tmp && /tmp/debroot/usr/bin/qubite-cad template list
+          QC_CONFIG_DIR=/tmp/qcd /tmp/debroot/usr/bin/qubite-cad doctor --json | head -c 400
+          echo
+          if strings target/release/qubite-cad | grep -qE '/home/runner|/home/kirill'; then
+            echo "найден путь сборочной машины в бинаре"
+            strings target/release/qubite-cad | grep -E '/home/runner|/home/kirill' | head
+            exit 1
+          fi
+
       - name: Inspect artifact
         run: |
           ls -lh target/release/qubite-cad target/release/qc-gui target/release/qc-mcp

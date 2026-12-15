@@ -75,6 +75,14 @@ cargo build --release --features mcp --bin qc-mcp
 
 Подробнее — [docs/MCP.md](docs/MCP.md).
 
+### Релиз
+
+```bash
+scripts/bump-version.sh 0.17.0   # Cargo.toml, Cargo.lock и CHANGELOG.md одной командой
+git add -A && git commit -m "release: версия 0.17.0 — …" && git tag v0.17.0
+git push origin master --tags    # CI + Release: tar.gz, .deb, SHA256SUMS (Ubuntu 22.04, glibc 2.35)
+```
+
 ## Архитектура
 
 | Модуль | Назначение |
