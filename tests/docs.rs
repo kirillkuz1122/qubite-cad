@@ -221,7 +221,7 @@ fn mcp_feature_types_match_feature_kind() {
 #[test]
 fn usage_lists_all_cli_commands() {
     let commands = cli_commands();
-    assert_eq!(commands.len(), 23, "enum Command: {commands:?}");
+    assert_eq!(commands.len(), 24, "enum Command: {commands:?}");
     for command in &commands {
         let needle = format!("`qc {command}");
         assert!(

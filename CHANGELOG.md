@@ -3,6 +3,11 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **`qc repair <part.json> [--write] [--json] [--strict]` — диагностика и безопасная починка модели:** находит дубли `id` и `id <= 0`/отсутствующий `id`, `next_feature_id == 0` или `<= max(id)`, `rollback` больше длины истории или отрицательный, устаревшую `schema_version: 1`, битые выражения в `parameters` и числовых полях фич (синтаксис, неизвестный параметр, цикл — через публичные `expr`/`Part`, без паники), осиротевшие `step.path`, недопустимые параметры фич, пустое `name` и неизвестные поля верхнего уровня. `--write` применяет только безопасные починки (последовательные `id`, `next_feature_id = max(id) + 1`, `rollback = min(rollback, len)`, миграция v1→v2), пишет файл атомарно с резервной копией `<file>.bak` и проверяет результат через `Part::from_json`; битые выражения и отсутствующие STEP-файлы не чинятся молча и дают код `5`. `--json` печатает `{ok, problems: [{code, severity, message, path}], fixed}`; без `--write` — только отчёт. Модуль `src/commands/repair.rs`, тесты `tests/repair.rs`, раздел §2.8 в `docs/USAGE.md`, README и сверка подкоманд в `tests/docs.rs` (24 подкоманды).
+
 ## [0.12.0] — 2026-12-15
 
 ### Added

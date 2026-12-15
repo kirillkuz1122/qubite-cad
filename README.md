@@ -18,7 +18,7 @@
 - **Печать:** 3MF (`-f 3mf`, `--parts`, `--place-on-bed`), `qc check-print` (манифолд, объём, габариты, стол), preflight перед `qc slice` (сетка/стол/профили), `qc slice` через OrcaSlicer CLI, `qc print` — печатный пакет одной командой (3MF + G-code + `report.json` с SHA-256, временем, пластиком и ценой), `qc gcode-info` (слои, время, пластик, цена).
 - **GUI:** окно на eframe/egui — правка параметров фич, скетчер, мастер отверстий, палитра команд, undo/redo, автосохранение и восстановление после краша, разрез вьюпорта по `z = const`, 3D-вьюпорт и экспорт STEP/STL.
 - **MCP-сервер `qc-mcp`:** 22 инструмента для ИИ-агента (включая `set_parameters`, `validate`, `measure`, `export_*`, `render_snapshot`). См. [docs/MCP.md](docs/MCP.md).
-- **Диагностика и установка:** `qc doctor` (версия, права, конфиг, OrcaSlicer, glibc, диск, примеры и шаблоны), сборка `.deb` (`scripts/build-deb.sh`).
+- **Диагностика и установка:** `qc doctor` (версия, права, конфиг, OrcaSlicer, glibc, диск, примеры и шаблоны), `qc repair` (диагностика и безопасная починка `part.json`: дубли `id`, `rollback`/`next_feature_id`, миграция v1→v2, битые выражения и осиротевшие `step.path`, с бэкапом `<file>.bak`), сборка `.deb` (`scripts/build-deb.sh`).
 - **Экспорт:** STEP, STL и 3MF.
 
 Полное руководство по формату `part.json`, командам и кодам возврата — [docs/USAGE.md](docs/USAGE.md).
@@ -88,7 +88,7 @@ cargo build --release --features mcp --bin qc-mcp
 | `viewport` | Offscreen-рендер без окна: камера, сетка из `Solid`, PNG (feature `viewport`) |
 | `gui` | Окно eframe/egui: панель детали, 3D-вьюпорт, экспорт (feature `gui`) |
 | `error` | Единый тип ошибок |
-| `cli` | Командный интерфейс `qc` (clap): 23 подкоманды (см. `qc --help`) |
+| `cli` | Командный интерфейс `qc` (clap): 24 подкоманды (см. `qc --help`) |
 
 ## Использование
 
@@ -116,7 +116,7 @@ qc template expand enclosure --param length=120 -o out/enclosure
 
 Глобальные флаги: `--quiet` (без обычных сообщений), `--json` (машинный вывод в JSON), `--verbose` (тайминги в stderr).
 
-Коды возврата: `0` — успех, `2` — ошибка модели/JSON или аргументов CLI, `3` — ошибка ядра (булевы операции, STEP), `4` — ошибка ввода-вывода, `5` — провалена проверка (`check-print`/`batch`/`csv`/`doctor`/`plate`), `6` — ошибка слайсера, `1` — прочее, `130` — Ctrl+C.
+Коды возврата: `0` — успех, `2` — ошибка модели/JSON или аргументов CLI, `3` — ошибка ядра (булевы операции, STEP), `4` — ошибка ввода-вывода, `5` — провалена проверка (`check-print`/`batch`/`csv`/`doctor`/`plate`) или остались проблемы `repair`, `6` — ошибка слайсера, `1` — прочее, `130` — Ctrl+C.
 
 ## Лицензия
 
