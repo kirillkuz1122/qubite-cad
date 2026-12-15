@@ -250,8 +250,12 @@ pub fn load_config() -> SlicerConfig {
 
 /// Как [`load_config`], но возвращает предупреждение для битого файла.
 pub fn load_config_with_warning() -> (SlicerConfig, Option<String>) {
-    let path = config_path();
-    match fs::read_to_string(&path) {
+    load_config_at(&config_path())
+}
+
+/// Читает конфиг из конкретного пути `slicer.json`.
+fn load_config_at(path: &Path) -> (SlicerConfig, Option<String>) {
+    match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<SlicerConfig>(&text) {
             Ok(config) => (config, None),
             Err(err) => (
@@ -272,7 +276,11 @@ pub fn load_config_with_warning() -> (SlicerConfig, Option<String>) {
 /// # Errors
 /// [`SlicerError::Io`] или [`SlicerError::BadInput`] при сериализации.
 pub fn save_config(config: &SlicerConfig) -> Result<(), SlicerError> {
-    let path = config_path();
+    save_config_at(&config_path(), config)
+}
+
+/// Атомарно пишет конфиг в конкретный путь `slicer.json`.
+fn save_config_at(path: &Path, config: &SlicerConfig) -> Result<(), SlicerError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -283,8 +291,700 @@ pub fn save_config(config: &SlicerConfig) -> Result<(), SlicerError> {
     }
     let text = serde_json::to_string_pretty(config)
         .map_err(|err| SlicerError::BadInput(format!("slicer.json: {err}")))?;
-    crate::atomic::write_bytes(&path, text.as_bytes()).map_err(|source| SlicerError::Io {
-        path: path.clone(),
+    crate::atomic::write_bytes(path, text.as_bytes()).map_err(|source| SlicerError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Размер профилей OrcaSlicer, больше которого JSON пропускается.
+const PROFILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Предел глубины обхода каталога профилей.
+const PROFILE_WALK_DEPTH: usize = 6;
+
+/// Тип профиля печати OrcaSlicer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileKind {
+    /// Профиль принтера (`"type": "machine"`).
+    Printer,
+    /// Профиль процесса печати (`"type": "process"`).
+    Process,
+    /// Профиль филамента (`"type": "filament"`).
+    Filament,
+}
+
+impl ProfileKind {
+    /// Человекочитаемое имя типа.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProfileKind::Printer => "принтер",
+            ProfileKind::Process => "процесс",
+            ProfileKind::Filament => "филамент",
+        }
+    }
+
+    /// Машинное имя (`printer`/`process`/`filament`).
+    pub fn code(self) -> &'static str {
+        match self {
+            ProfileKind::Printer => "printer",
+            ProfileKind::Process => "process",
+            ProfileKind::Filament => "filament",
+        }
+    }
+}
+
+/// Найденный профиль печати в каталоге OrcaSlicer.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProfileEntry {
+    /// Тип профиля.
+    pub kind: ProfileKind,
+    /// Имя из поля `name` JSON (или имя файла без расширения).
+    pub name: String,
+    /// Абсолютный/относительный путь к JSON-файлу внутри каталога.
+    pub path: PathBuf,
+    /// Вендор — первая подпапка относительно корня профилей.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// Диаметр сопла (первое значение), если парсится.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle: Option<f64>,
+    /// Поле `inherits` (базовый профиль), если есть.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherits: Option<String>,
+    /// Стол `WxDxH` мм, выведенный из `printable_area`/`bed_shape` +
+    /// `max_print_height` (только для принтеров).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bed: Option<String>,
+}
+
+/// Выбранные профили для `qc profile set` / GUI.
+#[derive(Debug, Clone, Default)]
+pub struct ProfileSelection {
+    /// Имя или путь профиля принтера.
+    pub printer: Option<String>,
+    /// Имя или путь профиля процесса.
+    pub process: Option<String>,
+    /// Имя или путь профиля филамента.
+    pub filament: Option<String>,
+}
+
+impl ProfileSelection {
+    /// Есть ли хотя бы один выбранный профиль.
+    pub fn is_empty(&self) -> bool {
+        self.printer.is_none() && self.process.is_none() && self.filament.is_none()
+    }
+}
+
+/// Итог применения профилей к `slicer.json`.
+#[derive(Debug, Clone)]
+pub struct ProfileUpdate {
+    /// Каталог профилей OrcaSlicer.
+    pub dir: PathBuf,
+    /// Путь записанного `slicer.json`.
+    pub config_path: PathBuf,
+    /// Выбранный (применённый) профиль принтера.
+    pub printer: Option<ProfileEntry>,
+    /// Выбранный (применённый) профиль процесса.
+    pub process: Option<ProfileEntry>,
+    /// Выбранный (применённый) профиль филамента.
+    pub filament: Option<ProfileEntry>,
+    /// Стол `WxDxH`, сохранённый в конфиг (если применимо).
+    pub bed: Option<String>,
+    /// Сохранённый конфиг.
+    pub config: SlicerConfig,
+    /// Предупреждения (стол не задан, битый старый конфиг и т.п.).
+    pub warnings: Vec<String>,
+}
+
+/// Ищет каталог `resources/profiles` установленного OrcaSlicer.
+///
+/// Порядок: переменная `QC_PROFILES_DIR`, каталог рядом с бинарём Orca из
+/// конфига `orca_path`/`QC_ORCA_SLICER`/PATH, затем типовые пути установки
+/// (`/usr/share/OrcaSlicer`, `/opt/orcaslicer`, Flatpak) и каталог
+/// пользовательских профилей `~/.config/OrcaSlicer/...`.
+pub fn find_profiles_dir() -> Option<PathBuf> {
+    if let Some(raw) = env::var_os("QC_PROFILES_DIR").filter(|value| !value.is_empty()) {
+        let dir = PathBuf::from(raw);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    let config = load_config();
+    let mut binary_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = &config.orca_path {
+        binary_candidates.push(path.clone());
+    }
+    for var in ["QC_ORCA_SLICER", "QUBITE_SLICER_PATH", "ORCASLICER_PATH"] {
+        if let Some(raw) = env::var_os(var).filter(|value| !value.is_empty()) {
+            binary_candidates.push(PathBuf::from(raw));
+        }
+    }
+    for name in ["orca-slicer", "OrcaSlicer", "orca-slicer-cli"] {
+        for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                binary_candidates.push(candidate);
+            }
+        }
+    }
+    binary_candidates.extend(known_paths());
+    for binary in &binary_candidates {
+        if let Some(dir) = profiles_dir_near_binary(binary) {
+            return Some(dir);
+        }
+    }
+
+    let home = home_dir();
+    let standard = [
+        PathBuf::from("/usr/share/OrcaSlicer/resources/profiles"),
+        PathBuf::from("/usr/share/orcaslicer/resources/profiles"),
+        PathBuf::from("/usr/local/share/OrcaSlicer/resources/profiles"),
+        PathBuf::from("/usr/local/share/orcaslicer/resources/profiles"),
+        PathBuf::from("/opt/orca-slicer/resources/profiles"),
+        PathBuf::from("/opt/OrcaSlicer/resources/profiles"),
+        PathBuf::from("/opt/orcaslicer/resources/profiles"),
+        PathBuf::from("/app/share/OrcaSlicer/resources/profiles"),
+        home.join(".local/share/OrcaSlicer/resources/profiles"),
+        home.join(".local/share/orcaslicer/resources/profiles"),
+        home.join(".config/OrcaSlicer/user/default"),
+        home.join(".config/OrcaSlicer/profiles"),
+        home.join(".var/app/com.orcaslicer.OrcaSlicer/config/OrcaSlicer/user/default"),
+    ];
+    standard
+        .iter()
+        .find(|candidate| candidate.is_dir())
+        .cloned()
+}
+
+/// Каталог профилей рядом с бинарём OrcaSlicer (примеры установок).
+fn profiles_dir_near_binary(binary: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for base in [binary.parent(), resolved.parent()] {
+        let Some(base) = base else { continue };
+        dirs.push(base.join("resources/profiles"));
+        dirs.push(base.join("usr/share/OrcaSlicer/resources/profiles"));
+        dirs.push(base.join("usr/share/orcaslicer/resources/profiles"));
+        if let Some(parent) = base.parent() {
+            dirs.push(parent.join("share/OrcaSlicer/resources/profiles"));
+            dirs.push(parent.join("share/orcaslicer/resources/profiles"));
+            dirs.push(parent.join("resources/profiles"));
+        }
+    }
+    dirs.into_iter().find(|candidate| candidate.is_dir())
+}
+
+/// Список профилей OrcaSlicer в каталоге.
+///
+/// Рекурсивно ищет `*.json` (до [`PROFILE_WALK_DEPTH`] подуровней), каждый
+/// классифицирует по полю `type` (`machine`/`process`/`filament`) или по имени
+/// файла/подкаталога. Вендор-индексы (`"type": "vendor"`) и неразборчивые
+/// файлы пропускаются. Порядок: принтеры, процессы, филаменты, внутри — по
+/// имени. Абсолютные пути не накладываются: путь — как в каталоге `dir`.
+///
+/// # Errors
+/// [`SlicerError::Io`] при ошибке чтения, [`SlicerError::BadInput`], если
+/// `dir` не существует или не каталог.
+pub fn list_profiles(dir: &Path) -> Result<Vec<ProfileEntry>, SlicerError> {
+    if !dir.is_dir() {
+        return Err(SlicerError::BadInput(format!(
+            "каталог профилей не найден или не каталог: {}. Укажите --profiles-dir DIR, где DIR — каталог resources/profiles OrcaSlicer",
+            dir.display()
+        )));
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_profile_files(dir, 0, &mut files)?;
+    files.sort();
+    let mut entries: Vec<ProfileEntry> = Vec::new();
+    for path in &files {
+        if let Some(entry) = parse_profile_file(path, dir) {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| {
+        kind_rank(a.kind)
+            .cmp(&kind_rank(b.kind))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(entries)
+}
+
+fn kind_rank(kind: ProfileKind) -> u8 {
+    match kind {
+        ProfileKind::Printer => 0,
+        ProfileKind::Process => 1,
+        ProfileKind::Filament => 2,
+    }
+}
+
+/// Собирает пути `*.json` рекурсивно, не следуя симлинкам-каталогам.
+fn collect_profile_files(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), SlicerError> {
+    if depth > PROFILE_WALK_DEPTH {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|source| SlicerError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| SlicerError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let file_type = entry.file_type().map_err(|source| SlicerError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_profile_files(&path, depth + 1, out)?;
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Пытается разобрать один JSON-файл в профиль; `None`, если это не профиль.
+fn parse_profile_file(path: &Path, root: &Path) -> Option<ProfileEntry> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > PROFILE_MAX_BYTES || meta.len() == 0 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if value.is_null() || !value.is_object() {
+        return None;
+    }
+    if value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|raw| raw.eq_ignore_ascii_case("vendor"))
+    {
+        return None;
+    }
+    let kind = json_profile_kind(&value).or_else(|| classify_kind_by_path(path, root))?;
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(OsStr::to_str)
+                .filter(|stem| !stem.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "профиль".to_string())
+        });
+    Some(ProfileEntry {
+        kind,
+        name,
+        path: path.to_path_buf(),
+        vendor: vendor_for(path, root),
+        nozzle: parse_nozzle_diameter(value.get("nozzle_diameter")),
+        inherits: value
+            .get("inherits")
+            .and_then(serde_json::Value::as_str)
+            .filter(|raw| !raw.is_empty())
+            .map(str::to_string),
+        bed: if kind == ProfileKind::Printer {
+            profile_bed(&value)
+        } else {
+            None
+        },
+    })
+}
+
+/// Тип профиля из поля `type`.
+fn json_profile_kind(value: &serde_json::Value) -> Option<ProfileKind> {
+    let raw = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    match raw.to_ascii_lowercase().as_str() {
+        "machine" | "printer" => Some(ProfileKind::Printer),
+        "process" => Some(ProfileKind::Process),
+        "filament" => Some(ProfileKind::Filament),
+        _ => None,
+    }
+}
+
+/// Тип профиля по имени файла и подкаталогов (fallback без поля `type`).
+fn classify_kind_by_path(path: &Path, root: &Path) -> Option<ProfileKind> {
+    let relative = path.strip_prefix(root).ok();
+    let mut components: Vec<String> = relative
+        .map(|part| {
+            part.components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(segment) => {
+                        Some(segment.to_string_lossy().to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(file_name) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+    {
+        components.push(file_name);
+    }
+    for component in components.iter().rev() {
+        let kind = match component.as_str() {
+            name if name.contains("machine") => Some(ProfileKind::Printer),
+            name if name.contains("process") => Some(ProfileKind::Process),
+            name if name.contains("filament") => Some(ProfileKind::Filament),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// Вендор — первая подпапка относительно корня профилей.
+fn vendor_for(path: &Path, root: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut components = relative.components();
+    let first = components
+        .next()?
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    if first.eq_ignore_ascii_case("machine")
+        || first.eq_ignore_ascii_case("process")
+        || first.eq_ignore_ascii_case("filament")
+    {
+        return None;
+    }
+    Some(first)
+}
+
+/// Диаметр сопла: число, строка-число или первое значение массива.
+fn parse_nozzle_diameter(value: Option<&serde_json::Value>) -> Option<f64> {
+    let value = value?;
+    match value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text
+            .split([';', ','])
+            .next()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|item| parse_nozzle_diameter(Some(item))),
+        _ => None,
+    }
+}
+
+/// Стол `WxDxH` мм из `printable_area`/`bed_shape` + `max_print_height`.
+fn profile_bed(value: &serde_json::Value) -> Option<String> {
+    let area = value
+        .get("printable_area")
+        .or_else(|| value.get("bed_shape"))?;
+    let points = area.as_array()?;
+    if points.len() < 3 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for point in points {
+        let (x, y) = parse_bed_point(point)?;
+        if x < min_x {
+            min_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    }
+    let width = max_x - min_x;
+    let depth = max_y - min_y;
+    if !(width.is_finite() && depth.is_finite() && width > 0.0 && depth > 0.0) {
+        return None;
+    }
+    let height = parse_positive_number(value.get("max_print_height"))
+        .or_else(|| parse_positive_number(value.get("height")))?;
+    Some(format!(
+        "{}x{}x{}",
+        format_dimen(width),
+        format_dimen(depth),
+        format_dimen(height)
+    ))
+}
+
+fn parse_bed_point(value: &serde_json::Value) -> Option<(f64, f64)> {
+    match value {
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            let (x_raw, y_raw) = text.split_once(['x', 'X', ',']).or_else(|| {
+                let index = text.find(' ')?;
+                Some((&text[..index], &text[index..]))
+            })?;
+            let x = x_raw.trim().parse::<f64>().ok()?;
+            let y = y_raw.trim().parse::<f64>().ok()?;
+            Some((x, y))
+        }
+        serde_json::Value::Array(items) if items.len() >= 2 => {
+            let x = items[0].as_f64()?;
+            let y = items[1].as_f64()?;
+            Some((x, y))
+        }
+        _ => None,
+    }
+}
+
+fn parse_positive_number(value: Option<&serde_json::Value>) -> Option<f64> {
+    let value = value?;
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().filter(|n| n.is_finite() && *n > 0.0),
+        serde_json::Value::String(text) => {
+            let candidate = text.split([';', ',']).next()?;
+            if candidate.trim().is_empty() {
+                return None;
+            }
+            candidate
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.0)
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|item| parse_positive_number(Some(item))),
+        _ => None,
+    }
+}
+
+/// Число без лишних нулей после запятой (250 → «250», 200.5 → «200.5»).
+fn format_dimen(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-6 {
+        format!("{}", value.round() as i64)
+    } else {
+        let text = format!("{value:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Находит профиль заданного типа по имени или пути.
+///
+/// Правило выбора: если `query` — существующий путь к JSON-файлу, берётся он
+/// (тип обязан совпасть); иначе — точное совпадение (без учёта регистра) с
+/// `name` или именем файла; если точных совпадений нет — по подстроке.
+/// Неоднозначность (несколько кандидатов) — [`SlicerError::BadInput`] со
+/// списком подходящих имён; ничего не найдено — ошибка с подсказкой.
+pub fn resolve_profile_entry(
+    entries: &[ProfileEntry],
+    kind: ProfileKind,
+    query: &str,
+) -> Result<ProfileEntry, SlicerError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(SlicerError::BadInput(format!(
+            "профиль {} не задан: пустое имя/путь",
+            kind.as_str()
+        )));
+    }
+    let query_path = Path::new(query);
+    if query_path.is_file() {
+        let entry = parse_profile_file(query_path, query_path.parent().unwrap_or(Path::new(".")))
+            .ok_or_else(|| {
+            SlicerError::BadInput(format!(
+                "файл профиля не разобран или не профиль: {}",
+                query_path.display(),
+            ))
+        })?;
+        if entry.kind != kind {
+            return Err(SlicerError::BadInput(format!(
+                "файл {} — профиль {}, а не {}",
+                query_path.display(),
+                entry.kind.code(),
+                kind.code()
+            )));
+        }
+        return Ok(entry);
+    }
+    let matching: Vec<&ProfileEntry> = entries.iter().filter(|entry| entry.kind == kind).collect();
+    if matching.is_empty() {
+        return Err(SlicerError::BadInput(format!(
+            "профилей {} в каталоге не найдено — список пуст (см. qc profile list)",
+            kind.as_str()
+        )));
+    }
+    let lower = query.to_lowercase();
+    let stem_of = |entry: &&ProfileEntry| {
+        entry
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let exact: Vec<&ProfileEntry> = matching
+        .iter()
+        .copied()
+        .filter(|entry| entry.name.to_lowercase() == lower || stem_of(entry) == lower)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0].clone());
+    }
+    if exact.len() > 1 {
+        return Err(ambiguous_error(kind, query, &exact));
+    }
+    let fuzzy: Vec<&ProfileEntry> = matching
+        .iter()
+        .copied()
+        .filter(|entry| {
+            entry.name.to_lowercase().contains(&lower) || stem_of(entry).contains(&lower)
+        })
+        .collect();
+    if fuzzy.len() == 1 {
+        return Ok(fuzzy[0].clone());
+    }
+    if fuzzy.len() > 1 {
+        return Err(ambiguous_error(kind, query, &fuzzy));
+    }
+    let mut names: Vec<String> = matching.iter().map(|entry| entry.name.clone()).collect();
+    names.sort_by_key(|a| a.to_lowercase());
+    names.dedup();
+    let preview = names
+        .iter()
+        .take(12)
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<String>>()
+        .join(", ");
+    Err(SlicerError::BadInput(format!(
+        "профиль {} «{query}» не найден среди {} профилей в каталоге. Доступные (первые): {preview}. Проверьте имя или укажите путь к JSON (см. qc profile list)",
+        kind.as_str(),
+        matching.len(),
+    )))
+}
+
+/// Ошибка неоднозначного выбора профиля со списком кандидатов.
+fn ambiguous_error(kind: ProfileKind, query: &str, candidates: &[&ProfileEntry]) -> SlicerError {
+    let list = candidates
+        .iter()
+        .map(|entry| format!("\"{}\" ({})", entry.name, entry.path.display()))
+        .collect::<Vec<String>>()
+        .join(", ");
+    SlicerError::BadInput(format!(
+        "неоднозначное имя профиля {} «{query}»: подходят несколько — {list}. Уточните имя или укажите путь к JSON",
+        kind.as_str()
+    ))
+}
+
+/// Применяет выбранные профили к `slicer.json` по умолчанию (`config_path()`).
+pub fn apply_profile_selection(
+    dir: &Path,
+    selection: &ProfileSelection,
+) -> Result<ProfileUpdate, SlicerError> {
+    apply_profile_selection_to(&config_path(), dir, selection)
+}
+
+/// Применяет выбранные профили к конкретному пути `slicer.json`.
+pub fn apply_profile_selection_to(
+    config_path_target: &Path,
+    dir: &Path,
+    selection: &ProfileSelection,
+) -> Result<ProfileUpdate, SlicerError> {
+    if selection.is_empty() {
+        return Err(SlicerError::BadInput(
+            "не выбран ни один профиль: укажите --printer, --process и/или --filament".to_string(),
+        ));
+    }
+    let entries = list_profiles(dir)?;
+    let printer = selection
+        .printer
+        .as_deref()
+        .map(|query| resolve_profile_entry(&entries, ProfileKind::Printer, query))
+        .transpose()?;
+    let process = selection
+        .process
+        .as_deref()
+        .map(|query| resolve_profile_entry(&entries, ProfileKind::Process, query))
+        .transpose()?;
+    let filament = selection
+        .filament
+        .as_deref()
+        .map(|query| resolve_profile_entry(&entries, ProfileKind::Filament, query))
+        .transpose()?;
+
+    let (mut config, warning) = load_config_at(config_path_target);
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(warning) = warning {
+        warnings.push(format!(
+            "slicer.json повреждён и будет перезаписан: {warning}"
+        ));
+        config = SlicerConfig::default();
+    }
+    if let Some(entry) = &printer {
+        config.printer_profile = Some(canonicalize_entry(entry)?);
+        match &entry.bed {
+            Some(bed) => config.bed = Some(bed.clone()),
+            None => {
+                config.bed = None;
+                warnings.push(
+                    "в профиле принтера нет printable_area/максимальной высоты — стол не задан в slicer.json, проверка габаритов в preflight пропущена".to_string(),
+                );
+            }
+        }
+    }
+    if let Some(entry) = &process {
+        config.process_profile = Some(canonicalize_entry(entry)?);
+    }
+    if let Some(entry) = &filament {
+        config.filament_profile = Some(canonicalize_entry(entry)?);
+    }
+    if config.bed.is_none()
+        && printer.is_none()
+        && !warnings
+            .iter()
+            .any(|warning| warning.contains("стол не задан"))
+    {
+        warnings.push(
+            "стол не задан в slicer.json (поле bed) — проверка габаритов в preflight пропущена"
+                .to_string(),
+        );
+    }
+    save_config_at(config_path_target, &config)?;
+    Ok(ProfileUpdate {
+        dir: dir.to_path_buf(),
+        config_path: config_path_target.to_path_buf(),
+        printer,
+        process,
+        filament,
+        bed: config.bed.clone(),
+        config,
+        warnings,
+    })
+}
+
+/// Абсолютный путь выбранного профиля для записи в конфиг.
+fn canonicalize_entry(entry: &ProfileEntry) -> Result<PathBuf, SlicerError> {
+    fs::canonicalize(&entry.path).map_err(|source| SlicerError::Io {
+        path: entry.path.clone(),
         source,
     })
 }

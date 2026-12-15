@@ -3,6 +3,11 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **Мастер профилей печати для OrcaSlicer:** `qc profile list [--profiles-dir DIR] [--json]` находит каталог профилей установленного OrcaSlicer (рядом с бинарём, `/usr/share/OrcaSlicer/resources/profiles`, `/opt/...`, `~/.config/OrcaSlicer/...`, Flatpak; или явно `--profiles-dir`) и показывает принтеры/процессы/филаменты (классификация по `type` в JSON или по имени файла/подкаталога, читаются `name`, `vendor`, `nozzle_diameter`, `inherits`, стол из `printable_area`/`bed_shape` + `max_print_height`). `qc profile set` выбирает профили по имени (точное совпадение `name`/имени файла, затем подстрока; неоднозначность и неизвестное имя — ошибка со списком, код `2`) или пути и атомарно пишет абсолютные пути в `slicer.json`, сохраняя остальные поля; стол принтера сохраняется в `bed` (или предупреждение «стол не задан»). В GUI панель «Печать» получила выпадающие списки найденных профилей с кнопкой «Применить профили в slicer.json» (тот же код, что CLI). Модуль `src/slicer.rs` (поиск/список/выбор), команда `src/commands/profile.rs`, тесты `tests/profile.rs` (фейковый каталог профилей, `list`/`set`, `--json`, ошибки, подхват профилей `qc slice` из `slicer.json`) и тест GUI, раздел §2.2.3 в `docs/USAGE.md`, README, сверка подкоманд в `tests/docs.rs` (26 подкоманд).
+
 ## [0.14.0] — 2026-12-15
 
 ### Fixed

@@ -95,6 +95,8 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc check-print <part.json> [--json] [--tolerance 0.02] [--bed 250x210x210] [--max-triangles N] [--dfm] [--overhang-angle 45] [--min-wall 0.8] [--strict]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники; с `--dfm` — нависания, ориентация, оценка тонких стенок |
 | `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300] [--skip-preflight]` | preflight (сетка/стол/профили) и нарезка детали в G-code через установленный OrcaSlicer CLI |
 | `qc print <part.json> [-o DIR] [--material ID] [--name ИМЯ] [--through N] [--no-slice] [--json] [--strict]` | печатный пакет одной командой: preflight → 3MF → нарезка → gcode-info → `report.json` (см. §2.2.1) |
+| `qc profile list [--profiles-dir DIR] [--json]` | список профилей OrcaSlicer: принтеры, процессы, филаменты (см. §2.2.3) |
+| `qc profile set [--profiles-dir DIR] [--printer ИМЯ\|ПУТЬ] [--process ...] [--filament ...] [--json]` | выбрать профили по имени/пути и записать абсолютные пути (и стол принтера) в `slicer.json` |
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
 | `qc template list\|info NAME\|expand NAME [--param K=V] [--variant NAME\|K=V] [-o DIR]\|check [--dir DIR]` | каталог шаблонов печати и раскрытие шаблона в `part.json` |
 | `qc plate <part.json>... -o <out.3mf> [--spacing 5] [--bed 250x210x210] [--copies N] [--tolerance 0.02] [--place-on-bed]` | несколько разных деталей в один 3MF на столе (exit 5, если не влезает) |
@@ -321,6 +323,50 @@ qc check-print examples/parts/cube.json --dfm
 qc check-print деталь.json --dfm --overhang-angle 50 --min-wall 1.2 --json
 qc check-print деталь.json --dfm --strict   # предупреждения DFM → код 5
 ```
+
+### 2.2.3 Мастер профилей печати: `qc profile`
+
+`qc profile` находит профили установленного OrcaSlicer и записывает выбранные
+принтер/процесс/филамент в `~/.config/qubite-cad/slicer.json` (путь можно
+переопределить `QC_SLICER_CONFIG`/`QUBITE_CAD_CONFIG_DIR`), чтобы `qc slice`,
+`qc print` и кнопка «Нарезать» в GUI сразу их подхватывали.
+
+Каталог профилей ищется автоматически: `QC_PROFILES_DIR`, затем
+`<каталог бинаря Orca>/resources/profiles` (для бинаря из `orca_path`,
+`QC_ORCA_SLICER`, `PATH`), `/usr/share/OrcaSlicer/resources/profiles`,
+`/usr/share/orcaslicer/resources/profiles`, `/opt/orcaslicer/resources/profiles`,
+`~/.config/OrcaSlicer/...` и Flatpak-пути; либо явно `--profiles-dir DIR`
+(обычно `/usr/share/OrcaSlicer/resources/profiles` или каталог `resources/profiles`
+из AppImage). Внутри каталога рекурсивно читаются `*.json` и классифицируются по
+полю `type` (`machine` → принтер, `process`, `filament`) или по имени
+файла/подкаталога; вендор-индексы и неразборчивые файлы пропускаются.
+
+```bash
+qc profile list                                  # авто-поиск каталога OrcaSlicer
+qc profile list --profiles-dir /usr/share/OrcaSlicer/resources/profiles
+qc profile list --profiles-dir DIR --json        # {command, action, profiles_dir, counts, profiles}
+qc profile set --printer "Prusa MK4 0.4 nozzle" \
+               --process "0.20mm Standard @MK4" \
+               --filament "PLA @MK4"
+qc profile set --printer /path/to/machine.json --process fast --json
+```
+
+Правила выбора в `qc profile set`: `--printer/--process/--filament` принимают
+имя профиля (`name` из JSON или имя файла без расширения) или путь к JSON.
+Сначала ищется точное совпадение без учёта регистра, затем подстрока; если
+подходят несколько профилей — ошибка со списком кандидатов, если ни одного —
+ошибка с доступными именами. Можно указать только часть профилей (например,
+только `--printer` и `--process`) — остальные поля `slicer.json` сохраняются.
+Пути записываются абсолютными и канонизированными, атомарно. Если в профиле
+принтера есть `printable_area`/`bed_shape` и `max_print_height`, размер стола
+`WxDxH` сохраняется в поле `bed` (`slicer.json`) для preflight-проверки
+габаритов; иначе выводится предупреждение «стол не задан», а старое значение
+`bed` очищается. Неизвестный каталог/имя/неоднозначность — код возврата `2`.
+
+В GUI панель «Печать (OrcaSlicer)» показывает найденные профили в выпадающих
+списках «Принтер/Процесс/Филамент» с кнопкой «Применить профили в slicer.json»
+(тот же путь, что `qc profile set`, включая `bed`) и кнопкой «Обновить»; если
+OrcaSlicer не найден — выводится сообщение, а пути можно ввести вручную.
 
 ### 2.3 Пакетная обработка и CSV
 
