@@ -324,6 +324,21 @@ impl QcApp {
         if !eligible {
             self.invalidate_face_probe();
         }
+        if self.face_probe_enabled()
+            && self
+                .face_probe
+                .as_ref()
+                .is_some_and(face_probe::FaceProbe::edge_mode)
+        {
+            let details = eligible
+                .then(|| self.pick_studio_edge(rect, point))
+                .flatten();
+            if let Some(probe) = &mut self.face_probe {
+                probe.select_edge(details);
+            }
+            self.select_studio_body(details.map(|edge| edge.point));
+            return;
+        }
         let hit = self.frame_camera.and_then(|camera| {
             let mesh = if self.section_enabled {
                 self.section_mesh.as_ref()?
@@ -352,6 +367,47 @@ impl QcApp {
             self.studio.body_selected = false;
             self.studio.picked_point = None;
         }
+    }
+
+    fn pick_studio_edge(
+        &self,
+        rect: egui::Rect,
+        point: egui::Pos2,
+    ) -> Option<edge_probe::EdgeDetails> {
+        let probe = self.face_probe.as_ref().filter(|probe| probe.presented)?;
+        let edges = probe.edges.as_ref()?;
+        let camera = self.frame_camera?;
+        let aspect = self.studio_frame_aspect(rect);
+        let mesh = self.mesh.as_ref()?;
+        edges.pick(
+            probe.snapshot(),
+            camera,
+            rect,
+            aspect,
+            point,
+            |screen, world, faces| {
+                let slot_at = |triangle| {
+                    probe
+                        .slot_at(triangle)
+                        .filter(|slot| *slot < u64::BITS && faces & (1u64 << *slot) != 0)
+                        .map(|_| 0)
+                };
+                let Some(hit) = mesh_hit(mesh, camera, rect, aspect, screen, Some(slot_at)) else {
+                    return false;
+                };
+                // Besides checking ray depth, require the nearest visible triangle(s)
+                // to come from this edge's actual adjacent OCCT face(s).
+                let scale = world
+                    .abs()
+                    .max_element()
+                    .max(Vec3::from_array(camera.eye).abs().max_element())
+                    .max(1.0);
+                let eps = 32.0 * f32::EPSILON * scale;
+                eps <= 0.01
+                    && hit.face_slot == Some(0)
+                    && Vec3::from_array(hit.point).distance(world) <= eps
+            },
+        )
     }
 
     fn mark_face_probe_presented(&mut self, probe_frame: bool) {
@@ -825,13 +881,163 @@ mod face_probe_tests {
         assert!((nearer.point[2] - 1.0).abs() < 1e-4);
     }
 
+    fn box_model() -> QcApp {
+        let mut app = QcApp::new(None);
+        app.load_part_str(
+            r#"{
+            "schema_version":2, "name":"Bracket blank", "units":"mm",
+            "features":[{"id":1,"type":"box","size":[12,8,10]}]
+        }"#,
+        )
+        .unwrap();
+        let probe = app.face_probe.as_mut().unwrap();
+        assert!(probe.edges.is_some());
+        probe.set_edge_mode(true);
+        app.camera.eye = [35.0, 25.0, 30.0];
+        app.camera.target = [0.0; 3];
+        app.camera.up = [0.0, 0.0, 1.0];
+        app
+    }
+
     #[test]
-    fn presented_viewport_accepts_a_real_egui_pointer_click() {
+    fn box_edge_probe_uses_visible_brep_not_mesh_seams_or_back_edges() {
+        let mut app = box_model();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let size = target_size(rect, 1.0);
+        let aspect = size.0 as f32 / size.1 as f32;
+        let present = |app: &mut QcApp| {
+            app.frame_camera = Some(app.camera);
+            app.view_size = size;
+            app.dirty = false;
+            app.mark_face_probe_presented(true);
+        };
+        present(&mut app);
+        let visible = screen_point(app.camera, rect, aspect, [6.0, 0.0, 5.0]).unwrap();
+        let vertex = screen_point(app.camera, rect, aspect, [6.0, 4.0, 5.0]).unwrap();
+        let probe = app.face_probe.as_ref().unwrap();
+        assert!(
+            probe
+                .edges
+                .as_ref()
+                .unwrap()
+                .pick(
+                    probe.snapshot(),
+                    app.camera,
+                    rect,
+                    aspect,
+                    vertex,
+                    |_, _, _| true,
+                )
+                .is_none(),
+            "coincident projected edges at a vertex are ambiguous"
+        );
+        app.viewport_primary_click(rect, size, visible);
+        let picked = app.fresh_edge_details().expect("visible exact B-rep edge");
+        assert!((picked.length - 8.0).abs() < 1e-8);
+        assert!(app.fresh_face_details().is_none());
+
+        // The same old screen coordinate cannot be used after the view changes
+        // until a matching model frame is presented.
+        app.camera.eye = [0.0, 0.0, 30.0];
+        app.camera.up = [0.0, 1.0, 0.0];
+        app.viewport_primary_click(rect, size, visible);
+        assert!(app.fresh_edge_details().is_none());
+        assert!(!app.face_probe.as_ref().unwrap().presented);
+        present(&mut app);
+
+        let back = screen_point(app.camera, rect, aspect, [6.0, 0.0, -5.0]).unwrap();
+        let probe = app.face_probe.as_ref().unwrap();
+        let unobstructed = probe
+            .edges
+            .as_ref()
+            .unwrap()
+            .pick(
+                probe.snapshot(),
+                app.camera,
+                rect,
+                aspect,
+                back,
+                |_, _, _| true,
+            )
+            .expect("back edge is a screen candidate before the depth test");
+        assert!((unobstructed.point[2] + 5.0).abs() < 1e-4);
+        app.viewport_primary_click(rect, size, back);
+        assert!(
+            app.fresh_edge_details().is_none(),
+            "nearest real edge is occluded by top face"
+        );
+
+        let middle = rect.center();
+        assert!(
+            mesh_hit(
+                app.mesh.as_ref().unwrap(),
+                app.camera,
+                rect,
+                aspect,
+                middle,
+                None::<fn(usize) -> Option<u32>>
+            )
+            .is_some()
+        );
+        app.viewport_primary_click(rect, size, middle);
+        assert!(
+            app.fresh_edge_details().is_none(),
+            "triangulation diagonal is not a B-rep edge"
+        );
+
+        app.set_section_enabled(true);
+        app.viewport_primary_click(rect, size, back);
+        assert!(app.fresh_edge_details().is_none());
+        assert!(
+            model().face_probe.as_ref().unwrap().edges.is_none(),
+            "multi-feature bore stays face-only"
+        );
+    }
+
+    #[test]
+    fn exact_extrusion_with_shared_cap_ids_stays_face_only() {
+        let mut app = QcApp::new(None);
+        app.load_part_str(r#"{
+            "schema_version":2, "name":"Plate", "units":"mm",
+            "features":[{"id":1,"type":"extrude","height":2,"profile":{
+                "type":"sketch_v1","sketch":{
+                    "points":[{"id":1,"xy":[0,0]},{"id":2,"xy":[9,0]},{"id":3,"xy":[9,6]},{"id":4,"xy":[0,6]}],
+                    "outer":{"id":1,"curves":[{"type":"line","id":1,"start":1,"end":2},
+                        {"type":"line","id":2,"start":2,"end":3},{"type":"line","id":3,"start":3,"end":4},
+                        {"type":"line","id":4,"start":4,"end":1}]}
+                }
+            }}]
+        }"#).unwrap();
+        let solid = app.solid().unwrap();
+        let mut face_ids: Vec<_> = solid.iter_face().map(|face| face.id()).collect();
+        face_ids.sort_unstable();
+        assert!(
+            face_ids.windows(2).any(|ids| ids[0] == ids[1]),
+            "the two spatially distinct extrusion caps share an OCCT TShape ID"
+        );
+        let edges: Vec<_> = solid.iter_edge().collect();
+        assert!(
+            edges
+                .iter()
+                .enumerate()
+                .any(|(i, a)| edges[i + 1..].iter().any(|b| a.id() == b.id()
+                    && a.start_point() != b.start_point()
+                    && a.start_point() != b.end_point())),
+            "top and bottom also share positioned edge IDs"
+        );
+        assert!(app.face_probe.as_ref().unwrap().edges.is_none());
+        app.load_part_str(include_str!(
+            "../../examples/parts/controller-cover-exact.json"
+        ))
+        .unwrap();
+        assert!(app.face_probe.as_ref().unwrap().edges.is_none());
+    }
+
+    fn click_presented_viewport(app: &mut QcApp, target: Option<[f32; 3]>) -> bool {
         use egui::{Event, Modifiers, PointerButton, RawInput};
 
-        let mut app = model();
         let ctx = egui::Context::default();
-        let mut point = egui::Pos2::ZERO;
+        let mut view = egui::Rect::NOTHING;
         let mut pass = |app: &mut QcApp, events: Vec<Event>| {
             let frame = RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -843,30 +1049,53 @@ mod face_probe_tests {
             };
             let mut out = ctx.run_ui(frame, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    point = ui.available_rect_before_wrap().center();
+                    view = ui.available_rect_before_wrap();
                     app.viewport_panel(ui);
                 });
             });
             out.textures_delta.clear();
-            point
+            view
         };
-        let center = pass(&mut app, vec![]);
+        let view = pass(app, vec![]);
         if !app.face_probe.as_ref().unwrap().presented {
             assert_ne!(
                 std::env::var("QUBITE_CAD_REQUIRE_WGPU_TEST").as_deref(),
                 Ok("1"),
                 "CI must present a real WGPU frame for the native probe test"
             );
-            return;
+            return false;
         }
+        let center = target.map_or_else(
+            || view.center(),
+            |point| screen_point(app.camera, view, app.studio_frame_aspect(view), point).unwrap(),
+        );
         let button = |pressed| Event::PointerButton {
             pos: center,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         };
-        pass(&mut app, vec![Event::PointerMoved(center), button(true)]);
-        pass(&mut app, vec![button(false)]);
-        assert_top_face(&app);
+        pass(app, vec![Event::PointerMoved(center), button(true)]);
+        pass(app, vec![button(false)]);
+        true
+    }
+
+    #[test]
+    fn presented_viewport_accepts_a_real_egui_pointer_click() {
+        let mut app = model();
+        if click_presented_viewport(&mut app, None) {
+            assert_top_face(&app);
+        }
+    }
+
+    #[test]
+    fn presented_viewport_reports_exact_edge_length_from_egui_input() {
+        let mut app = box_model();
+        if click_presented_viewport(&mut app, Some([6.0, 0.0, 5.0])) {
+            let edge = app
+                .fresh_edge_details()
+                .expect("visible edge selected through the rendered viewport");
+            assert!((edge.length - 8.0).abs() < 1e-8);
+        }
     }
 }

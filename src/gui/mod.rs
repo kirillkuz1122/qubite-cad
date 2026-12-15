@@ -61,6 +61,7 @@ mod storage;
 pub use storage::*;
 mod assembly;
 mod direct_viewport;
+mod edge_probe;
 mod face_probe;
 mod part_document;
 mod render;
@@ -1186,6 +1187,7 @@ impl QcApp {
     fn apply_report_parts(&mut self, report: EvalReport, meshed: Option<face_probe::PartMesh>) {
         self.statuses = report.statuses.clone();
         self.failed_at = report.failed_at;
+        self.invalidate_face_probe();
         self.face_probe = None;
         match meshed {
             Some(face_probe::PartMesh {
@@ -1196,8 +1198,13 @@ impl QcApp {
                 if report.failed_at.is_none()
                     && let Some(solid) = &report.solid
                 {
-                    self.face_probe =
-                        face_probe::FaceProbe::new(solid, face_ids, mesh.triangle_count());
+                    let straight = self.part.as_ref().is_some_and(edge_probe::supports_part);
+                    self.face_probe = face_probe::FaceProbe::new(
+                        solid,
+                        face_ids,
+                        mesh.triangle_count(),
+                        straight,
+                    );
                 }
                 self.mesh = Some(mesh);
                 self.stats = Some(stats);
