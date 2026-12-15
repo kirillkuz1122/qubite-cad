@@ -937,3 +937,288 @@ fn workbench_curved_revolve_retains_labeled_approximate_route() {
     );
     assert!(test.app.volume().unwrap() > 0.0);
 }
+
+fn save_exact_sketch_for_reopening(path: &Path) {
+    // IDs intentionally don't match vector positions. Plane, height and one
+    // anchor coordinate use expressions, next_feature_id is not contiguous.
+    let json = serde_json::json!({
+        "schema_version": 2, "name": "Пластина", "units":"mm", "next_feature_id": 75,
+        "parameters": {"hole_y":7.0,"thick":6.5,"plane_x":3.0},
+        "features": [{
+            "id":52,"name":"Контур","type":"extrude","mode":"add","height":"thick",
+            "at":[0.0,0.0,0.0],
+            "profile": {"type":"sketch_v1","sketch":{
+                "plane":{"origin":["plane_x",0.0,0.0],"normal":[0.0,-1.0,0.0],"x_axis":[1.0,0.0,0.0]},
+                "points":[{"id":11,"xy":[-20.0,0.0]},{"id":23,"xy":[20.0,0.0]},
+                          {"id":37,"xy":[0.0,20.0]},{"id":41,"xy":[0.0,"hole_y"]}],
+                "outer":{"id":31,"curves":[{"id":71,"type":"line","start":11,"end":23},
+                                             {"id":83,"type":"arc","start":23,"through":37,"end":11}]},
+                "holes":[{"id":117,"curves":[{"id":171,"type":"circle","center":41,"radius":3.25}]}]
+            }}
+        }]
+    });
+    let mut original_instance = QcApp::new(None);
+    original_instance.set_recent_path(path.with_extension("recent.json"));
+    original_instance.load_part_str(&json.to_string()).unwrap();
+    assert!(
+        original_instance.volume().is_some(),
+        "{:?}",
+        original_instance.status()
+    );
+    original_instance.save_part(path).unwrap();
+    // The authoring instance is dropped. A different workbench opens disk.
+}
+
+impl WorkbenchTest {
+    fn open_history_sketch(&mut self) {
+        self.click_text("01 Контур");
+        self.click_text("Редактировать эскиз");
+        assert!(self.app.editing_saved_sketch());
+        assert!(self.contains("Правка эскиза"));
+        assert!(
+            !self.contains("Окружность"),
+            "creation tools do not apply to a saved profile"
+        );
+    }
+
+    fn set_staged_hole_radius(&mut self, value: &str) {
+        self.click_sketch([0.0, 7.0]);
+        assert!(self.contains("Точка №41"));
+        assert!(self.contains("hole_y = 7"));
+        assert!(
+            self.ctx
+                .read_response(egui::Id::unique("qc-saved-sketch-second"))
+                .is_none(),
+            "a formula coordinate must not become an editable numeric field"
+        );
+        self.set_numeric_text("qc-saved-sketch-first", "-0,5");
+        self.click_text("Точка №41");
+        self.click_text("Радиус окружности №171");
+        self.set_numeric_text("qc-saved-sketch-first", value);
+    }
+
+    fn reopen_saved_sketch_workflow(&mut self, directory: &Path, screenshots: bool) {
+        let path = directory.join("editable-history-sketch.json");
+        save_exact_sketch_for_reopening(&path);
+        let before_disk = fs::read(&path).unwrap();
+        self.app
+            .set_recent_path(directory.join("reopen-recent.json"));
+        self.app.load_part(&path).unwrap();
+        self.idle();
+
+        let original = self.app.part().unwrap().to_value().unwrap();
+        let initial_volume = self.app.volume().unwrap();
+        let original_camera = self.app.camera.eye;
+        self.app.studio.picked_point = Some([3.0, 0.0, 0.0]);
+        self.open_history_sketch();
+        assert!(self.app.studio.picked_point.is_none());
+        assert!(self.app.fresh_face_details().is_none());
+
+        // Bad geometry is rejected by the full OCCT precondition, not applied
+        // or auto-saved, and the draft remains available for correction.
+        self.set_staged_hole_radius("30");
+        self.click_text("К предпросмотру правки");
+        assert!(self.app.operation.is_some());
+        assert!(
+            self.app
+                .operation
+                .as_ref()
+                .and_then(OperationDraft::preview_mesh)
+                .is_none()
+        );
+        assert!(!self.contains("Применить к эскизу"));
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), original);
+        assert_eq!(fs::read(&path).unwrap(), before_disk);
+
+        self.click_text("Назад к эскизу");
+        self.set_numeric_text("qc-saved-sketch-first", "4.5");
+        self.shot(
+            screenshots.then_some(directory),
+            "01-saved-sketch-numeric-edit",
+        );
+        self.click_text("К предпросмотру правки");
+        assert!(
+            self.app
+                .operation
+                .as_ref()
+                .and_then(OperationDraft::preview_mesh)
+                .is_some()
+        );
+        assert!(self.app.fresh_face_details().is_none());
+        assert_eq!(self.app.volume(), Some(initial_volume));
+        assert!(!self.app.has_unsaved_changes());
+        self.shot(
+            screenshots.then_some(directory),
+            "02-saved-sketch-valid-preview",
+        );
+        self.click_text("Назад к эскизу");
+        self.click_text("Отменить правку");
+        assert_eq!(self.app.camera.eye, original_camera);
+        assert!(!self.app.is_sketch_mode());
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), original);
+        assert_eq!(fs::read(&path).unwrap(), before_disk);
+
+        self.open_history_sketch();
+        assert!(
+            self.app
+                .sketch()
+                .unwrap()
+                .entities
+                .iter()
+                .any(|entity| matches!(entity,
+            SketchEntity::Circle { radius, .. } if (*radius - 3.25).abs() < 1e-12))
+        );
+        self.set_staged_hole_radius("4.5");
+        self.click_text("К предпросмотру правки");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), original);
+        self.click_text("Применить к эскизу");
+
+        let mut expected = original.clone();
+        let anchor = "/features/0/profile/sketch/points/3/xy/0";
+        let radius = "/features/0/profile/sketch/holes/0/curves/0/radius";
+        *expected.pointer_mut(anchor).unwrap() = serde_json::json!(-0.5);
+        *expected.pointer_mut(radius).unwrap() = serde_json::json!(4.5);
+        assert_eq!(
+            self.app.part().unwrap().to_value().unwrap(),
+            expected,
+            "only the requested literals may change: feature, curve, point and plane data are retained"
+        );
+        assert_eq!(self.app.part_path.as_deref(), Some(path.as_path()));
+        assert!(self.app.has_unsaved_changes());
+        assert_eq!(self.app.selected_feature(), Some(0));
+        assert_eq!(self.app.part().unwrap().features[0].id, 52);
+        assert_eq!(self.app.part().unwrap().features.len(), 1);
+        let expected_volume = std::f64::consts::PI * (200.0 - 20.25) * 6.5;
+        assert!((self.app.volume().unwrap() - expected_volume).abs() < 1e-6);
+        self.shot(
+            screenshots.then_some(directory),
+            "03-saved-sketch-updated-history",
+        );
+
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), original);
+        assert!((self.app.volume().unwrap() - initial_volume).abs() < 1e-8);
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), expected);
+        self.key(Key::S, Modifiers::COMMAND);
+        let mut reopened = QcApp::new(None);
+        reopened.set_recent_path(directory.join("restart-recent.json"));
+        reopened.load_part(&path).unwrap();
+        assert_eq!(reopened.part().unwrap().to_value().unwrap(), expected);
+        assert!((reopened.volume().unwrap() - expected_volume).abs() < 1e-6);
+        let mut part = reopened.part().unwrap().clone();
+        let mut params = part.parameters.clone();
+        params.insert("hole_y".into(), ParamValue::Number(8.0));
+        part.set_parameters(params).unwrap();
+        let FeatureKind::Extrude {
+            profile: Profile::SketchV1 { sketch },
+            ..
+        } = &part.features[0].kind
+        else {
+            panic!("saved profile must remain analytic")
+        };
+        assert_eq!(sketch.points[3].xy, [-0.5, 8.0]);
+        assert!(matches!(
+            sketch.holes[0].curves[0],
+            crate::exact_sketch::Curve::Circle { radius: 4.5, .. }
+        ));
+        assert!((part.evaluate().unwrap().volume() - expected_volume).abs() < 1e-6);
+
+        self.key(Key::S, Modifiers::NONE);
+        self.pass(vec![Event::Text("export.step".into())]);
+        self.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(self.app.dialog, Dialog::ExportStep);
+        self.click_text("Экспортировать");
+        let solids = crate::io::read_step(
+            &mut fs::File::open(directory.join("editable-history-sketch.step")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(solids.len(), 1);
+        assert!((solids[0].volume() - expected_volume).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn workbench_saved_sketch_changes_only_numeric_literals_with_real_history() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1200, 850, None).reopen_saved_sketch_workflow(&dir.0, false);
+}
+
+#[test]
+#[ignore = "explicit screenshot and export proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_saved_sketch_reopen_screenshots_and_exports() {
+    let dir = PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").expect("output path"));
+    fs::create_dir_all(&dir).unwrap();
+    WorkbenchTest::new(1440, 900, Some(Proof::new())).reopen_saved_sketch_workflow(&dir, true);
+}
+
+#[test]
+fn workbench_saved_sketch_rejects_failure_in_a_later_history_step() {
+    let dir = GuardFixture::new();
+    let path = dir.path("history-dependent-sketch.json");
+    save_exact_sketch_for_reopening(&path);
+    let mut before = Part::from_file(&path).unwrap();
+    // Starts entirely in solid material, then falls entirely inside the
+    // enlarged opening. The target edit succeeds, this dependent step fails.
+    let at = before.features.len();
+    history::stage(
+        &mut before,
+        HistoryCommand::Add {
+            at,
+            kind: FeatureKind::Box {
+                size: [0.2; 3],
+                at: [7.0, -3.0, 7.0],
+                mode: Mode::Intersect,
+            },
+        },
+    )
+    .unwrap();
+    fs::write(&path, before.to_json().unwrap()).unwrap();
+    let initial = before.evaluate().unwrap().volume();
+    assert!(initial > 0.0);
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.app.set_recent_path(dir.path("dependency-recent.json"));
+    test.app.load_part(&path).unwrap();
+    test.idle();
+    test.open_history_sketch();
+    test.set_staged_hole_radius("5.5");
+    test.click_text("К предпросмотру правки");
+    assert!(test.contains("Предпросмотр правки"));
+    assert!(
+        test.app
+            .operation
+            .as_ref()
+            .and_then(OperationDraft::preview_mesh)
+            .is_none()
+    );
+    assert!(!test.contains("Применить к эскизу"));
+    assert_eq!(
+        test.app.part().unwrap().to_value().unwrap(),
+        before.to_value().unwrap()
+    );
+    assert!((test.app.volume().unwrap() - initial).abs() < 1e-8);
+    assert!(!test.app.has_unsaved_changes());
+}
+
+#[test]
+fn workbench_legacy_extrude_does_not_offer_saved_exact_sketch_edit() {
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.app
+        .load_part_str(
+            r#"{
+        "schema_version":2,"name":"Старый профиль","units":"mm","next_feature_id":8,
+        "features":[{"id":7,"name":"Старое выдавливание","type":"extrude","mode":"add","height":3,
+          "profile":{"type":"polygon","points":[[-5,-5],[5,-5],[5,5],[-5,5]]}}]
+    }"#,
+        )
+        .unwrap();
+    test.idle();
+    assert!(!test.contains("Редактировать эскиз"));
+    assert!(
+        test.contains(
+            "Исходный профиль не относится к точным SketchV1. Доступны параметры операции."
+        )
+    );
+    assert!(test.contains("Высота, мм"));
+}

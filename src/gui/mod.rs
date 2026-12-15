@@ -3868,6 +3868,8 @@ impl QcApp {
             PanelAction::SketchDone => {
                 self.start_studio_operation(self.studio.next_sketch_operation);
             }
+            PanelAction::EditSavedSketch => self.start_saved_sketch_edit(),
+            PanelAction::PreviewSavedSketch => self.preview_saved_sketch_edit(),
             PanelAction::SketchCancel => self.cancel_sketch(),
             PanelAction::RestoreAutosave => self.restore_pending_autosave(),
             PanelAction::DiscardAutosave => self.discard_pending_autosave(),
