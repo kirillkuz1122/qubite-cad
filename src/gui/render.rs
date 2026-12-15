@@ -3,92 +3,438 @@
 
 use super::*;
 
+use glam::Vec3;
+use studio_icons::Icon;
+use workbench::{StudioColors, icon_only};
+
 impl QcApp {
     pub(crate) fn viewport_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
-        if self.part.is_none() && self.plate_mesh.is_none() {
-            return self.start_screen(ui);
+        let preview = self
+            .operation
+            .as_ref()
+            .and_then(OperationDraft::preview_mesh)
+            .is_some();
+        let show_plate = self.studio.tab == StudioTab::Print && self.plate_mesh.is_some();
+        if self.part.is_none() && !show_plate && !preview && self.operation.is_none() {
+            return self.studio_start_canvas(ui);
         }
 
-        if self.plate_mesh.is_some() {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "Плита: {} дет. на столе {:.0}×{:.0} мм",
-                    self.plate_len(),
-                    self.plate_bed.0,
-                    self.plate_bed.1
-                ));
-            });
-        } else {
-            ui.horizontal(|ui| self.section_controls(ui));
-        }
-        ui.separator();
-
-        let available = ui.available_size();
-        let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+        let colors = self.studio.colors();
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return PanelAction::None;
         }
-
-        // Орбита: ЛКМ-перетаскивание. `drag_delta` — смещение за последний
-        // кадр, поэтому приращение сразу уходит в Camera::orbit.
-        if response.dragged_by(egui::PointerButton::Primary) {
-            let delta = response.drag_delta();
-            if delta.x != 0.0 || delta.y != 0.0 {
-                self.camera
-                    .orbit(-delta.x * ORBIT_SPEED, delta.y * ORBIT_SPEED);
-                self.dirty = true;
-            }
-        }
-
-        // Зум: колесо, только когда курсор над вьюпортом.
-        if response.hovered() {
-            let scroll = ui.input(|state| state.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                self.camera.zoom((-scroll * ZOOM_SPEED).exp());
-                self.dirty = true;
+        let interactive =
+            self.dialog == Dialog::None && !self.palette_open && self.pending_unsaved.is_none();
+        let (shift, alt) = ui.input(|input| (input.modifiers.shift, input.modifiers.alt));
+        let drag = response.drag_delta();
+        if interactive {
+            if let Some(touch) = ui
+                .input(|input| input.multi_touch())
+                .filter(|touch| rect.contains(touch.start_pos))
+            {
+                if touch.translation_delta != egui::Vec2::ZERO {
+                    pan_camera(&mut self.camera, touch.translation_delta, rect.height());
+                    self.dirty = true;
+                }
+                if (touch.zoom_delta - 1.0).abs() > 0.0001 {
+                    zoom_camera(
+                        &mut self.camera,
+                        rect,
+                        touch.center_pos,
+                        touch.zoom_delta.recip(),
+                    );
+                    self.dirty = true;
+                }
+            } else {
+                if drag != egui::Vec2::ZERO {
+                    if response.dragged_by(egui::PointerButton::Middle)
+                        || ((shift || self.studio.pan_mode)
+                            && response.dragged_by(egui::PointerButton::Primary))
+                    {
+                        pan_camera(&mut self.camera, drag, rect.height());
+                        self.dirty = true;
+                    } else if response.dragged_by(egui::PointerButton::Secondary)
+                        || (alt && response.dragged_by(egui::PointerButton::Primary))
+                    {
+                        self.camera.up = [0.0, 0.0, 1.0];
+                        self.camera
+                            .orbit(-drag.x * ORBIT_SPEED, drag.y * ORBIT_SPEED);
+                        self.studio.view = None;
+                        self.dirty = true;
+                    }
+                }
+                if let Some(cursor) = response.hover_pos() {
+                    let (scroll, scale) =
+                        ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
+                    if (scale - 1.0).abs() > 0.0001 || scroll != 0.0 {
+                        let factor = if (scale - 1.0).abs() > 0.0001 {
+                            scale.recip()
+                        } else {
+                            (-scroll * ZOOM_SPEED).exp()
+                        };
+                        zoom_camera(&mut self.camera, rect, cursor, factor);
+                        self.dirty = true;
+                    }
+                }
+                if !preview
+                    && self.operation.is_none()
+                    && !show_plate
+                    && !shift
+                    && !alt
+                    && !self.studio.pan_mode
+                    && response.clicked_by(egui::PointerButton::Primary)
+                    && let Some(point) = response.interact_pointer_pos()
+                {
+                    if let Some(hit) = self.studio_pick_point(rect, point) {
+                        self.select_studio_body(Some(hit));
+                    } else {
+                        self.studio.body_selected = false;
+                        self.studio.picked_point = None;
+                    }
+                }
             }
         }
 
         self.render_if_needed(ui.ctx(), rect);
+        if let Some(texture) = self
+            .texture
+            .as_ref()
+            .filter(|_| self.frame_camera.is_some())
+        {
+            ui.painter()
+                .image(texture.id(), rect, FULL_UV, egui::Color32::WHITE);
+        } else {
+            ui.painter().rect_filled(rect, 0.0, colors.canvas);
+            let message = if self.mesh.is_some() || preview || show_plate {
+                "3D-вьюпорт: нет готового кадра"
+            } else {
+                "Тело ещё не построено"
+            };
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                message,
+                egui::FontId::proportional(14.0),
+                colors.muted,
+            );
+        }
 
-        match &self.texture {
-            Some(texture) => {
-                ui.painter()
-                    .image(texture.id(), rect, FULL_UV, egui::Color32::WHITE);
-            }
-            None => {
-                ui.painter().rect_filled(
-                    rect,
-                    egui::CornerRadius::ZERO,
-                    egui::Color32::from_rgb(16, 20, 28),
-                );
-                let message = if self.mesh.is_some() || self.plate_mesh.is_some() {
-                    "Рендер вьюпорта недоступен: нет wgpu-адаптера (Vulkan/GL)"
-                } else {
-                    "Загрузите деталь, чтобы увидеть 3D-вьюпорт"
-                };
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    message,
-                    egui::FontId::proportional(15.0),
-                    egui::Color32::from_gray(150),
-                );
+        let mut action = PanelAction::None;
+        if !preview && self.operation.is_none() {
+            response.context_menu(|ui| {
+                if ui.button("Вписать (F)").clicked() {
+                    action = PanelAction::ResetCamera;
+                    ui.close();
+                }
+                if !show_plate && self.solid().is_some() && ui.button("Свойства тела").clicked()
+                {
+                    action = PanelAction::ShowMeasure;
+                    ui.close();
+                }
+            });
+        }
+        let cam = self.frame_camera.unwrap_or(self.camera);
+        let aspect = self.studio_frame_aspect(rect);
+        let painter = ui.painter().with_clip_rect(rect);
+        if self.studio.axes_visible {
+            paint_axis_badge(&painter, rect, cam, colors);
+        }
+        if self.studio.body_selected && !show_plate && !preview {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                0.0,
+                egui::Stroke::new(1.0, colors.accent.gamma_multiply(0.7)),
+                egui::StrokeKind::Inside,
+            );
+            if let Some(point) = self
+                .studio
+                .picked_point
+                .and_then(|point| screen_point(cam, rect, aspect, point))
+            {
+                painter.circle_stroke(point, 5.0, egui::Stroke::new(1.5, colors.accent));
+                painter.circle_filled(point, 2.0, colors.accent);
             }
         }
-        let hint = if self.plate_mesh.is_some() {
-            "Плита: ЛКМ — орбита · колесо — зум · F — вписать"
+
+        let label = if self.operation.is_some() {
+            if preview {
+                "ПРЕДПРОСМОТР · НЕ СОХРАНЁН".to_string()
+            } else {
+                "ИЗМЕНЕНИЕ ПАРАМЕТРОВ".to_string()
+            }
+        } else if show_plate {
+            format!("ПЛИТА  ·  {} ДЕТ.", self.plate_len())
         } else {
-            "ЛКМ — орбита · колесо — зум · F — вписать деталь"
+            "ПЕРСПЕКТИВА  ·  мм".to_string()
         };
-        ui.painter().text(
-            rect.left_bottom() + egui::vec2(10.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            hint,
-            egui::FontId::proportional(12.0),
-            egui::Color32::from_gray(150),
+        let badge = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(12.0, 12.0),
+            egui::vec2(210.0, 25.0),
         );
-        PanelAction::None
+        painter.rect_filled(badge, 4.0, colors.panel);
+        painter.text(
+            badge.left_center() + egui::vec2(7.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::monospace(11.0),
+            if preview {
+                colors.primary
+            } else {
+                colors.muted
+            },
+        );
+
+        let dock = egui::Rect::from_center_size(
+            rect.center_bottom() + egui::vec2(0.0, -23.0),
+            egui::vec2(145.0, 31.0),
+        );
+        let view_dock = egui::Rect::from_min_size(
+            rect.right_top() + egui::vec2(-102.0, 12.0),
+            egui::vec2(90.0, 28.0),
+        );
+        if rect.width() > 330.0 {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt("qc-view-selector")
+                    .max_rect(view_dock),
+                |ui| {
+                    egui::ComboBox::from_id_salt("qc-standard-views")
+                        .width(58.0)
+                        .selected_text(self.studio.view.map_or("Свободный", |view| {
+                            match view {
+                                ViewPreset::Iso => "ISO",
+                                ViewPreset::Front => "Спереди",
+                                ViewPreset::Top => "Сверху",
+                                ViewPreset::Right => "Справа",
+                            }
+                        }))
+                        .show_ui(ui, |ui| {
+                            for view in [
+                                ViewPreset::Iso,
+                                ViewPreset::Front,
+                                ViewPreset::Top,
+                                ViewPreset::Right,
+                            ] {
+                                if ui
+                                    .selectable_label(self.studio.view == Some(view), view.label())
+                                    .clicked()
+                                {
+                                    action = PanelAction::SetView(view);
+                                }
+                            }
+                        });
+                },
+            );
+        }
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("qc-view-dock")
+                .max_rect(dock),
+            |ui| {
+                egui::Frame::new()
+                    .corner_radius(5.0)
+                    .fill(colors.panel)
+                    .inner_margin(3)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if icon_only(
+                                ui,
+                                Icon::Orbit,
+                                "Изометрия (ПКМ или Alt+ЛКМ вращают)",
+                                false,
+                                colors,
+                            )
+                            .clicked()
+                            {
+                                action = PanelAction::SetView(ViewPreset::Iso);
+                            }
+                            if icon_only(
+                                ui,
+                                Icon::Hand,
+                                "Панорама: ЛКМ в этом режиме (также СКМ или Shift+ЛКМ)",
+                                self.studio.pan_mode,
+                                colors,
+                            )
+                            .clicked()
+                            {
+                                self.studio.pan_mode = !self.studio.pan_mode;
+                            }
+                            if icon_only(ui, Icon::ZoomIn, "Приблизить", false, colors).clicked()
+                            {
+                                zoom_camera(&mut self.camera, rect, rect.center(), 0.8);
+                                self.dirty = true;
+                            }
+                            if icon_only(ui, Icon::Maximize, "Вписать (F)", false, colors).clicked()
+                            {
+                                action = PanelAction::ResetCamera;
+                            }
+                        });
+                    });
+            },
+        );
+        action
+    }
+
+    fn studio_frame_aspect(&self, rect: egui::Rect) -> f32 {
+        if self.view_size.0 > 0 && self.view_size.1 > 0 {
+            self.view_size.0 as f32 / self.view_size.1 as f32
+        } else {
+            rect.width() / rect.height().max(1.0)
+        }
+    }
+
+    fn studio_pick_point(&self, rect: egui::Rect, point: egui::Pos2) -> Option<[f32; 3]> {
+        let camera = self.frame_camera?;
+        let mesh = if self.section_enabled {
+            self.section_mesh.as_ref()?
+        } else {
+            self.mesh.as_ref()?
+        };
+        mesh_hit(mesh, camera, rect, self.studio_frame_aspect(rect), point)
+    }
+}
+
+fn pan_camera(camera: &mut Camera, delta: egui::Vec2, height: f32) {
+    if !delta.is_finite() {
+        return;
+    }
+    let from = Vec3::from_array(camera.eye);
+    let at = Vec3::from_array(camera.target);
+    let forward = (at - from).normalize_or_zero();
+    let right = forward
+        .cross(Vec3::from_array(camera.up))
+        .normalize_or_zero();
+    let up = right.cross(forward).normalize_or_zero();
+    let scale = 2.0 * (camera.fov_y * 0.5).tan() * from.distance(at) / height.max(1.0);
+    let movement = (-delta.x * right + delta.y * up) * scale;
+    camera.eye = (from + movement).to_array();
+    camera.target = (at + movement).to_array();
+}
+
+fn zoom_camera(camera: &mut Camera, rect: egui::Rect, cursor: egui::Pos2, factor: f32) {
+    if !factor.is_finite() {
+        return;
+    }
+    let factor = factor.clamp(0.4, 2.5);
+    let old_dist = Vec3::from_array(camera.eye).distance(Vec3::from_array(camera.target));
+    camera.zoom(factor);
+    let dist = Vec3::from_array(camera.eye).distance(Vec3::from_array(camera.target));
+    if dist > 0.0 && old_dist > 0.0 {
+        pan_camera(
+            camera,
+            (rect.center() - cursor) * (old_dist / dist - 1.0),
+            rect.height(),
+        );
+        camera.near = camera.near.min((dist * 0.02).max(0.0001));
+        camera.far = camera.far.max(dist * 6.0);
+    }
+}
+
+fn screen_point(
+    camera: Camera,
+    rect: egui::Rect,
+    aspect: f32,
+    point: [f32; 3],
+) -> Option<egui::Pos2> {
+    let v = camera
+        .view_proj(aspect)
+        .project_point3(Vec3::from_array(point));
+    if v.is_finite() && (0.0..=1.0).contains(&v.z) && v.x.abs() <= 1.0 && v.y.abs() <= 1.0 {
+        Some(egui::pos2(
+            rect.center().x + v.x * rect.width() * 0.5,
+            rect.center().y - v.y * rect.height() * 0.5,
+        ))
+    } else {
+        None
+    }
+}
+
+fn mesh_hit(
+    mesh: &MeshData,
+    camera: Camera,
+    rect: egui::Rect,
+    aspect: f32,
+    point: egui::Pos2,
+) -> Option<[f32; 3]> {
+    if mesh.is_empty() || !rect.contains(point) {
+        return None;
+    }
+    let inverse = camera.view_proj(aspect).inverse();
+    let ndc = Vec3::new(
+        (point.x - rect.center().x) * 2.0 / rect.width(),
+        (rect.center().y - point.y) * 2.0 / rect.height(),
+        0.0,
+    );
+    let origin = inverse.project_point3(ndc);
+    let direction = (inverse.project_point3(ndc.with_z(1.0)) - origin).normalize_or_zero();
+    if !origin.is_finite() || direction == Vec3::ZERO || !direction.is_finite() {
+        return None;
+    }
+    let mut distance = f32::INFINITY;
+    for ids in mesh.indices.as_chunks::<3>().0 {
+        let (Some(a), Some(b), Some(c)) = (
+            mesh.positions.get(ids[0] as usize),
+            mesh.positions.get(ids[1] as usize),
+            mesh.positions.get(ids[2] as usize),
+        ) else {
+            continue;
+        };
+        let a = Vec3::from_array(*a);
+        let u = Vec3::from_array(*b) - a;
+        let v = Vec3::from_array(*c) - a;
+        let h = direction.cross(v);
+        let det = u.dot(h);
+        if det.abs() <= 1e-8 * u.length() * v.length() {
+            continue;
+        }
+        let rel = origin - a;
+        let s = rel.dot(h) / det;
+        if !(0.0..=1.0).contains(&s) {
+            continue;
+        }
+        let k = rel.cross(u);
+        let t = direction.dot(k) / det;
+        if t < 0.0 || t + s > 1.0 {
+            continue;
+        }
+        let hit = v.dot(k) / det;
+        if hit > 0.0 && hit < distance {
+            distance = hit;
+        }
+    }
+    distance
+        .is_finite()
+        .then(|| (origin + direction * distance).to_array())
+}
+
+fn paint_axis_badge(painter: &egui::Painter, rect: egui::Rect, camera: Camera, c: StudioColors) {
+    let base = rect.left_bottom() + egui::vec2(40.0, -38.0);
+    let forward =
+        (Vec3::from_array(camera.target) - Vec3::from_array(camera.eye)).normalize_or_zero();
+    let right = forward
+        .cross(Vec3::from_array(camera.up))
+        .normalize_or_zero();
+    let up = right.cross(forward).normalize_or_zero();
+    for (name, axis, color) in [
+        ("X", Vec3::X, c.error),
+        ("Y", Vec3::Y, c.success),
+        ("Z", Vec3::Z, c.accent),
+    ] {
+        let d = egui::vec2(right.dot(axis), -up.dot(axis));
+        if d.length_sq() < 0.035 {
+            continue;
+        }
+        let end = base + d * 20.0;
+        painter.line_segment([base, end], egui::Stroke::new(1.2, color));
+        painter.text(
+            end + d.normalized() * 8.0,
+            egui::Align2::CENTER_CENTER,
+            name,
+            egui::FontId::monospace(11.0),
+            color,
+        );
     }
 }
 
@@ -97,7 +443,13 @@ impl QcApp {
     /// текстуру. Троттлит рендер по времени, чтобы software-растеризация не
     /// блокировала UI на каждом кадре egui.
     fn render_if_needed(&mut self, ctx: &egui::Context, rect: egui::Rect) {
-        if !self.dirty || (self.mesh.is_none() && self.plate_mesh.is_none()) {
+        let preview_available = self
+            .operation
+            .as_ref()
+            .and_then(OperationDraft::preview_mesh)
+            .is_some();
+        let plate_active = self.studio.tab == StudioTab::Print && self.plate_mesh.is_some();
+        if !self.dirty || (self.mesh.is_none() && !plate_active && !preview_available) {
             self.dirty = false;
             return;
         }
@@ -124,13 +476,16 @@ impl QcApp {
             }
         }
 
-        let mesh = if let Some(plate_mesh) = self.plate_mesh.as_ref() {
-            Some(plate_mesh)
+        let mesh = if let Some(preview) = self
+            .operation
+            .as_ref()
+            .and_then(OperationDraft::preview_mesh)
+        {
+            Some(preview)
+        } else if plate_active {
+            self.plate_mesh.as_ref()
         } else if self.section_enabled {
-            self.section_mesh
-                .as_ref()
-                .filter(|mesh| !mesh.is_empty())
-                .or(self.mesh.as_ref())
+            self.section_mesh.as_ref()
         } else {
             self.mesh.as_ref()
         };
@@ -138,6 +493,11 @@ impl QcApp {
             self.dirty = false;
             return;
         };
+        if mesh.is_empty() {
+            self.frame_camera = None;
+            self.dirty = false;
+            return;
+        }
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -145,6 +505,7 @@ impl QcApp {
         let started = Instant::now();
         match renderer.render(mesh, &self.camera) {
             Ok(pixels) => {
+                self.frame_camera = Some(self.camera);
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [size.0 as usize, size.1 as usize],
                     &pixels,

@@ -114,8 +114,7 @@ pub fn apply_with_previous(
         },
         _ => Reuse::None,
     };
-    let focus_id = execute(part, command)?;
-    normalize_rollback(part);
+    let focus_id = stage(part, command)?;
     match reuse {
         Reuse::Rename(position) => {
             if let Some(mut report) = previous.take() {
@@ -146,6 +145,14 @@ pub fn apply_with_previous(
         focus_id,
         geometry_changed: true,
     })
+}
+
+/// Mutate a staged document without rebuilding it. Use only on a candidate
+/// document; the caller must evaluate and decide whether to commit it.
+pub(crate) fn stage(part: &mut Part, command: HistoryCommand) -> Result<Option<u32>, CadError> {
+    let focus_id = execute(part, command)?;
+    normalize_rollback(part);
+    Ok(focus_id)
 }
 
 /// Обновляет имя в сообщении ошибки переименованной фичи.

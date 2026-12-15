@@ -318,6 +318,7 @@ enum PendingAction {
     Open(PathBuf),
     OpenExample(String),
     NewPart,
+    NewEmptyProject,
     Close,
 }
 
@@ -325,7 +326,7 @@ impl PendingAction {
     fn verb(&self) -> &'static str {
         match self {
             Self::Open(_) | Self::OpenExample(_) => "открыть",
-            Self::NewPart => "создать",
+            Self::NewPart | Self::NewEmptyProject => "создать",
             Self::Close => "выйти",
         }
     }
@@ -435,6 +436,54 @@ impl QcApp {
         self.new_part()
     }
 
+    pub(super) fn request_new_studio_project(&mut self) {
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(
+                PendingAction::NewEmptyProject,
+                "создание пустого проекта".into(),
+            );
+        } else {
+            self.clear_studio_project();
+        }
+    }
+
+    fn clear_studio_project(&mut self) {
+        self.cancel_studio_operation();
+        self.part = None;
+        self.part_path = None;
+        self.last_report = None;
+        self.statuses.clear();
+        self.failed_at = None;
+        self.mesh = None;
+        self.stats = None;
+        self.section_enabled = false;
+        self.section_mesh = None;
+        self.sketch = None;
+        self.plate_clear();
+        self.undo_stack.clear();
+        self.eval_cache.clear();
+        self.camera = Camera::new();
+        self.frame_camera = None;
+        self.studio.tab = StudioTab::Model;
+        self.studio.view = Some(ViewPreset::Iso);
+        self.studio.body_selected = false;
+        self.studio.picked_point = None;
+        self.editor = FeatureEditor::new();
+        self.rename_edit = None;
+        self.confirm_delete = None;
+        self.pending_restore = None;
+        self.path_input = "part.json".into();
+        self.save_path = "part.json".into();
+        self.step_path = "part.step".into();
+        self.stl_path = "part.stl".into();
+        self.threemf_path = "part.3mf".into();
+        self.slice_output = "part.gcode".into();
+        self.dialog = Dialog::None;
+        self.reset_edit_baseline();
+        self.dirty = true;
+        self.status = Status::Empty;
+    }
+
     /// Запрос закрыть окно: при несохранённых правках ставит диалог
     /// подтверждения, иначе разрешает выход.
     pub fn request_close(&mut self) {
@@ -511,6 +560,11 @@ impl QcApp {
                 self.load_part(&path)
             }
             PendingAction::NewPart => self.new_part(),
+            PendingAction::NewEmptyProject => {
+                self.clear_studio_project();
+                Ok(())
+            }
+
             PendingAction::Close => {
                 self.close_approved = true;
                 Ok(())

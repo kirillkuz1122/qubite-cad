@@ -1,0 +1,11 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="21" height="21" viewBox="0 0 21 21" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Lucide / circle-dot" clip-path="url(#clip0_0_117)">
+<path id="Vector" d="M11.375 10.5C11.375 10.9832 10.9832 11.375 10.5 11.375C10.0168 11.375 9.625 10.9832 9.625 10.5C9.625 10.0168 10.0168 9.625 10.5 9.625C10.9832 9.625 11.375 10.0168 11.375 10.5Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_2" d="M19.25 10.5C19.25 15.3325 15.3325 19.25 10.5 19.25C5.66751 19.25 1.75 15.3325 1.75 10.5C1.75 5.66751 5.66751 1.75 10.5 1.75C15.3325 1.75 19.25 5.66751 19.25 10.5Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+</g>
+<defs>
+<clipPath id="clip0_0_117">
+<rect width="21" height="21" fill="white"/>
+</clipPath>
+</defs>
+</svg>
