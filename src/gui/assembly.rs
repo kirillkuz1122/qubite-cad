@@ -1,11 +1,14 @@
 //! Native placement workspace. It does not expose part printing/export or solve joints.
 
 use crate::document::{
-    AssemblyEdit, AssemblySession, ComponentId, ComponentKind, Document, DocumentError, InstanceId,
-    Pose,
+    AssemblyEdit, AssemblyEditResult, AssemblySession, ComponentId, ComponentKind, Document,
+    DocumentError, InstanceId, Pose,
 };
 
 use super::*;
+
+mod insertion;
+use insertion::InsertPlacement;
 
 const MAX_VIEW_LEAVES: usize = 64;
 const MAX_VIEW_VERTICES: usize = 500_000;
@@ -16,6 +19,7 @@ pub(super) struct AssemblyWorkspace {
     leaves: Vec<Leaf>,
     selected: Option<Vec<InstanceId>>,
     xyz: [String; 3],
+    insertion: Option<InsertPlacement>,
     pub(super) bounds: Option<Bounds>,
 }
 
@@ -167,6 +171,7 @@ impl QcApp {
                     leaves,
                     selected: None,
                     xyz: Default::default(),
+                    insertion: None,
                     bounds,
                 },
                 mesh,
@@ -196,15 +201,22 @@ impl QcApp {
             return Ok(());
         };
         let mut candidate = workspace.session.clone();
-        candidate
+        let results = candidate
             .apply_batch(vec![edit])
             .map_err(|e| CadError::InvalidParameter(e.to_string()))?;
         let (leaves, mesh, bounds) = leaf_geometry(&candidate)?;
+        let added_geometry = leaves.len() > workspace.leaves.len();
+        if let [AssemblyEditResult::Insert { instance }] = &results[..] {
+            workspace.selected = Some(vec![*instance]);
+        }
         workspace.session = candidate;
         workspace.leaves = leaves;
         workspace.bounds = bounds;
         if let Some(path) = workspace.selected.clone() {
             workspace.select(path);
+        }
+        if added_geometry && let Some(bounds) = bounds {
+            self.camera.fit(bounds);
         }
         self.mesh = Some(mesh);
         self.frame_camera = None;
@@ -239,6 +251,11 @@ impl QcApp {
     pub(super) fn draw_assembly(&mut self, ui: &mut egui::Ui) {
         let mut action = PanelAction::None;
         let mut edit = None;
+        let mut open_insert = false;
+        let insertion_open = self
+            .assembly
+            .as_ref()
+            .is_some_and(|workspace| workspace.insertion.is_some());
         egui::Panel::top("qc-assembly-toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Сборка");
@@ -251,6 +268,16 @@ impl QcApp {
                 if ui.button("Перечитать").clicked() {
                     action = PanelAction::Reload;
                 }
+                ui.separator();
+                let can_insert = self.dialog == Dialog::None
+                    && !insertion_open
+                    && self
+                        .assembly
+                        .as_ref()
+                        .is_some_and(AssemblyWorkspace::can_insert_part);
+                open_insert = ui
+                    .add_enabled(can_insert, egui::Button::new("Вставить деталь…"))
+                    .clicked();
                 ui.separator();
                 if ui.button("Отменить размещение").clicked() {
                     edit = Some(AssemblyEdit::Undo {});
@@ -347,6 +374,35 @@ impl QcApp {
                 action = view;
             }
         });
+        if open_insert && let Some(workspace) = &mut self.assembly {
+            workspace.insertion = Some(InsertPlacement::default());
+        }
+        if (insertion_open || open_insert)
+            && let Some(workspace) = &mut self.assembly
+        {
+            let new_edit = workspace.insertion_ui(ui.ctx());
+            if let Some(new_edit) = new_edit {
+                ui.ctx().request_repaint();
+                match self.apply_assembly_edit(new_edit) {
+                    Ok(()) => {
+                        if let Some(workspace) = &mut self.assembly {
+                            workspace.insertion = None;
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(draft) = self
+                            .assembly
+                            .as_mut()
+                            .and_then(|workspace| workspace.insertion.as_mut())
+                        {
+                            draft.error = Some(error.to_string());
+                        }
+                    }
+                }
+            }
+            self.flush_close(ui.ctx());
+            return;
+        }
         let dialog = self.dialog_ui(ui.ctx());
         if dialog != PanelAction::None {
             action = dialog;
@@ -601,6 +657,128 @@ mod tests {
             std::fs::canonicalize(target.join(path)).unwrap(),
             std::fs::canonicalize(asset).unwrap()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn native_inserts_existing_definition_via_dialog_with_stable_identity() {
+        let marker = format!(
+            "qc-insert-assembly-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(marker);
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("shelf.qcad.json");
+        let copy = dir.join("assembly-copy.qcad.json");
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../examples/documents/wall-shelf.qcad.json"
+        ))
+        .unwrap();
+        let mut broken = fixture["components"][2].clone();
+        broken["id"] = serde_json::json!(4);
+        broken["name"] = serde_json::json!("Недоступная деталь");
+        broken["body"]["part"]["features"] =
+            serde_json::json!([{"id":1,"type":"step","path":"missing-fixture.step"}]);
+        fixture["components"].as_array_mut().unwrap().push(broken);
+        fixture["next_component_id"] = serde_json::json!(5);
+        let fixture = fixture.to_string();
+        std::fs::write(&source, &fixture).unwrap();
+        let mut ui = Ui {
+            app: QcApp::new(Some(source.clone())),
+            ctx: egui::Context::default(),
+            frame: FullOutput::default(),
+        };
+        ui.idle();
+        let before = ui.app.assembly.as_ref().unwrap().leaves[2].bounds;
+        let old_mesh = ui.app.mesh.clone();
+        ui.click("Вставить деталь…");
+        ui.click("Выберите определение");
+        ui.click("Недоступная деталь · компонент #4");
+        ui.click("Добавить в сборку");
+        let unchanged = ui.app.assembly.as_ref().unwrap();
+        assert_eq!(unchanged.leaves.len(), 3);
+        assert!(
+            unchanged
+                .insertion
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("missing-fixture.step"))
+        );
+        assert_eq!(
+            unchanged
+                .document()
+                .inspect_assembly()
+                .unwrap()
+                .next_instance_id,
+            InstanceId(4)
+        );
+        assert_eq!(ui.app.mesh, old_mesh);
+        assert!(!ui.app.has_unsaved_changes());
+        ui.click("Недоступная деталь · компонент #4");
+        ui.click("Опора · компонент #3");
+        ui.replace_text("X · 0", "bogus");
+        ui.click("Добавить в сборку");
+        let unchanged = ui.app.assembly.as_ref().unwrap();
+        assert_eq!(unchanged.leaves.len(), 3);
+        assert!(unchanged.insertion.as_ref().unwrap().error.is_some());
+        assert_eq!(ui.app.mesh, old_mesh);
+        assert!(!ui.app.has_unsaved_changes());
+
+        ui.replace_text("bogus", "110.25");
+        ui.replace_text("Y · 0", "-8");
+        ui.replace_text("Z · 0", "-18");
+        ui.click("Добавить в сборку");
+        let workspace = ui.app.assembly.as_ref().unwrap();
+        assert!(workspace.insertion.is_none());
+        assert_eq!(workspace.document().components().len(), 4);
+        assert_eq!(workspace.leaves.len(), 4);
+        let new_leaf = workspace.selected_leaf().unwrap();
+        assert_eq!(new_leaf.path, [InstanceId(4)]);
+        assert_eq!(new_leaf.world.translation_mm, [110.25, -8., -18.]);
+        let actual_bounds = new_leaf.bounds;
+        assert!((actual_bounds.0[0] - before.0[0] - 55.25).abs() < 0.001);
+        assert!((actual_bounds.0[1] - before.0[1] + 8.0).abs() < 0.001);
+        assert_eq!(workspace.leaves[2].bounds, before);
+        assert!(ui.app.mesh.as_ref().unwrap().positions.len() > old_mesh.unwrap().positions.len());
+        assert!(ui.app.has_unsaved_changes());
+
+        ui.click("Отменить размещение");
+        assert_eq!(ui.app.assembly.as_ref().unwrap().leaves.len(), 3);
+        ui.click("Повторить размещение");
+        assert_eq!(
+            ui.app
+                .assembly
+                .as_ref()
+                .unwrap()
+                .selected_leaf()
+                .unwrap()
+                .path,
+            [InstanceId(4)]
+        );
+        ui.click("Сохранить новую копию…");
+        ui.click("Сохранить");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), fixture);
+        let reopened = QcApp::new(Some(copy.clone()));
+        let built = &reopened.assembly.as_ref().unwrap().leaves[3];
+        assert_eq!(built.path, [InstanceId(4)]);
+        assert_eq!(built.bounds, actual_bounds);
+        let persisted = Document::from_file(&copy).unwrap();
+        assert_eq!(
+            persisted.inspect_assembly().unwrap().next_instance_id,
+            InstanceId(5)
+        );
+        let root = persisted.component(persisted.root()).unwrap();
+        let ComponentKind::Assembly { instances } = &root.body else {
+            panic!("root changed")
+        };
+        assert_eq!(instances[2].component, instances[3].component);
+        assert_eq!(instances[3].component, ComponentId(3));
+        assert_ne!(instances[2].id, instances[3].id);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
