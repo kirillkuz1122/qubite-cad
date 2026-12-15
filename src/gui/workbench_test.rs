@@ -900,3 +900,40 @@ fn workbench_exact_sketch_screenshots_and_exports() {
     test.app.set_recent_path(dir.join("recent.json"));
     test.exact_sketch_workflow(&dir, true);
 }
+
+#[test]
+fn workbench_curved_revolve_retains_labeled_approximate_route() {
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.click_text("Создать эскиз");
+    test.key(Key::L, Modifiers::NONE);
+    test.click_sketch([14.0, 0.0]);
+    test.click_sketch([30.0, 0.0]);
+    test.key(Key::A, Modifiers::NONE);
+    test.click_sketch([30.0, 0.0]);
+    test.click_sketch([22.0, 8.0]);
+    test.click_sketch([14.0, 0.0]);
+    assert_eq!(test.app.sketch().unwrap().counts(), (1, 0, 1));
+    test.click_text("Вращение");
+    assert!(test.contains("Приближённое вращение"));
+    assert!(
+        test.app
+            .operation
+            .as_ref()
+            .and_then(OperationDraft::preview_mesh)
+            .is_some()
+    );
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(
+        test.app.part().is_none(),
+        "bare Enter must not commit an approximation"
+    );
+    assert!(test.app.operation.is_some());
+    test.click_text("Применить приближённо");
+    let feature = &test.app.part().unwrap().features[0];
+    assert!(feature.display_name().contains("прибл."));
+    assert!(
+        matches!(&feature.kind, FeatureKind::Revolve { profile: Profile::Polygon { points }, .. }
+        if points.len() == ARC_SEGMENTS + 1)
+    );
+    assert!(test.app.volume().unwrap() > 0.0);
+}
