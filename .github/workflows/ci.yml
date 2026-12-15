@@ -127,3 +127,25 @@ jobs:
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           cargo test --locked --features gui --lib --test gui
+
+  linux-preview:
+    # Build and test locally on the runner; never upload or publish the archive.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and verify extracted Linux preview
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          QC_PREVIEW_MAX_GLIBC: "2.35"
+        run: |
+          output="$(mktemp -d)"
+          archive="$(./scripts/build-linux-preview.sh "$output")"
+          ./scripts/smoke-linux-preview.sh "$archive" "$output/verified"
+          rebuilt="$(./scripts/build-linux-preview.sh "$output/repeat")"
+          cmp "$archive" "$rebuilt"
+          cmp "$archive.sha256" "$rebuilt.sha256"
