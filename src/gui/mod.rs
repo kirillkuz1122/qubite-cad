@@ -59,6 +59,8 @@ mod params;
 use params::*;
 mod storage;
 pub use storage::*;
+mod appearance;
+mod navigation;
 mod onboarding;
 mod render;
 use render::*;
@@ -598,6 +600,7 @@ pub struct QcApp {
     /// Кэш обрезанной сетки для текущих `section_z` и `mesh`.
     section_mesh: Option<MeshData>,
     camera: Camera,
+    viewport_drag: Option<navigation::ViewDrag>,
     stats: Option<ModelStats>,
     /// Offscreen-рендерер; `None`, пока не было первого кадра или нет адаптера.
     renderer: Option<OffscreenRenderer>,
@@ -733,6 +736,7 @@ impl QcApp {
             section_z: 0.0,
             section_mesh: None,
             camera: Camera::new(),
+            viewport_drag: None,
             stats: None,
             renderer: None,
             texture: None,
@@ -941,6 +945,7 @@ impl QcApp {
         self.unsaved = false;
         self.change_seq = 0;
         self.first_part_done = false;
+        self.viewport_drag = None;
         self.autosaved_seq = 0;
         let now = self.now_secs();
         self.last_change_time = now;
@@ -2113,7 +2118,10 @@ impl QcApp {
         eframe::run_native(
             WINDOW_TITLE,
             options,
-            Box::new(move |_cc| Ok(Box::new(QcApp::new(initial)) as Box<dyn eframe::App>)),
+            Box::new(move |cc| {
+                appearance::install(&cc.egui_ctx);
+                Ok(Box::new(QcApp::new(initial)) as Box<dyn eframe::App>)
+            }),
         )
     }
 
@@ -2257,12 +2265,14 @@ impl QcApp {
             self.handle_dropped_paths(&dropped);
         }
 
-        egui::Panel::top("qc-top-menu").show(ui, |ui| {
-            let top_action = self.main_menu(ui);
-            if top_action != PanelAction::None {
-                action = top_action;
-            }
-        });
+        egui::Panel::top("qc-top-menu")
+            .frame(appearance::chrome_frame(ui))
+            .show(ui, |ui| {
+                let top_action = self.main_menu(ui);
+                if top_action != PanelAction::None {
+                    action = top_action;
+                }
+            });
 
         if let (Some(modified), Some(target)) = (
             self.pending_restore.as_ref().map(|banner| banner.modified),
@@ -2303,29 +2313,37 @@ impl QcApp {
             }
         }
 
-        egui::Panel::top("qc-toolbar").show(ui, |ui| {
-            let toolbar_action = self.toolbar(ui);
-            if toolbar_action != PanelAction::None {
-                action = toolbar_action;
-            }
-        });
+        egui::Panel::top("qc-toolbar")
+            .frame(appearance::chrome_frame(ui))
+            .show(ui, |ui| {
+                let toolbar_action = self.toolbar(ui);
+                if toolbar_action != PanelAction::None {
+                    action = toolbar_action;
+                }
+            });
 
         if self.first_part_done
             && self.sketch.is_none()
             && self.solid().is_some()
             && self.plate_mesh.is_none()
         {
-            egui::Panel::top("qc-first-part-completion").show(ui, |ui| {
-                let next_action = self.first_part_next_steps(ui);
-                if next_action != PanelAction::None {
-                    action = next_action;
-                }
-            });
+            egui::Panel::top("qc-first-part-completion")
+                .frame(appearance::chrome_frame(ui))
+                .show(ui, |ui| {
+                    let next_action = self.first_part_next_steps(ui);
+                    if next_action != PanelAction::None {
+                        action = next_action;
+                    }
+                });
         }
-        egui::Panel::bottom("qc-status-bar").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("qc-status-bar")
+            .frame(appearance::chrome_frame(ui))
+            .show(ui, |ui| self.status_bar(ui));
 
         if self.sketch.is_some() {
+            self.viewport_drag = None;
             egui::Panel::left("qc-side-panel")
+                .frame(appearance::chrome_frame(ui))
                 .resizable(true)
                 .default_size(330.0)
                 .show(ui, |ui| {
@@ -2339,6 +2357,7 @@ impl QcApp {
                 });
         } else if self.part.is_some() {
             egui::Panel::left("qc-side-panel")
+                .frame(appearance::chrome_frame(ui))
                 .resizable(true)
                 .default_size(330.0)
                 .show(ui, |ui| {
@@ -2587,6 +2606,8 @@ impl QcApp {
                 }
                 ui.separator();
                 self.section_controls(ui);
+                ui.separator();
+                appearance::view_preferences(ui);
             });
 
             ui.menu_button("Печать", |ui| {
@@ -2806,18 +2827,16 @@ impl QcApp {
             ui.label(format!("Выбрано: {selected}"));
         });
         ui.horizontal(|ui| {
+            let colors = appearance::Palette::get(ui);
             match &self.status {
                 Status::Empty => {
                     ui.weak("Готово к загрузке.");
                 }
                 Status::Ok(message) => {
-                    ui.colored_label(egui::Color32::from_rgb(90, 200, 120), message);
+                    ui.colored_label(colors.success, format!("• {message}"));
                 }
                 Status::Error(message) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 110, 100),
-                        format!("Ошибка: {message}"),
-                    );
+                    ui.colored_label(colors.error, format!("• Ошибка: {message}"));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

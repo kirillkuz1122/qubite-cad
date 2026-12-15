@@ -21,6 +21,13 @@ impl QcApp {
         } else {
             ui.horizontal(|ui| self.section_controls(ui));
         }
+        let mut action = PanelAction::None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Вписать (F)").clicked() {
+                action = PanelAction::ResetCamera;
+            }
+            ui.weak("ЛКМ — орбита · СКМ / Shift+ЛКМ — пан · колесо / щипок — зум");
+        });
         ui.separator();
 
         let available = ui.available_size();
@@ -29,25 +36,11 @@ impl QcApp {
             return PanelAction::None;
         }
 
-        // Орбита: ЛКМ-перетаскивание. `drag_delta` — смещение за последний
-        // кадр, поэтому приращение сразу уходит в Camera::orbit.
-        if response.dragged_by(egui::PointerButton::Primary) {
-            let delta = response.drag_delta();
-            if delta.x != 0.0 || delta.y != 0.0 {
-                self.camera
-                    .orbit(-delta.x * ORBIT_SPEED, delta.y * ORBIT_SPEED);
-                self.dirty = true;
-            }
+        let response = response.on_hover_cursor(egui::CursorIcon::Grab);
+        if response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-
-        // Зум: колесо, только когда курсор над вьюпортом.
-        if response.hovered() {
-            let scroll = ui.input(|state| state.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                self.camera.zoom((-scroll * ZOOM_SPEED).exp());
-                self.dirty = true;
-            }
-        }
+        self.viewport_navigation(ui, rect, &response);
 
         self.render_if_needed(ui.ctx(), rect);
 
@@ -76,19 +69,7 @@ impl QcApp {
                 );
             }
         }
-        let hint = if self.plate_mesh.is_some() {
-            "Плита: ЛКМ — орбита · колесо — зум · F — вписать"
-        } else {
-            "ЛКМ — орбита · колесо — зум · F — вписать деталь"
-        };
-        ui.painter().text(
-            rect.left_bottom() + egui::vec2(10.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            hint,
-            egui::FontId::proportional(12.0),
-            egui::Color32::from_gray(150),
-        );
-        PanelAction::None
+        action
     }
 }
 

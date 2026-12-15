@@ -1229,17 +1229,20 @@ impl QcApp {
         ui.label("Плоскость: XY (начало координат в 0, 0, 0)");
         if let Some(message) = &session.message {
             ui.colored_label(
-                egui::Color32::from_rgb(230, 110, 100),
-                format!("Ошибка: {message}"),
+                appearance::Palette::get(ui).error,
+                format!("• Ошибка: {message}"),
             );
         }
         ui.separator();
 
         ui.horizontal(|ui| {
-            let done = egui::Button::new("Выдавить (Enter)").min_size(egui::vec2(136.0, 30.0));
-            if ui
-                .add_enabled(!session.editor.entities.is_empty(), done)
-                .clicked()
+            if appearance::primary(
+                ui,
+                "Выдавить (Enter)",
+                [136.0, 36.0],
+                !session.editor.entities.is_empty(),
+            )
+            .clicked()
             {
                 action = PanelAction::SketchDone;
             }
@@ -1361,14 +1364,11 @@ impl QcApp {
         let hover_snap =
             cursor_world.map(|world| session.editor.snap(world, session.px_per_mm as f64));
 
+        let colors = appearance::Palette::get(ui);
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::ZERO,
-            egui::Color32::from_rgb(14, 18, 26),
-        );
-        draw_sketch_grid(&painter, rect, &session);
-        draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world);
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, colors.panel);
+        draw_sketch_grid(&painter, rect, &session, colors);
+        draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, colors);
         draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap);
 
         self.sketch = Some(session);
@@ -1377,7 +1377,12 @@ impl QcApp {
 }
 
 /// Сетка 1 мм (крупная 10 мм) и оси X/Y на холсте эскиза.
-fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchSession) {
+fn draw_sketch_grid(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    session: &SketchSession,
+    colors: appearance::Palette,
+) {
     let scale = session.px_per_mm.max(0.0001);
     let top_left = session.to_world(rect, rect.left_top());
     let bottom_right = session.to_world(rect, rect.right_bottom());
@@ -1390,8 +1395,8 @@ fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchS
     while (minor as f32) * scale < 3.0 && minor < 10000.0 {
         minor *= 10.0;
     }
-    let minor_color = egui::Color32::from_rgb(28, 36, 50);
-    let major_color = egui::Color32::from_rgb(46, 58, 78);
+    let minor_color = colors.line;
+    let major_color = colors.strong_line;
 
     let x_start = (x_min / minor).floor() as i64;
     let x_end = (x_max / minor).ceil() as i64;
@@ -1438,7 +1443,7 @@ fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchS
                 session.to_screen(rect, [0.0, y_min]),
                 session.to_screen(rect, [0.0, y_max]),
             ],
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(160, 80, 80)),
+            egui::Stroke::new(1.5, colors.error),
         );
     }
     if y_min <= 0.0 && y_max >= 0.0 {
@@ -1447,7 +1452,7 @@ fn draw_sketch_grid(painter: &egui::Painter, rect: egui::Rect, session: &SketchS
                 session.to_screen(rect, [x_min, 0.0]),
                 session.to_screen(rect, [x_max, 0.0]),
             ],
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 150, 95)),
+            egui::Stroke::new(1.5, colors.success),
         );
     }
 }
@@ -1460,11 +1465,12 @@ fn draw_sketch_entities(
     session: &SketchSession,
     hover_snap: Option<SnapResult>,
     cursor_world: Option<[f64; 2]>,
+    colors: appearance::Palette,
 ) {
-    let normal = egui::Color32::from_rgb(205, 216, 232);
-    let selected_color = egui::Color32::from_rgb(255, 190, 70);
-    let preview_color = egui::Color32::from_rgba_unmultiplied(120, 180, 255, 170);
-    let point_color = egui::Color32::from_rgb(235, 240, 250);
+    let normal = colors.ink;
+    let selected_color = colors.selection;
+    let preview_color = colors.selection.gamma_multiply(0.75);
+    let point_color = colors.ink;
 
     for (index, entity) in session.editor.entities.iter().enumerate() {
         let selected = session.editor.selected == Some(index);
