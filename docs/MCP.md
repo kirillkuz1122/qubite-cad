@@ -3,6 +3,8 @@
 `qc-mcp` — это MCP-сервер (Model Context Protocol), через который ИИ-агент строит и правит модели
 теми же средствами, что и человек в GUI: `part.json`, фичи, ядро OCCT, экспорт и PNG-превью.
 
+Практические команды и сквозной пример: [Qubite CAD для ИИ-агентов](AGENT_WORKFLOW.md).
+
 Полный дизайн и дорожная карта — [docs/ideas/mcp-server.md](ideas/mcp-server.md).
 
 ## Быстрый старт
