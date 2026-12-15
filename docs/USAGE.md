@@ -85,7 +85,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc params eval <part.json> [KEY] [--json]` | вычисленные значения параметров (все или один) |
 | `qc feature <add\|edit\|remove\|move\|enable\|disable\|rename\|duplicate> <part.json> ...` | правка истории по `--index` (1-based) или `--id`; для add/edit — `--param`, `--name`, `--mode`, `--feature-json` |
 | `qc rollback <part.json> <N>` / `qc rollback <part.json> --end` | построить первые N фич / снять маркер конца истории |
-| `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N] [--min-wall MM]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
+| `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N] [--dfm] [--overhang-angle 45] [--min-wall 0.8] [--strict]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники; с `--dfm` — нависания, ориентация, оценка тонких стенок |
 | `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300] [--skip-preflight]` | preflight (сетка/стол/профили) и нарезка детали в G-code через установленный OrcaSlicer CLI |
 | `qc print <part.json> [-o DIR] [--material ID] [--name ИМЯ] [--through N] [--no-slice] [--json] [--strict]` | печатный пакет одной командой: preflight → 3MF → нарезка → gcode-info → `report.json` (см. §2.2.1) |
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
@@ -238,6 +238,70 @@ qc gcode-info out/cube.gcode --json
 qc print examples/parts/cube.json -o out/cube --material pla
 qc print examples/parts/cube.json --no-slice --json
 qc print examples/parts/cube.json --strict   # ошибка 5, если слайсера нет
+```
+
+### 2.2.2 Проверка перед печатью: `qc check-print` и DFM
+
+`qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N]`
+строит тело, тесселирует его тем же допуском, что экспорт, и проверяет сетку без записи файлов:
+`check_mesh` (замкнутость, манифолд, вырожденные треугольники, ориентация наружу, сходимость
+объёма с B-rep), габариты против `--bed` (по умолчанию `250x210x210`), `min_z` (деталь под
+столом — предупреждение) и число треугольников (`--max-triangles`, по умолчанию 2 000 000).
+Вердикт `ok` / `warning` / `fail`; `fail` (манифолд/стол/пустая сетка) — код возврата `5`,
+ошибка модели — `2`. Без `--dfm` вывод и JSON прежние.
+
+Флаг `--dfm` добавляет анализ технологичности (DFM):
+
+- **Нависания.** По треугольникам меша считается площадь граней, нормаль которых смотрит вниз
+  круче порога: `n.z < -cos(angle)` (`--overhang-angle`, по умолчанию 45°). Грани, лежащие на
+  столе (`max z ≤ min z + 0.05`), игнорируются; доля считается от площади граней над столом.
+  В отчёте: `overhang_area_mm2`, `overhang_percent`. Предупреждение — при доле > 5 %.
+- **Ориентация.** Перебираются 6 осей печати (`+Z`, `-Z`, `+X`, `-X`, `+Y`, `-Y` — какая ось
+  смотрит вверх): для каждой пересчитываются проекция нормалей на ось, площадь нависаний,
+  высота по оси и площадь касания стола. Выбирается минимум нависаний, при равенстве — максимум
+  касания стола. В JSON: `orientation.best_axis`, `best_overhang_percent`,
+  `current_overhang_percent` и массив `candidates` по всем 6 осям; в тексте — рекомендация
+  «печатать гранью … вниз».
+- **Тонкие стенки (оценка по срезам).** Сетка пересекается с 8 уровнями на каждую из осей X/Y/Z;
+  из середины каждого отрезка контура среза лучом по нормали в обе стороны ищется ближайшее
+  пересечение — это и есть оценка толщины. В отчёте: `thin_walls.min_thickness_mm`,
+  `segments_below_min` (замеров меньше `--min-wall`, по умолчанию 0.8 мм — два периметра сопла
+  0.4), `measured_segments`. Это **грубая эвристика**: наклонные и диагональные стенки, а также
+  элементы меньше шага срезов оцениваются неточно; для сложных деталей смотрите превью слайсера.
+- **Мелкие отверстия/детали (< 2 мм)** пока не анализируются — ограничение явно указано в
+  `small_holes` и `limitations`.
+
+`--min-wall MM` без `--dfm` тоже включает DFM (удобно для скриптов). Предупреждения DFM дают
+вердикт `warning` и код `0`; с `--strict` они становятся ошибками (вердикт `fail`, код `5`).
+Текстовый вывод добавляет блок «Технологичность (DFM)», `--json` — объект `dfm`:
+
+```json
+"dfm": {
+  "overhang_angle_deg": 45.0,
+  "overhang_area_mm2": 1200.0,
+  "overhang_percent": 27.27,
+  "total_area_mm2": 4800.0,
+  "area_above_bed_mm2": 4400.0,
+  "orientation": {
+    "best_axis": "-Z", "best_overhang_percent": 0.0,
+    "current_overhang_percent": 27.27,
+    "best_overhang_area_mm2": 0.0, "current_overhang_area_mm2": 1200.0,
+    "current_axis": "+Z", "current_height_mm": 15.0, "best_height_mm": 15.0,
+    "candidates": [{"axis": "+Z", "overhang_area_mm2": 1200.0, "overhang_percent": 27.27,
+                    "bed_contact_area_mm2": 400.0, "height_mm": 15.0}]
+  },
+  "thin_walls": {"min_wall_mm": 0.8, "min_thickness_mm": 20.0,
+                 "segments_below_min": 0, "measured_segments": 192,
+                 "slices_per_axis": 8, "note": "оценка по 8 срезам …"},
+  "small_holes": {"implemented": false, "note": "…"},
+  "limitations": ["…"]
+}
+```
+
+```bash
+qc check-print examples/parts/cube.json --dfm
+qc check-print деталь.json --dfm --overhang-angle 50 --min-wall 1.2 --json
+qc check-print деталь.json --dfm --strict   # предупреждения DFM → код 5
 ```
 
 ### 2.3 Пакетная обработка и CSV
