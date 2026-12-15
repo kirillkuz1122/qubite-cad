@@ -97,3 +97,10 @@
 .cad-draft-rect{stroke:var(--cad-sky);stroke-width:2;vector-effect:non-scaling-stroke;fill:var(--cad-sky);fill-opacity:.16;pointer-events:none}
 .cad-draft-hint{padding:6px 8px;font-size:12px;background:var(--cad-panel);border-top:1px solid var(--cad-line)}
 .cad-draft-size{position:absolute;top:8px;left:8px;color:var(--cad-sky);background:var(--cad-panel);padding:4px 8px;border-radius:4px;pointer-events:none}
+
+.cad-draft-hole{stroke:var(--cad-sky);stroke-width:2;vector-effect:non-scaling-stroke;fill:var(--cad-canvas);pointer-events:none}
+.cad-draft-hole.outside{stroke:var(--cad-error)}
+.cad-inspector .cad-hole-toggle{display:flex;align-items:center;gap:7px}
+.cad-inspector .cad-hole-toggle input{width:auto;min-height:auto;margin:0}
+.cad-hole-fields{margin:0 0 8px;min-inline-size:0;border:1px solid var(--cad-line);border-radius:6px;padding:8px}
+.cad-hole-fields p{color:var(--cad-error);margin:0}
