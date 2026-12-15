@@ -3,7 +3,7 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [0.12.0] — 2026-12-15
 
 ### Added
 - **`qc print` — печатный пакет одной командой:** `qc print <part.json> [-o DIR] [--material ID] [--name ИМЯ] [--through N] [--no-slice] [--json] [--strict]` выполняет preflight → 3MF → нарезку через OrcaSlicer → `gcode-info` → `report.json` (SHA-256 `part.json` и 3MF, материал, объём/масса/габариты/треугольники, путь и версия слайсера, профили, время/грамм/слои, цена, статус). Имя по умолчанию — stem, каталог — `<stem>_print/` рядом с деталью. Без OrcaSlicer или настроенного `slicer.json` пакет всё равно создаётся со статусом `no_slicer` (код 0; `--strict` → код 5), ошибки геометрии/валидации — код 5 без записи файлов, ошибка слайсера — статус `error` и код 6. Модуль `src/commands/print.rs`, тесты `tests/print.rs`, раздел §2.2.1 в `docs/USAGE.md`.
