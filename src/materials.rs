@@ -245,6 +245,29 @@ pub fn resolve(
     })
 }
 
+/// Метаданные материала для 3MF: `[("Material", id), ("Density", плотность)]`.
+///
+/// Возвращает пустой список, если материал не задан явно (нет `material` в
+/// `part.json` и не передан `--material`): тогда 3MF не меняется.
+///
+/// # Errors
+/// Как у [`resolve`].
+pub fn export_metadata(
+    part_material: Option<&Value>,
+    material_override: Option<&str>,
+) -> Result<Vec<(String, String)>, CadError> {
+    let explicit =
+        material_override.is_some() || part_material.is_some_and(|material| !material.is_null());
+    if !explicit {
+        return Ok(Vec::new());
+    }
+    let resolved = resolve(part_material, material_override, None)?;
+    Ok(vec![
+        ("Material".to_string(), resolved.id.to_string()),
+        ("Density".to_string(), format!("{}", resolved.density_g_cm3)),
+    ])
+}
+
 /// Таблица материалов в JSON-виде (`qc materials --json`).
 pub fn list_json() -> Value {
     let materials: Vec<Value> = MATERIALS

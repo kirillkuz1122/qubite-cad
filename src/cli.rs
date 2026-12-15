@@ -26,10 +26,12 @@
 //! слайсера (OrcaSlicer не найден, вернул ошибку или таймаут), 1 — прочее.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
 use qubite_cad::error::CadError;
+use qubite_cad::part::{eval_timing, reset_eval_timing};
 
 use crate::commands;
 use crate::commands::{exit_code, report_error};
@@ -81,6 +83,10 @@ pub struct Cli {
     /// Машинный вывод: JSON в stdout, ошибки — JSON в stderr.
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Печатать в stderr тайминги команды (время всего запуска и evaluate).
+    #[arg(long, global = true)]
+    pub verbose: bool,
 
     /// Команда; без неё выполняется demo.
     #[command(subcommand)]
@@ -148,12 +154,43 @@ pub fn run_from_env() -> ExitCode {
     }
 }
 
+/// Имя команды для `--verbose` и сообщений; без подкоманды — `demo`.
+fn command_name(cli: &Cli) -> &'static str {
+    match &cli.command {
+        Some(Command::Demo(_)) | None => "demo",
+        Some(Command::Build(_)) => "build",
+        Some(Command::Export(_)) => "export",
+        Some(Command::Info(_)) => "info",
+        Some(Command::Import(_)) => "import",
+        Some(Command::Validate(_)) => "validate",
+        Some(Command::Timeline(_)) => "timeline",
+        Some(Command::Params(_)) => "params",
+        Some(Command::Feature(_)) => "feature",
+        Some(Command::Rollback(_)) => "rollback",
+        Some(Command::CheckPrint(_)) => "check-print",
+        Some(Command::Slice(_)) => "slice",
+        Some(Command::GcodeInfo(_)) => "gcode-info",
+        Some(Command::Template(_)) => "template",
+        Some(Command::Plate(_)) => "plate",
+        Some(Command::Batch(_)) => "batch",
+        Some(Command::Csv(_)) => "csv",
+        Some(Command::Measure(_)) => "measure",
+        Some(Command::Materials(_)) => "materials",
+        Some(Command::Report(_)) => "report",
+        Some(Command::Diff(_)) => "diff",
+        Some(Command::Doctor(_)) => "doctor",
+    }
+}
+
 /// Выполняет выбранную команду; без команды — демо по умолчанию.
 ///
 /// Возвращает код возврата: обычно `0`, у `check-print` — `5` при вердикте
 /// `fail`, у `timeline`/`feature`/`rollback` — `3` при геометрической ошибке.
 fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
-    match &cli.command {
+    let name = command_name(cli);
+    let started = std::time::Instant::now();
+    reset_eval_timing();
+    let result = match &cli.command {
         Some(Command::Demo(args)) => commands::demo::run(cli, args),
         Some(Command::Build(args)) => commands::build::run(cli, args),
         Some(Command::Export(args)) => commands::export::run(cli, args),
@@ -177,5 +214,18 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, CadError> {
         Some(Command::Diff(args)) => commands::diff::run(cli, args),
         Some(Command::Doctor(args)) => commands::doctor::run(cli, args),
         None => commands::demo::run(cli, &DemoArgs::default()),
+    };
+    if cli.verbose {
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let eval = eval_timing();
+        if eval > Duration::ZERO {
+            eprintln!(
+                "[qc] команда {name}: {total_ms:.1} мс (evaluate {:.1} мс)",
+                eval.as_secs_f64() * 1000.0
+            );
+        } else {
+            eprintln!("[qc] команда {name}: {total_ms:.1} мс");
+        }
     }
+    result
 }

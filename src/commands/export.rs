@@ -8,10 +8,12 @@ use serde_json::json;
 
 use qubite_cad::error::CadError;
 use qubite_cad::io::{export_step, export_stl_ascii, export_stl_named};
-use qubite_cad::threemf::export_3mf_parts;
+use qubite_cad::materials;
+use qubite_cad::threemf::export_3mf_parts_with_meta;
 
 use super::{
-    DEFAULT_STL_TOLERANCE, file_json, file_len, merge_geometry, part_line, print_json, read_part,
+    DEFAULT_STL_TOLERANCE, file_json, file_len, merge_geometry, part_line, print_json,
+    read_part_with_material,
 };
 use crate::cli::Cli;
 
@@ -49,6 +51,10 @@ pub struct ExportArgs {
     /// Писать STL в текстовом (ASCII) виде.
     #[arg(long = "stl-ascii", alias = "ascii")]
     pub stl_ascii: bool,
+
+    /// Материал для метаданных 3MF (id из `qc materials`, например pla/petg).
+    #[arg(long, value_name = "ID")]
+    pub material: Option<String>,
 }
 
 /// Формат экспорта.
@@ -76,7 +82,7 @@ impl Format {
 
 /// `qc export`: деталь из JSON → файл явно заданного формата.
 pub fn run(cli: &Cli, args: &ExportArgs) -> Result<ExitCode, CadError> {
-    let part = read_part(&args.part)?;
+    let (part, material_value, _) = read_part_with_material(&args.part)?;
     let solid = part.evaluate()?;
 
     let mut objects = 1usize;
@@ -96,7 +102,13 @@ pub fn run(cli: &Cli, args: &ExportArgs) -> Result<ExitCode, CadError> {
             }
         }
         Format::ThreeMf => {
-            let stats = export_3mf_parts(
+            let meta =
+                materials::export_metadata(material_value.as_ref(), args.material.as_deref())?;
+            let meta_refs: Vec<(&str, &str)> = meta
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            let stats = export_3mf_parts_with_meta(
                 &solid,
                 &part.name,
                 &args.out,
@@ -104,6 +116,7 @@ pub fn run(cli: &Cli, args: &ExportArgs) -> Result<ExitCode, CadError> {
                 args.parts,
                 args.spacing,
                 args.place_on_bed,
+                &meta_refs,
             )?;
             objects = stats.objects;
             place_on_bed = args.place_on_bed;

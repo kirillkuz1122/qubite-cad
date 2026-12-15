@@ -93,6 +93,50 @@ fn info_json_has_name() {
 }
 
 #[test]
+fn verbose_prints_timings_to_stderr() {
+    let part = project_path("examples/parts/cube.json");
+    let output = run(&["--verbose", "info", as_arg(&part)]);
+    assert_exit(&output, 0);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[qc] команда info:"), "stderr: {stderr}");
+    assert!(stderr.contains("мс"), "stderr: {stderr}");
+    assert!(stderr.contains("evaluate"), "stderr: {stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Имя: cube"), "stdout: {stdout}");
+    assert!(
+        !stdout.contains("[qc]"),
+        "тайминг не должен попасть в stdout: {stdout}"
+    );
+}
+
+#[test]
+fn verbose_keeps_json_stdout_valid() {
+    let part = project_path("examples/parts/cube.json");
+    let output = run(&["--verbose", "info", as_arg(&part), "--json"]);
+    assert_exit(&output, 0);
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout должен остаться валидным JSON");
+    assert_eq!(value["name"].as_str(), Some("cube"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[qc] команда info:"), "stderr: {stderr}");
+    assert!(stderr.contains("мс"), "stderr: {stderr}");
+}
+
+#[test]
+fn default_output_has_no_timing_noise() {
+    let part = project_path("examples/parts/cube.json");
+    let output = run(&["info", as_arg(&part)]);
+    assert_exit(&output, 0);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("[qc]"),
+        "без --verbose stderr должен быть пустым: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn validate_broken_json_exits_2() {
     let dir = temp_dir("broken");
     let path = dir.join("broken.json");

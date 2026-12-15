@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use qubite_cad::Solid;
 use qubite_cad::error::CadError;
 use qubite_cad::io;
+use qubite_cad::materials;
 use qubite_cad::part::{
     Feature, FeatureKind, Mode, ParamValue, Part, SCHEMA_VERSION, UNITS_MM, resolve_feature_value,
 };
@@ -2016,11 +2017,27 @@ fn tool_export_3mf(server: &mut Server, obj: &Map<String, Value>) -> Result<Valu
         .solid()
         .ok_or_else(|| internal_error("тело не построено перед export_3mf"))?;
     let name = doc.part.name.clone();
+    let material = doc.material.clone();
+    let meta =
+        materials::export_metadata(material.as_ref(), None).map_err(|err| cad_error_tool(&err))?;
+    let meta_refs: Vec<(&str, &str)> = meta
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
     let stats = server
         .sandbox
         .write_with(&abs, &rel, overwrite, None, |tmp| {
-            threemf::export_3mf_parts(solid, &name, tmp, tolerance, parts, spacing, place_on_bed)
-                .map_err(|err| cad_error_tool(&err))
+            threemf::export_3mf_parts_with_meta(
+                solid,
+                &name,
+                tmp,
+                tolerance,
+                parts,
+                spacing,
+                place_on_bed,
+                &meta_refs,
+            )
+            .map_err(|err| cad_error_tool(&err))
         })?;
     let geometry = geometry_value(solid);
     Ok(json!({

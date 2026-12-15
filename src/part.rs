@@ -50,8 +50,10 @@
 //! статус каждой фичи. [`Part::evaluate`] — совместимая обёртка, которая
 //! возвращает `Err`, если тело не построилось.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
@@ -76,6 +78,22 @@ pub const BOOLEAN_TOL: f64 = 1.0e-4;
 
 /// `segments` по умолчанию, если поле не указано в JSON.
 pub const DEFAULT_SEGMENTS: u32 = 64;
+
+thread_local! {
+    /// Накопленное время `build_report` в текущем потоке, наносекунды.
+    /// Нужно только для `qc --verbose`; на вычисления не влияет.
+    static EVAL_TIME_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Сбрасывает таймер `evaluate` текущего потока (для `qc --verbose`).
+pub fn reset_eval_timing() {
+    EVAL_TIME_NS.with(|cell| cell.set(0));
+}
+
+/// Накопленное время `evaluate` с последнего [`reset_eval_timing`].
+pub fn eval_timing() -> Duration {
+    Duration::from_nanos(EVAL_TIME_NS.with(Cell::get))
+}
 
 /// Версия схемы JSON, которую понимает и всегда пишет этот модуль.
 pub const SCHEMA_VERSION: u32 = 2;
@@ -1712,6 +1730,18 @@ impl Part {
     /// [`CadError`], чтобы [`Part::evaluate`] сохранял её вариант
     /// (`InvalidParameter`/`BooleanFailed`/`SketchUnsatisfied`).
     fn build_report(&self) -> (EvalReport, Option<CadError>) {
+        let started = Instant::now();
+        let result = self.build_report_inner();
+        let elapsed = started.elapsed();
+        EVAL_TIME_NS.with(|cell| {
+            let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            cell.set(cell.get().saturating_add(nanos));
+        });
+        result
+    }
+
+    /// Тело [`Part::build_report`] без замера времени.
+    fn build_report_inner(&self) -> (EvalReport, Option<CadError>) {
         let n = self.features.len();
         let built = self.rollback.unwrap_or(n).min(n);
 

@@ -1336,6 +1336,52 @@ fn mcp_rejects_oversized_stdin_line_without_oom() {
 }
 
 #[test]
+fn mcp_export_3mf_includes_material_metadata() {
+    let root = scratch_dir("meta");
+    std::fs::write(
+        root.join("petg.json"),
+        json!({
+            "schema_version": 1,
+            "name": "petg_cube",
+            "units": "mm",
+            "features": [
+                { "type": "box", "mode": "add", "name": "body", "size": [20, 20, 20], "at": [0, 0, 0] }
+            ],
+            "material": { "id": "petg" }
+        })
+        .to_string(),
+    )
+    .expect("записать petg.json");
+
+    let mut client = Client::spawn(&root);
+    let opened = client.call("open_part", json!({ "path": "petg.json" }));
+    assert_eq!(opened["isError"], false, "open_part: {opened}");
+    let part_id = structured(&opened)["part_id"]
+        .as_str()
+        .expect("part_id")
+        .to_string();
+
+    let exported = client.call(
+        "export_3mf",
+        json!({ "part_id": part_id, "path": "out/petg.3mf" }),
+    );
+    assert_eq!(exported["isError"], false, "export_3mf: {exported}");
+    let bytes = std::fs::read(root.join("out/petg.3mf")).expect("petg.3mf");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("<metadata name=\"Material\">petg</metadata>"),
+        "в 3MF нет Material: {text}"
+    );
+    assert!(
+        text.contains("<metadata name=\"Density\">1.27</metadata>"),
+        "в 3MF нет Density: {text}"
+    );
+
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn mcp_save_and_export_atomic_without_temp_leftovers() {
     let root = scratch_dir("atomic-files");
     let mut client = Client::spawn(&root);

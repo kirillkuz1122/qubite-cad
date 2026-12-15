@@ -75,6 +75,40 @@ pub fn export_3mf_parts(
     spacing: f64,
     place_on_bed: bool,
 ) -> Result<ThreeMfStats, CadError> {
+    export_3mf_parts_with_meta(
+        solid,
+        name,
+        path,
+        tolerance,
+        parts,
+        spacing,
+        place_on_bed,
+        &[],
+    )
+}
+
+/// Экспортирует в 3MF с `parts` копиями детали и дополнительными метаданными
+/// модели.
+///
+/// `meta` — пары `(имя, значение)` для `<metadata name="...">...</metadata>`
+/// в корне модели: например `("Material", "petg")`, `("Density", "1.27")`.
+/// Имена и значения экранируются для XML. Пустой список даёт файл, побайтно
+/// идентичный [`export_3mf_parts`].
+///
+/// # Errors
+/// см. [`export_3mf`].
+// Сигнатура повторяет `export_3mf_parts` + метаданные, чтобы не ломать API.
+#[allow(clippy::too_many_arguments)]
+pub fn export_3mf_parts_with_meta(
+    solid: &Solid,
+    name: &str,
+    path: &Path,
+    tolerance: f64,
+    parts: usize,
+    spacing: f64,
+    place_on_bed: bool,
+    meta: &[(&str, &str)],
+) -> Result<ThreeMfStats, CadError> {
     if parts == 0 {
         return Err(CadError::InvalidParameter(format!(
             "parts must be positive, got {parts}"
@@ -104,7 +138,15 @@ pub fn export_3mf_parts(
         (mesh.positions, mesh.indices)
     };
 
-    let model = build_model_xml(name, &positions, &indices, parts, spacing, place_on_bed)?;
+    let model = build_model_xml(
+        name,
+        &positions,
+        &indices,
+        parts,
+        spacing,
+        place_on_bed,
+        meta,
+    )?;
 
     let entries: [(&str, &[u8]); 3] = [
         ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
@@ -491,12 +533,20 @@ fn build_model_xml(
     parts: usize,
     spacing: f64,
     place_on_bed: bool,
+    meta: &[(&str, &str)],
 ) -> Result<String, CadError> {
     let mut out = String::with_capacity(64 + positions.len() * 48 + indices.len() * 24);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<model unit=\"millimeter\" xml:lang=\"en-US\" ");
     out.push_str("xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
     out.push_str("  <metadata name=\"Application\">Qubite CAD</metadata>\n");
+    for (key, value) in meta {
+        out.push_str(&format!(
+            "  <metadata name=\"{}\">{}</metadata>\n",
+            xml_escape(key),
+            xml_escape(value)
+        ));
+    }
     out.push_str("  <resources>\n");
 
     // Габариты и минимальный z для размещения копий.
