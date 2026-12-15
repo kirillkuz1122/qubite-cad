@@ -120,3 +120,15 @@ This exchange workflow does not use legacy part autosave/recovery. Plain
 
 Independently verify the saved geometry with `qc --json measure edited.qcad.json`.
 This is a read-only check for the same singleton part-document scope.
+
+### Start a native assembly
+
+Choose **Файл → Новая сборка** to create an unsaved canonical assembly, then
+**Встроить деталь…** to embed a regular standalone schema-v2 .json file up to
+1 MiB. One undoable operation creates the reusable definition and its first
+root occurrence at XYZ zero. Use the existing placement editor to move it.
+The source is neither overwritten nor linked: reopening the saved assembly
+does not require the original file. Linked STEP features (even disabled),
+legacy JSON, other projects and metadata the writer cannot preserve are
+refused before the model changes. **Сохранить новую копию…** publishes to a
+new .qcad.json name; the common unsaved guard applies when leaving the assembly.

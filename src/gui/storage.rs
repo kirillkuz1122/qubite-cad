@@ -326,6 +326,7 @@ enum PendingAction {
     OpenExample(String),
     NewPart,
     NewEmptyProject,
+    NewAssembly,
     Close,
 }
 
@@ -335,7 +336,10 @@ impl PendingAction {
             Self::Open(_) | Self::OpenExample(_) => "открыть",
             Self::Reload(_) => "перезагрузить",
             Self::ImportStep(_) => "импортировать",
-            Self::CreateTemplate { .. } | Self::NewPart | Self::NewEmptyProject => "создать",
+            Self::CreateTemplate { .. }
+            | Self::NewPart
+            | Self::NewEmptyProject
+            | Self::NewAssembly => "создать",
             Self::Close => "выйти",
         }
     }
@@ -490,6 +494,10 @@ impl QcApp {
         self.new_part()
     }
 
+    pub(super) fn request_new_assembly(&mut self) -> Result<(), CadError> {
+        self.request_replacement(PendingAction::NewAssembly, "создание новой сборки".into())
+    }
+
     pub(super) fn request_new_studio_project(&mut self) {
         if self.has_unsaved_changes() {
             self.set_pending_unsaved(
@@ -632,6 +640,7 @@ impl QcApp {
                 self.load_part(&path)
             }
             PendingAction::NewPart => self.new_part(),
+            PendingAction::NewAssembly => self.new_assembly_document(),
             PendingAction::NewEmptyProject => {
                 self.clear_studio_project();
                 Ok(())

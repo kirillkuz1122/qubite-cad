@@ -2580,6 +2580,10 @@ impl QcApp {
                             action = PanelAction::NewEmpty;
                             ui.close();
                         }
+                        if ui.button("Новая сборка").clicked() {
+                            action = PanelAction::NewAssembly;
+                            ui.close();
+                        }
                         if ui.button("Шаблоны… (печать)").clicked() {
                             action = PanelAction::TemplatesDialog;
                             ui.close();
@@ -3819,6 +3823,9 @@ impl QcApp {
                 let _ = self.delete_selected_feature();
             }
             PanelAction::NewEmpty => self.request_new_studio_project(),
+            PanelAction::NewAssembly => {
+                let _ = self.request_new_assembly();
+            }
             PanelAction::RequestDeleteSelected => self.confirm_delete = self.editor.selected,
             PanelAction::OpenDialog => self.dialog = Dialog::Open,
             PanelAction::SaveAsDialog => self.open_save_as(),

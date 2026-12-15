@@ -81,6 +81,77 @@ impl Document {
         Ok((doc, text))
     }
 
+    /// Read a regular standalone v2 Part file for embedding without any linked
+    /// assets or silently discarded metadata. The path is never stored.
+    pub fn read_embeddable_part(path: &Path) -> Result<Part, DocumentError> {
+        const MAX_EMBED_BYTES: u64 = 1024 * 1024;
+        if super::is_project_path(path)
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            return Err(DocumentError::invalid(
+                "embedded part",
+                "choose a standalone v2 .json part, not a project",
+            ));
+        }
+        let metadata = fs::symlink_metadata(path).map_err(|error| io(path, error))?;
+        if !metadata.file_type().is_file() {
+            return Err(DocumentError::invalid(
+                "embedded part",
+                "choose a regular standalone file",
+            ));
+        }
+        let file = File::open(path).map_err(|error| io(path, error))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_EMBED_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| io(path, error))?;
+        if bytes.len() as u64 > MAX_EMBED_BYTES {
+            return Err(DocumentError::Limit(
+                "embedded part bytes",
+                MAX_EMBED_BYTES as usize,
+            ));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            io(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            )
+        })?;
+        let raw: Value = serde_json::from_str(text)?;
+        if raw.get("format").is_some()
+            || raw["schema_version"].as_u64() != Some(crate::part::SCHEMA_VERSION as u64)
+        {
+            return Err(DocumentError::invalid(
+                "embedded part",
+                "only a standalone v2 Part is supported",
+            ));
+        }
+        let id = ComponentId(0);
+        let part = Part::from_json(text).map_err(|error| DocumentError::part(id, error))?;
+        if part
+            .features
+            .iter()
+            .any(|f| matches!(f.kind, FeatureKind::Step { .. }))
+        {
+            return Err(DocumentError::invalid(
+                "embedded part",
+                "linked STEP features are not supported",
+            ));
+        }
+        let canonical = part
+            .to_value()
+            .map_err(|error| DocumentError::part(id, error))?;
+        if !preserves_part_fields(&raw, &canonical) {
+            return Err(DocumentError::invalid(
+                "embedded part",
+                "contains unsupported metadata that cannot be preserved",
+            ));
+        }
+        Ok(part)
+    }
+
     /// Clone the editable root definition without baking any formulas or global
     /// bindings. Multi-definition projects and bound components are deliberately
     /// outside this file-exchange lane.
