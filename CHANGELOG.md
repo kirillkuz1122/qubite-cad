@@ -3,7 +3,7 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [0.15.0] — 2026-12-15
 
 ### Added
 - **MCP `apply_edits` — атомарный пакет правок:** `{"part_id", "expected_revision"?, "idempotency_key"?, "edits": [{op: add_feature|update_feature|delete_feature|reorder_feature|freeze_feature|set_parameters, ...}]}` применяет правки по порядку; при ошибке любой из них модель откатывается к исходной, файл не пишется, ошибка содержит путь `/edits/<i>/...`; успешный пакет поднимает ревизию ровно на 1 и возвращает `{revision, applied, results}`. Инструментов MCP стало 23 (`TOOL_NAMES`, `docs/MCP.md`, `README.md`, тесты `tests/mcp.rs`/`tests/docs.rs`).
