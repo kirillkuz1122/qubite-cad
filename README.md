@@ -2,26 +2,30 @@
 
 Параметрический CAD для Linux на Rust. Ядро — [cadrum](https://github.com/lzpel/cadrum) со статически слинкованным headless [OpenCASCADE](https://dev.opencascade.org/) 8.0.2.
 
-Цель проекта — быстрый и лёгкий инструмент твердотельного моделирования: примитивы, булевы операции, параметрическая история фич, экспорт STEP/STL. Без облака, без телеметрии, без Electron.
+Цель проекта — быстрый и лёгкий инструмент твердотельного моделирования: примитивы, булевы операции, параметрическая история фич, экспорт STEP/STL/3MF. Без облака, без телеметрии, без Electron.
 
 ## Возможности
 
 - **Примитивы и булевы операции:** `box`, `cylinder`, `sphere`, `cone`; `add` / `cut` / `intersect`.
-- **Выдавливание из 2D (`extrude`):** профили `circle`, `polygon` и `plate` (пластина с круглыми отверстиями) вдоль `+Z`.
-- **Эскиз → 3D (`sketch_extrude`):** 2D-скетчер с ограничениями (coincident, horizontal, vertical, distance, fixed_point) и LM-решателем → замкнутый контур → тело.
-- **Тело вращения (`revolve`):** сечение `(r, z)` вокруг оси Z на угол 0…360°.
-- **Скругления и фаски:** `fillet_all` и `chamfer_all` — все рёбра; `fillet_edges`/`chamfer_edges` — выбранные рёбра (`indices`/`at`/`dir`).
-- **Отверстия, оболочка, массивы:** `hole` (сквозное/глухое), `shell` (тонкостенная оболочка), `linear_pattern`, `mirror`.
-- **Параметрический `part.json` (schema v2):** история фич с `id`, `name`, `enabled`; `rollback` (откат до шага); старые v1-файлы читаются.
+- **2D → 3D:** `extrude` (`circle`, `polygon`, `plate` с круглыми отверстиями), `sketch_extrude` (2D-скетчер с ограничениями и LM-решателем), `revolve`.
+- **Продвинутая геометрия:** `loft`, `sweep`, `coil`, `thread` (метрическая резьба M3…M20), `hole` (сквозное/глухое), `shell`, `fillet_all`/`chamfer_all` и `fillet_edges`/`chamfer_edges`, `linear_pattern`, `mirror`, `scale`, `split`, `offset`, `text` (шрифт 5×7), `rib`, импорт `step`.
+- **Параметры и выражения:** таблица `parameters` (числа или строки-выражения `width / 2`, `sqrt`, `sin`, `min`, `max`, …) в числовых полях фич; `qc params list|set|eval`; пересчёт без потери выражений.
+- **Параметрический `part.json` (schema v2):** история фич с `id`, `name`, `enabled`, `rollback` (откат до шага); старые v1-файлы читаются и мигрируют в v2.
 - **Таймлайн:** `qc timeline`, `qc feature add|edit|remove|move|enable|disable|rename|duplicate`, `qc rollback N`; в GUI — список истории с подавлением, переименованием, удалением и маркером отката.
-- **MCP-сервер `qc-mcp`:** 20 инструментов для ИИ-агента (строит и правит модель: `add_feature`, `update_feature`, `delete_feature`, `reorder_feature`, `freeze_feature`, `evaluate`, `export_*`, `render_snapshot`…). См. [docs/MCP.md](docs/MCP.md).
+- **Шаблоны и плита:** каталог шаблонов печати (`qc template list|info|expand|check`: `enclosure`, `gridfinity-box`) и сборка нескольких разных деталей в один 3MF на столе (`qc plate`).
+- **Инспекция и отчёты:** `qc measure`, `qc materials`, `qc report` (Markdown/JSON), `qc diff` (объём, масса, габариты, фичи, параметры).
+- **Пакетная обработка:** `qc batch` (таблица/JSON/CSV/Markdown-отчёт по каталогу деталей) и `qc csv` (N вариантов из `part.json` и CSV-таблицы параметров).
 - **Печать:** 3MF (`-f 3mf`, `--parts`, `--place-on-bed`), `qc check-print` (манифолд, объём, габариты, стол), `qc slice` через OrcaSlicer CLI, `qc gcode-info` (слои, время, пластик, цена).
-- **Редактируемый GUI:** окно на eframe/egui — правка параметров фич и сохранение обратно в `part.json`, 3D-вьюпорт и экспорт STEP/STL.
-- **Экспорт:** STEP и STL с обратной проверкой объёма.
+- **GUI:** окно на eframe/egui — правка параметров фич, скетчер, мастер отверстий, палитра команд, undo/redo, автосохранение и восстановление после краша, разрез вьюпорта по `z = const`, 3D-вьюпорт и экспорт STEP/STL.
+- **MCP-сервер `qc-mcp`:** 22 инструмента для ИИ-агента (включая `set_parameters`, `validate`, `measure`, `export_*`, `render_snapshot`). См. [docs/MCP.md](docs/MCP.md).
+- **Диагностика и установка:** `qc doctor` (версия, права, конфиг, OrcaSlicer, glibc, диск, примеры и шаблоны), сборка `.deb` (`scripts/build-deb.sh`).
+- **Экспорт:** STEP, STL и 3MF.
+
+Полное руководство по формату `part.json`, командам и кодам возврата — [docs/USAGE.md](docs/USAGE.md).
 
 ## Статус
 
-Ранняя стадия. Работающий вертикальный срез: куб с настоящим сквозным цилиндрическим отверстием → STEP + STL.
+Работающий вертикальный срез: параметрическая деталь из `part.json` (или `qc template expand`) → STEP/STL/3MF → нарезка через OrcaSlicer. История версий — в [CHANGELOG.md](CHANGELOG.md).
 
 ```
 Qubite CAD: куб 20×20×20 мм, сквозное отверстие r=5 мм
@@ -57,22 +61,34 @@ cargo run --release --features gui --bin qc-gui -- examples/parts/flange.json
 cargo test --features gui --test gui                            # логика без запуска окна
 ```
 
-Окно: слева путь к part.json, список фич с **редактируемыми параметрами** (изменения сохраняются обратно в `part.json`), экспорт STEP/STL, габарит/объём/грани; справа 3D-вьюпорт (ЛКМ — орбита, колесо — зум, `F` — вписать деталь). Картинка считается тем же `OffscreenRenderer`, что и в `viewport`, и заливается в одну RGBA-текстуру egui.
+Окно: слева путь к `part.json`, список фич с **редактируемыми параметрами** (изменения сохраняются обратно в `part.json`), экспорт STEP/STL, габарит/объём/грани; справа 3D-вьюпорт (ЛКМ — орбита, колесо — зум, `F` — вписать деталь). Есть скетчер, мастер отверстий, палитра команд, undo/redo, автосохранение (`<stem>.autosave.json`) и разрез по плоскости `z = const`.
 
 Запуск окна требует X11/Wayland и GPU; на headless-сервере проверяются только сборка и тесты (`gui` не входит в `default`).
+
+### MCP-сервер (feature `mcp`)
+
+```bash
+cargo build --release --features mcp --bin qc-mcp
+./target/release/qc-mcp --root ~/qubite-workspace
+```
+
+Подробнее — [docs/MCP.md](docs/MCP.md).
 
 ## Архитектура
 
 | Модуль | Назначение |
 |---|---|
 | `kernel` | Примитивы (box, cylinder, sphere, cone), выдавливание 2D-профилей, трансформации |
-| `boolean` | Объединение, вычитание, пересечение тел (OpenCASCADE) |
-| `io` | Экспорт STEP и STL |
-| `part` | Параметрическая модель детали (JSON) → тело |
+| `boolean`, `fillet`, `shell` | Объединение/вычитание/пересечение, скругления и фаски, оболочка |
+| `io`, `threemf`, `check` | Экспорт STEP/STL/3MF, тесселяция, проверка сетки перед печатью |
+| `part` | Параметрическая модель детали (JSON, параметры/выражения) → тело |
+| `expr`, `history` | Движок выражений и операции над историей фич |
+| `sketch`, `template` | 2D-скетчер с ограничениями и шаблоны печати |
+| `slicer`, `gcode` | Поиск OrcaSlicer, нарезка и разбор G-code |
 | `viewport` | Offscreen-рендер без окна: камера, сетка из `Solid`, PNG (feature `viewport`) |
 | `gui` | Окно eframe/egui: панель детали, 3D-вьюпорт, экспорт (feature `gui`) |
 | `error` | Единый тип ошибок |
-| `cli` | Командный интерфейс `qc` (clap): `demo`, `build`, `export`, `info`, `validate` |
+| `cli` | Командный интерфейс `qc` (clap): 22 подкоманды (см. `qc --help`) |
 
 ## Использование
 
@@ -84,18 +100,23 @@ cargo run --release -- demo
 qc build examples/parts/cube.json -o cube.stp
 qc build examples/parts/flange.json -o out/flange.stp --stl out/flange.stl
 
-# Экспорт с явным форматом
+# Экспорт с явным форматом (step|stl|3mf)
 qc export examples/parts/flange.json --format stl -o out/flange.stl
 
 # Справка о детали и проверка без записи файлов
-qc info examples/parts/flange.json
 qc info examples/parts/flange.json --json
-qc validate examples/parts/cube.json
+qc validate --strict --geometry --json examples/parts/cube.json
+
+# Параметры, отчёт, шаблон
+qc params set part.json width=100
+qc measure examples/parts/cube.json --json
+qc template list
+qc template expand enclosure --param length=120 -o out/enclosure
 ```
 
-Глобальные флаги: `--quiet` (без обычных сообщений), `--json` (машинный вывод в JSON).
+Глобальные флаги: `--quiet` (без обычных сообщений), `--json` (машинный вывод в JSON), `--verbose` (тайминги в stderr).
 
-Коды возврата: `0` — успех, `2` — ошибка модели/JSON, `3` — ошибка ядра (булевы операции, проверка STEP), `4` — ошибка ввода-вывода, `1` — прочее.
+Коды возврата: `0` — успех, `2` — ошибка модели/JSON или аргументов CLI, `3` — ошибка ядра (булевы операции, STEP), `4` — ошибка ввода-вывода, `5` — провалена проверка (`check-print`/`batch`/`csv`/`doctor`/`plate`), `6` — ошибка слайсера, `1` — прочее, `130` — Ctrl+C.
 
 ## Лицензия
 

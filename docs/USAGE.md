@@ -5,8 +5,10 @@
 здесь — практическая часть: как собрать, как описать деталь, что делать, когда не собирается.
 
 > **Статус реализации.** Ядро (`kernel`, `boolean`, `io`) и модуль `part` работают: примитивы,
-> выдавливание 2D-профилей, булевы операции, скругление (`fillet_all`) и фаска (`chamfer_all`),
-> экспорт STEP/STL с обратной проверкой. Подкоманды `qc` собирают детали из JSON.
+> выдавливание 2D-профилей, тело вращения, loft/sweep/coil, резьба, отверстия и оболочка,
+> скругления/фаски, массивы/зеркало, scale/split/offset, text/rib, импорт STEP, экспорт STEP/STL/3MF.
+> Есть параметры и выражения, история v2 с rollback/таймлайном, шаблоны печати, инспекция и отчёты,
+> пакетная обработка, проверка печати и нарезка через OrcaSlicer.
 
 ---
 
@@ -48,56 +50,81 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 
 ## 2. Команды `qc`
 
-Глобальные флаги ставятся **до** подкоманды: `qc [-q|-v] [--log-json] <команда>`.
+Глобальные флаги ставятся **до или после** подкоманды (clap global): `qc [--quiet] [--json] [--verbose] <команда>`.
 Результат — в `stdout`, диагностика и прогресс — в `stderr`.
 
 | Команда | Назначение |
 |---|---|
-| `qc build <part.json> -o <файл> [-f stp\|stl]` | собрать деталь и записать тело |
-| `qc build --stdin -o <файл> [--stdin-name ИМЯ]` | то же, JSON из stdin (генераторы, пайпы) |
-| `qc build <part.json> --check` | собрать, но файл не писать (проверка геометрии) |
-| `qc export -i <вход> -o <выход> -f stl\|stp\|3mf` | пере-экспорт: `part.json` или `.stp` → `.stl`/`.stp`/`.3mf` |
-| `qc info <part.json> [--json]` | габариты, объём, площадь, масса, состав фич — без записи файла |
+| `qc demo [--out-dir DIR] [--size N] [--hole-radius R] [--stl-tolerance MM]` | сгенерировать демо-куб со сквозным отверстием → `demo.stp`/`demo.stl` |
+| `qc build <part.json> [-o <файл.stp>] [--stl <файл.stl>] [--stl-tolerance MM]` | собрать деталь и записать STEP (по умолчанию `<имя>.stp`) и опционально STL |
+| `qc export <part.json> -f stl\|step\|3mf -o <выход> [--parts N] [--spacing 5] [--place-on-bed] [--material ID]` | экспорт в явно заданном формате |
+| `qc info <part.json> [--json]` | имя, единицы, число фич, габариты, объём и грани (если тело собирается) — без записи файла |
 | `qc import <file.stp> [-o out.json] [--name NAME]` | импорт STEP как готового тела без истории → `part.json` |
-| `qc validate <part.json> [--json] [--strict] [--geometry]` | проверить JSON и (с `--geometry`) геометрию |
-| `qc demo [DIR]` / `qc demo --list` | сгенерировать три встроенных примера / показать их имена |
-| `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
+| `qc validate <part.json> [--geometry] [--strict] [--json]` | проверить JSON, схему, параметры и собрать тело (см. §2.1) |
+| `qc timeline <part.json> [--json]` | история построения и статусы фич |
+| `qc params list <part.json> [--json]` | параметры, выражения и вычисленные значения |
+| `qc params set <part.json> K=V [--geometry]` | задать/изменить параметр (число или выражение) и пересчитать фичи |
+| `qc params eval <part.json> [KEY] [--json]` | вычисленные значения параметров (все или один) |
+| `qc feature <add\|edit\|remove\|move\|enable\|disable\|rename\|duplicate> <part.json> ...` | правка истории по `--index` (1-based) или `--id`; для add/edit — `--param`, `--name`, `--mode`, `--feature-json` |
+| `qc rollback <part.json> <N>` / `qc rollback <part.json> --end` | построить первые N фич / снять маркер конца истории |
+| `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N] [--min-wall MM]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники |
 | `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300]` | нарезать деталь в G-code через установленный OrcaSlicer CLI |
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
+| `qc template list\|info NAME\|expand NAME [--param K=V] [--variant NAME\|K=V] [-o DIR]\|check [--dir DIR]` | каталог шаблонов печати и раскрытие шаблона в `part.json` |
+| `qc plate <part.json>... -o <out.3mf> [--spacing 5] [--bed 250x210x210] [--copies N] [--tolerance 0.05] [--place-on-bed]` | несколько разных деталей в один 3MF на столе (exit 5, если не влезает) |
 | `qc batch <PATH...> [--json] [--csv] [--through N] [--strict] [--report FILE.md]` | пакетная сборка файлов/каталога деталей: таблица, JSON-массив или CSV; exit 5 при ошибках |
 | `qc csv <base.json> <params.csv> [-o DIR] [--name-col COL] [--json]` | CSV-матрица параметров → N `part.json` в каталог (по умолчанию `out`) |
 | `qc measure <part.json> [--density Г/СМ3] [--through N] [--json]` | объём, площадь поверхности, центр масс, масса и габариты |
 | `qc materials [--json]` | справочная таблица материалов: плотность и цена за кг |
 | `qc report <part.json> [--material ID] [--density Г/СМ3] [--out FILE.md\|-\|FILE.json] [--json]` | отчёт о детали в Markdown или JSON |
 | `qc diff <a.json> <b.json> [--exit-code] [--json]` | сравнить две детали: объём, масса, габариты, фичи, параметры |
-| `qc doctor [--json] [--fix]` | диагностика окружения и установки: версия, права, конфиг, glibc, диск; exit 5 при FAIL |
+| `qc doctor [--json] [--fix]` | диагностика окружения и установки: версия, права, конфиг, glibc, диск, примеры и шаблоны; exit 5 при FAIL |
 
 Правила, которые чаще всего нужны на практике:
 
-- Формат вывода: явный `-f` побеждает, иначе берётся расширение `-o`, иначе — ошибка использования.
-  В `qc export` `-f` обязателен всегда.
-- `--stdin` удобен для генерации: `python3 gen.py | qc build --stdin -o out.stp`.
+- Формат вывода: у `qc build` он определяется флагами (`-o` — STEP, `--stl` — STL), у `qc export` `-f/--format` обязателен.
 - Файл пишется атомарно (`.tmp` + `rename`): неудачная сборка не оставит битый `.stp`.
-- `qc demo` пишет `DIR/{cube,flange,bracket}.part.json` и не перезаписывает существующие без `--force`.
-  Это встроенные варианты из раздела 3 черновика (у фланца там другие размеры); файлы в
-  `examples/parts/` — версия из этого руководства, с посчитанными координатами и сверенными объёмами.
+- `qc demo --out-dir DIR` пишет `DIR/demo.stp` и `DIR/demo.stl` (параметры `--size`, `--hole-radius`,
+  `--stl-tolerance`); библиотека примеров деталей — в `examples/parts/` (см. §6).
 - Каталог для `-o` создаётся автоматически, отдельный `mkdir` не нужен.
 
 ### 2.1 Коды возврата
 
+Коды возврата общие для `qc` (значения из `src/commands/mod.rs`):
+
 | Код | Когда | Что делать |
 |---|---|---|
 | `0` | успех | — |
-| `1` | ввод-вывод: нет файла, нет прав, диск | проверить путь |
-| `2` | модель неверна: JSON, схема, параметры, пустое тело | читать сообщение, править JSON |
-| `3` | сбой ядра: булева операция выродилась | править геометрию (см. §7) |
-| `4` | ошибка CLI: неизвестный флаг, нет `-o` | `qc <команда> --help` |
-| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка); `qc batch`/`qc csv`: есть детали или строки с ошибками; `qc doctor`: есть проверка со статусом `fail` | смотреть `errors`/`error` в выводе, править модель или CSV; для `doctor` — подсказки в строках `[FAIL]` |
+| `1` | прочее (`SketchUnsatisfied`, ошибка вьюпорта и другие неклассифицированные ошибки) | смотреть сообщение в stderr |
+| `2` | модель неверна: JSON, схема, параметры, пустое тело; `qc validate --strict` с предупреждениями; ошибка разбора аргументов CLI (clap) | читать сообщение, править JSON или команду (`qc <команда> --help`) |
+| `3` | сбой ядра: булева операция выродилась, ошибка импорта/проверки STEP | править геометрию (см. §8) |
+| `4` | ошибка ввода-вывода: нет файла, нет прав, диск | проверить путь и права |
+| `5` | `qc check-print`: проверка не пройдена (вердикт `fail`: не манифолд, не влезает в стол, пустая сетка); `qc batch`/`qc csv`: есть детали или строки с ошибками; `qc doctor`: есть проверка со статусом `fail`; `qc plate`: детали не влезают в стол | смотреть `errors`/`error` в выводе, править модель или CSV; для `doctor` — подсказки в строках `[FAIL]` |
 | `6` | `qc slice`: OrcaSlicer не найден, вернул ошибку или сработал таймаут | установить OrcaSlicer / указать `--orca` или `QC_ORCA_SLICER`, проверить профили и лог |
 | `130` | прервано Ctrl+C | — |
 
-`qc validate --json` возвращает объект с `ok`, `verdict` (`ok`/`warning`/`fail`) и списком `problems`
-с кодами (`E00x`/`W00x`) и путём до поля — `jq -e .ok` достаточно для проверки в скрипте.
+`qc validate` всегда разбирает JSON, проверяет схему/параметры и **строит тело** (без записи файлов).
+`--geometry` принимается для совместимости со скриптами и на результат не влияет; `--strict` превращает
+предупреждения в ошибки (код `2`). `--json` печатает отчёт:
+
+```json
+{
+  "ok": true,
+  "verdict": "ok",
+  "problems": [
+    {"severity": "warning", "message": "имя детали пустое", "path": "/name"}
+  ]
+}
+```
+
+- `ok` — `true`, если в `problems` нет ошибок (предупреждения допустимы без `--strict`);
+- `verdict` — `"ok"`, `"warnings"` или `"errors"`;
+- `problems` — список `{severity, message, path?}`; `severity` — `"warning"` или `"error"`.
+- Предупреждения модели: пустое `name` (`/name`) и установленный маркер `rollback` (`/rollback`).
+  С `--strict` они получают `severity: "error"`, `ok` становится `false`, `verdict: "errors"`, exit `2`.
+- Ошибка чтения/JSON/схемы/сборки тела тоже возвращается в этом формате единственной проблемой
+  `severity: "error"` (код возврата — обычный: `2` модель, `3` ядро, `4` ввод-вывод).
+  Без `--json` при ошибке печатается `qc: …` в stderr, как у остальных команд.
 
 ### 2.2 Нарезка через OrcaSlicer
 
@@ -173,6 +200,7 @@ qc csv base.json variants.csv -o out --json
 - чтение и запись в текущий каталог (пробный временный файл удаляется);
 - наличие `examples/parts` рядом с бинарём (`/usr/share/qubite-cad/examples/parts` у `.deb`,
   `../examples/parts` в репозитории) или в текущем каталоге — иначе `warn` с подсказкой;
+- наличие `examples/templates` там же (у `.deb` — `/usr/share/qubite-cad/examples/templates`) — иначе `warn`;
 - каталог конфига (`~/.config/qubite-cad`, можно переопределить `QUBITE_CAD_CONFIG_DIR`
   или `QC_CONFIG_DIR`, а сам файл — `QC_SLICER_CONFIG`): существует ли и доступен ли на запись;
 - `slicer.json`: нет / валиден / повреждён;
@@ -206,12 +234,13 @@ release-бинарей без внешних зависимостей (нужн�
 ```bash
 cargo build --release --features gui,mcp
 bash scripts/build-deb.sh
-# target/qubite-cad_0.8.0_amd64.deb
-sudo apt install ./target/qubite-cad_0.8.0_amd64.deb
+# target/qubite-cad_0.10.0_amd64.deb
+sudo apt install ./target/qubite-cad_0.10.0_amd64.deb
 ```
 
 Раскладка пакета: `/usr/bin/qubite-cad`, симлинк `/usr/bin/qc -> qubite-cad`, `/usr/bin/qc-gui`,
-`/usr/bin/qc-mcp`, примеры в `/usr/share/qubite-cad/examples/parts/`, документация в
+`/usr/bin/qc-mcp`, примеры в `/usr/share/qubite-cad/examples/parts/`, шаблоны печати в
+`/usr/share/qubite-cad/examples/templates/`, документация в
 `/usr/share/doc/qubite-cad/` (`README.md`, `USAGE.md`, `LICENSE`, `copyright`).
 `Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6` (см. `ldd` бинарей), `Recommends:
 mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой каталог бинарей задаётся `BIN_DIR=...`,
@@ -219,30 +248,81 @@ mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой катало
 `ar t` (члены `debian-binary`, `control.tar.gz`, `data.tar.gz`). В релизном workflow
 `.deb` собирается автоматически и прикладывается к GitHub Release.
 
+### 2.6 Шаблоны печати и плита
+
+`qc template` работает с каталогом `examples/templates`: два встроенных шаблона — `enclosure`
+(корпус с крышкой под винты M2/M3) и `gridfinity-box` (бокс Gridfinity 42 мм / 7U).
+
+Каталог ищется по порядку: `--dir DIR`, `examples/templates` в текущем каталоге,
+`<каталог бинаря>/examples/templates` (распакованный tar), `<каталог бинаря>/../share/qubite-cad/examples/templates`
+и `/usr/share/qubite-cad/examples/templates` (`.deb`). Путь машины сборки в бинарь не зашивается.
+
+```bash
+qc template list
+qc template info enclosure
+qc template expand enclosure --param length=120 --variant variant=plain -o out/enclosure
+qc template check
+```
+
+`expand` пишет `part.json` по частям (`body.json`, `lid.json` или `box.json`) и `manifest.json`
+с итоговыми параметрами, объёмами и путями; `check` собирает все части и сверяет эталонные объёмы
+и стол. `qc plate` собирает несколько разных деталей в один 3MF, раскладывает их полками с зазором
+`--spacing` и проверяет габарит по `--bed` (если не влезает — exit `5`, файл не пишется):
+
+```bash
+qc plate examples/parts/cube.json examples/parts/flange.json -o out/plate.3mf --place-on-bed
+qc plate examples/parts/cube.json -o out/copies.3mf --copies 4 --bed 250x210x210
+```
+
+### 2.7 История, параметры и таймлайн
+
+`qc timeline <part.json>` печатает фичи и их статусы (`ok`, `подавлена`, `ОШИБКА: …`,
+`за маркером`); код `3` при геометрической ошибке. `qc feature` меняет историю по `--index`
+(1-based) или `--id`: `add`, `edit`, `remove` (последнюю нельзя), `move --to-index K`,
+`enable`, `disable`, `rename`, `duplicate`; правка идёт через общий `history::apply` с проверкой
+собираемости и блокировкой файла `part.json.lock`. `qc rollback <part.json> N` ставит маркер
+(строятся первые N фич), `--end` снимает его. `qc params list|set|eval` работают с `parameters`
+(см. §3.3):
+
+```bash
+qc timeline part.json
+qc feature disable part.json --id 5
+qc rollback part.json 2
+qc rollback part.json --end
+qc params list part.json
+qc params set part.json width=120 --geometry
+```
+
 ---
 
 ## 3. Формат `part.json`
 
-Деталь — декларативный список фич. Никакой логики и вычислений: только числа. Фичи применяются
-строго по порядку, поэтому перестановка двух строк меняет результат — это и есть параметрика.
+Деталь — декларативный список фич и таблица именованных параметров `parameters`. В числовых полях
+фич допустимы числа и строки-выражения (`"width / 2"`, `"sqrt(2) * 10"`): при загрузке они
+подставляются, а исходные строки сохраняются при записи (см. §3.3). Фичи применяются строго по
+порядку, поэтому перестановка двух строк меняет результат — это и есть параметрика.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "name": "flange",
   "units": "mm",
+  "parameters": {"outer": 40, "bore": 10, "height": 10},
   "material": {"density_g_cm3": 7.85},
   "features": [
-    {"type": "cylinder", "mode": "add", "name": "base", "radius": 40.0, "height": 10.0, "at": [0.0, 0.0, 0.0]},
-    {"type": "cylinder", "mode": "cut", "name": "bore", "radius": 10.0, "height": 12.0, "at": [0.0, 0.0, -1.0]}
+    {"id": 1, "type": "cylinder", "mode": "add", "name": "base", "radius": "outer", "height": "height", "at": [0.0, 0.0, 0.0]},
+    {"id": 2, "type": "cylinder", "mode": "cut", "name": "bore", "radius": "bore", "height": "height + 2", "at": [0.0, 0.0, -1.0]}
   ]
 }
 ```
 
+Старые файлы `schema_version: 1` (без `id`/`enabled`/`parameters`) читаются и мигрируют в v2;
+при следующей записи файл получает `schema_version: 2`.
+
 Минимум, который соберётся, — одна фича:
 
 ```json
-{"schema_version": 1, "features": [{"type": "box", "size": [20, 20, 20]}]}
+{"schema_version": 2, "name": "box", "features": [{"id": 1, "type": "box", "size": [20, 20, 20]}]}
 ```
 
 ### 3.1 Где стоит примитив: поле `at`
@@ -259,8 +339,9 @@ mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой катало
 
 У `fillet_all`/`chamfer_all` поля `at` нет — это операции над уже построенным телом.
 
-Ось у цилиндра и конуса всегда `Z` — поворотов в v1 нет. Значит, и сквозное отверстие «в бок» пока
-сделать нечем: это первое, что закроют `axis`/`rotate_deg` (см. §7).
+Ось у цилиндра, конуса, сферы и `hole` всегда `Z` (у `coil`/`thread`/спирали `sweep` ось задаётся
+полем `axis`, у `extrude` — `on_plane`). Поворотов произвольного тела нет; «отверстие в бок» —
+это `extrude` профиля на плоскости `xz`/`yz` с `mode: "cut"`.
 
 Куб 20 стоит в начале координат и занимает `[-10..10]` по каждой оси — это осознанное решение:
 габариты симметричны, а «поставить на стол» — одна координата в `at` (`"at": [0, 0, 10]`).
@@ -278,6 +359,38 @@ mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой катало
 `fillet_all` и `chamfer_all` — не примитивы, а операции над текущим телом: у них нет `mode`,
 и они **не могут быть первой фичей** (деталь ещё не из чего строить). Ошибка `E010`.
 
+### 3.3 Параметры и выражения
+
+`parameters` — объект «имя → число или строка-выражение». На параметры можно ссылаться в других
+параметрах и в числовых полях фич (`size`, `at`, `radius`, `height`, углы, координаты профилей и
+т.п.): строка `"width / 2"` в таком поле означает выражение, а не текст. Имена — ASCII
+`[A-Za-z_][A-Za-z0-9_]*` до 64 символов, не `pi` и не имена функций; зависимости могут идти
+в любом порядке (вперёд тоже). Циклы и ошибки ловятся при загрузке: `E030` неизвестный параметр,
+`E031` цикл, `E032` арифметика (деление на 0, `sqrt(-1)`), `E033` зарезервированное имя,
+`E034` недопустимое имя, `E035` пустое выражение, `E036` синтаксис.
+
+Грамматика: `+ - * / ^`, скобки, унарные `+/-`; функции `sqrt`, `abs`, `min`, `max`, `floor`,
+`ceil`, `round`, `sin`, `cos`, `tan`, `atan2` (тригонометрия в градусах, как в CAD); константа
+`pi`. Ограничения: длина выражения 512 символов, глубина вложенности 32.
+
+```json
+{
+  "schema_version": 2,
+  "name": "plate",
+  "units": "mm",
+  "parameters": {"width": 80, "hole": "width / 4", "wall": 2.0},
+  "features": [
+    {"id": 1, "type": "box", "size": ["width", "width * 0.75", "wall"], "at": [0, 0, "wall / 2"]},
+    {"id": 2, "type": "cylinder", "mode": "cut", "radius": "hole", "height": "wall + 2", "at": [0, 0, -1]}
+  ]
+}
+```
+
+CLI: `qc params list part.json` (выражения и значения), `qc params eval part.json hole` (одно
+значение), `qc params set part.json width=120` (правка с пересчётом выражений; `--geometry`
+дополнительно проверяет сборку). При сохранении строки-выражения в полях фич не теряются —
+они хранятся в `expression_sources` и восстанавливаются в JSON.
+
 ---
 
 ## 4. Таблица полей
@@ -286,20 +399,25 @@ mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой катало
 
 | Поле | Тип | Обяз. | По умолчанию | Смысл |
 |---|---|---|---|---|
-| `schema_version` | int | да | — | версия схемы, сейчас только `1` |
-| `name` | string | нет | `"untitled"` | имя для логов и заголовка STEP |
-| `units` | `mm`/`cm`/`m`/`in` | нет | `"mm"` | единицы всех длин файла |
-| `material.density_g_cm3` | number > 0 | нет | `1.0` | только для массы в `qc info` |
+| `schema_version` | int | нет | `2` | версия схемы: `2` — актуальная (читается и пишется); `1` — старые файлы читаются и мигрируют в `2` |
+| `name` | string | да | — | имя для логов, отчётов и заголовка STEP (пустое допустимо, но `validate` даёт предупреждение) |
+| `units` | `mm` | нет | `"mm"` | единицы всех длин файла; поддерживаются только миллиметры, другие значения — ошибка |
+| `parameters` | object | нет | `{}` | именованные параметры: число или строка-выражение (см. §3.3) |
+| `rollback` | int | нет | — | сколько первых фич строить (`0..=len`); маркер конца истории |
+| `next_feature_id` | int | нет | `max(id)+1` | следующий свободный `id` фичи (монотонно растёт) |
+| `material` | object | нет | PLA 1.24 г/см³ | `material.id` (`pla`/`petg`/…) или `material.density_g_cm3` — для массы/стоимости в `measure`/`report`/`diff` и метаданных 3MF |
 | `features` | array | да | — | минимум одна фича, порядок = порядок применения |
 
 ### 4.2 Фича
 
 | Поле | Тип | Обяз. | По умолчанию | Смысл |
 |---|---|---|---|---|
-| `type` | `box`/`cylinder`/`sphere`/`cone`/`extrude`/`fillet_all`/`chamfer_all` | да | — | примитив или операция над телом |
-| `mode` | `add`/`cut`/`intersect` | нет | `"add"` | как соединить с телом (у `fillet_all`/`chamfer_all` поля нет) |
-| `name` | string | нет | — | попадает в сообщения об ошибках |
-| `at` | `[x, y, z]` | нет | `[0, 0, 0]` | привязка (см. §3.1) |
+| `id` | int > 0 | v2: да | `index + 1` для v1 | стабильный идентификатор записи истории, уникален |
+| `type` | см. §4.3–4.6 (25 типов) | да | — | примитив, операция над телом или импорт |
+| `mode` | `add`/`cut`/`intersect` | нет | `"add"` | как соединить с телом (у операций над телом поля нет) |
+| `name` | string | нет | — | подпись фичи; попадает в сообщения об ошибках и таймлайн |
+| `enabled` | bool | нет | `true` | `false` — фича подавлена (не строится и не проверяется) |
+| `at` | `[x, y, z]` | нет | `[0, 0, 0]` | привязка (см. §3.1); у операций над телом может отсутствовать |
 
 ### 4.3 Параметры примитивов (на верхнем уровне фичи, рядом с `at`)
 
@@ -309,18 +427,26 @@ mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой катало
 | `cylinder` | `radius > 0`, `height > 0`, `segments` (опц.) | ось Z, от `at` вверх |
 | `sphere` | `radius > 0`, `segments` (опц.) | центр в `at` |
 | `cone` | `radius > 0`, `height > 0`, `segments` (опц.) | основание в `at`, вершина сверху |
-| `extrude` | `profile` (объект, см. §4.4), `height > 0`, `at` (опц.) | выдавливание 2D-контура вдоль `+Z` |
+| `extrude` | `profile` (объект, см. §4.4), `height > 0`, `at` (опц.), `on_plane` (`xy`/`xz`/`yz`), `symmetric` | выдавливание 2D-контура (по умолчанию вдоль `+Z`) |
+| `sketch_extrude` | `sketch` (`points`, `lines`, `constraints`), `height > 0`, `at` (опц.) | выдавливание замкнутого контура 2D-скетча вдоль `+Z` |
+| `revolve` | `profile` (`polygon`), `angle_deg` (0…360], `at` (опц.) | тело вращения вокруг Z |
+| `hole` | `radius > 0`, `at`, `depth` (опц.; нет — насквозь), `mode` (по умолчанию `cut`) | отверстие по оси Z вниз от `at` |
+| `shell` | `thickness > 0`, `open_top` (по умолчанию `true`) | тонкостенная оболочка тела; без `mode` |
 | `fillet_all` | `radius > 0` | скругление всех рёбер текущего тела; без `mode` |
 | `chamfer_all` | `distance > 0` | фаска со всех рёбер текущего тела; без `mode` |
+| `fillet_edges` / `chamfer_edges` | `radius` / `distance`, `edges` (`indices`, `at`+`tol` или `dir`+`tol`) | скругление/фаска выбранных рёбер |
+| `linear_pattern` | `of` (0-based индекс фичи), `dx`, `dy`, `dz`, `count` | линейный массив того же инструмента |
+| `mirror` | `of`, `plane` (`yz`/`xz`/`xy`), `offset` | зеркальная копия инструмента фичи `of` |
 
 `segments` — необязательное целое ≥ 3, **проверяется и игнорируется** (см. §7). В примерах он не
 указан именно поэтому: на геометрию не влияет, а глаза в JSON занимает.
 
-Поддерживаются `extrude`, `revolve`, `loft`, `sweep`, `coil`, `thread`, `text`, `rib`, `scale`, `split`, `offset`,
-`hole`, `shell`, `fillet_all`, `chamfer_all` и паттерны/зеркало; типы `fillet`/`chamfer` (без `_all`), `sketch` и поля
-`transform`, `rotate_deg`, `axis`, `apex` схема не принимает (см. §7).
-Неизвестное **поле** в мягком режиме игнорируется, в `--strict` даёт `E008`; неизвестный `type` —
-ошибка `E005` в любом режиме.
+Полный список типов: `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `revolve`,
+`loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`, `hole`, `shell`,
+`fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`, `mirror` (25 типов).
+`loft`/`sweep`/`coil`/`thread` описаны в §4.5, `scale`/`split`/`offset` и `text`/`rib` — в §4.6;
+`text`, `rib`, `thread` через `qc feature add` задаются `--feature-json` (см. `qc feature add --help`).
+Неизвестный `type` — ошибка разбора JSON; неизвестные поля объектов `serde` игнорирует.
 
 ### 4.4 Профиль выдавливания (`profile` у `extrude`)
 
@@ -368,7 +494,7 @@ mesa-vulkan-drivers` для Vulkan-рендера GUI. Другой катало
   "turns": 6.0, "at": [0, 0, 0], "axis": "z", "handedness": "right" }
 ```
 
-### 4.6 Scale, split и offset (операции над телом)
+### 4.6 Операции над телом, резьба, текст и ребро
 
 Эти фичи применяются к уже построенному телу, `mode` у них нет (как у `fillet_all`/`shell`).
 
@@ -437,27 +563,24 @@ qc info examples/parts/cube.json
 ```
 
 Ожидается: `V=8000.000 мм³`, габарит `[-10,-10,-10] … [10,10,10]`, exit 0.
-Тот же результат через пайп, без файла на входе:
+Тот же результат в STL через явный формат:
 
 ```bash
-cat examples/parts/cube.json | qc build --stdin --stdin-name cube -o out/cube.stp
+qc export examples/parts/cube.json -f stl -o out/cube.stl
 ```
 
-**2. Фланец → STL с мелкой тесселяцией.** Тесселяция влияет только на STL, STEP всегда точный.
+**2. Фланец → STL с мелкой тесселяцией.** Тесселяция влияет только на STL/3MF, STEP всегда точный.
 
 ```bash
-qc build examples/parts/flange.json -o out/flange.stl -f stl \
-  --tessellation-lin 0.2 --tessellation-ang 0.1
+qc build examples/parts/flange.json -o out/flange.stp --stl out/flange.stl --stl-tolerance 0.05
 ```
 
 Ожидается: `V=44861.943 мм³`, габарит `[-40,-40,0] … [40,40,10]`, непустой бинарный STL.
-`--tessellation-lin` — максимальное отклонение хорды от поверхности в мм, `--tessellation-ang` —
-угловой допуск в радианах (`0.1745` ≈ 10°, здесь взято ~5.7°). При `lin = 0.2` внешний контур Ø80
-разбивается примерно на 32 сегмента, отверстие Ø6 — на 9. Зависимость нелинейная: шаг по окружности
-растёт как корень из допуска, поэтому уменьшение допуска вдвое даёт не вдвое больше треугольников,
-а примерно в 1.4 раза (32 → 45 сегментов у внешнего контура). На STEP ни один из этих флагов не влияет.
+`--stl-tolerance` — максимальное отклонение хорды от поверхности в мм (по умолчанию `0.05`).
+При уменьшении допуска вдвое число треугольников растёт примерно как корень из допуска (≈ в 1.4 раза).
+На STEP ни этот флаг, ни выбор STL не влияют.
 
-**3. Проверка всех примеров одной командой (CI).** `--geometry` заставляет реально собрать тело.
+**3. Проверка всех примеров одной командой (CI).** `qc validate` всегда строит тело; `--geometry` оставлен для совместимости.
 
 ```bash
 for f in examples/parts/*.json; do
@@ -465,8 +588,8 @@ for f in examples/parts/*.json; do
 done
 ```
 
-Ожидается: ни одной строки `FAIL`, exit 0. Без `--geometry` проверка не зависит от ядра и работает
-за миллисекунды — годится для pre-commit хука.
+Ожидается: ни одной строки `FAIL`, exit 0. Строгий вариант для линта — `qc validate --strict --geometry --json "$f"`:
+предупреждения (пустое имя, маркер `rollback`) становятся ошибками с exit `2`.
 
 ### Импорт STEP (без истории)
 
@@ -595,11 +718,11 @@ z от −1.90 до 19.90 вместо ±11 и −1…19).
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "name": "l_beam",
   "units": "mm",
   "features": [
-    { "type": "extrude", "mode": "add",
+    { "id": 1, "type": "extrude", "mode": "add",
       "profile": { "type": "polygon", "points": [[0,0],[4,0],[4,1],[1,1],[1,3],[0,3]] },
       "height": 120, "at": [0,0,0] }
   ]
@@ -612,11 +735,11 @@ z от −1.90 до 19.90 вместо ±11 и −1…19).
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "name": "plate_hole",
   "units": "mm",
   "features": [
-    { "type": "extrude", "height": 2, "at": [0,0,0],
+    { "id": 1, "type": "extrude", "height": 2, "at": [0,0,0],
       "profile": { "type": "plate",
         "outer": [[-40,-30],[40,-30],[40,30],[-40,30]],
         "holes": [{ "radius": 15, "center": [0,0] }] } }
@@ -630,12 +753,12 @@ z от −1.90 до 19.90 вместо ±11 и −1…19).
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "name": "rounded_plate",
   "units": "mm",
   "features": [
-    { "type": "box", "size": [100, 60, 10], "at": [0,0,0], "mode": "add" },
-    { "type": "fillet_all", "radius": 3 }
+    { "id": 1, "type": "box", "size": [100, 60, 10], "at": [0,0,0], "mode": "add" },
+    { "id": 2, "type": "fillet_all", "radius": 3 }
   ]
 }
 ```
@@ -655,37 +778,41 @@ z от −1.90 до 19.90 вместо ±11 и −1…19).
 
 ---
 
-## 7. Ограничения v1
+## 7. Ограничения
 
 **Параметры, которые принимаются, но ни на что не влияют**
 
 - `segments` (цилиндр, сфера, конус). Проверяется только `>= 3`, дальше игнорируется: в OpenCASCADE
   круг, сфера и конус — точные поверхности вращения, «число сегментов» у B-rep отсутствует.
-  Гладкость задаётся при экспорте: `--tessellation-lin` / `--tessellation-ang` для STL.
+  Гладкость задаётся при экспорте: `--stl-tolerance` для STL.
 - `tol` булевых операций (параметр библиотеки, в JSON его нет). Валидируется (`> 0`, конечное число)
   и не используется: точность задаёт сам OCCT (`Precision::Confusion`, 1e-7 мм).
 
 **Геометрия**
 
-- Только ось Z у цилиндра и конуса, вершина конуса всегда сверху. Поворотов нет — `transform`/`rotate_deg`
-  из раннего черновика в схему не вошли, вместо них поле `at`.
-- Скругления и фаски есть (`fillet_all`/`chamfer_all`), но применяются только ко **всем** рёбрам
-  сразу — выбрать отдельное ребро нельзя. Отверстий сложной формы нет (только `plate` с круглыми).
-  Направление — [`docs/research/fillet-design.md`](research/fillet-design.md).
-- `extrude` выдавливает 2D-профиль (`circle`/`polygon`/`plate`) только вдоль `+Z`; для профиля по
-  пути/сечениям есть `loft`, `sweep`, `coil`, а для крепежа — `thread` (см. §4.5; `plate` в loft/sweep не поддержан).
-  `sketch` в схеме нет. Направление — [`docs/research/sketch-design.md`](research/sketch-design.md).
+- У цилиндра, конуса, сферы и `hole` ось Z; у `coil`/`thread` и спирали `sweep` ось задаётся `axis`
+  (`x|y|z`), у `extrude` — плоскость `on_plane` (`xy|xz|yz`) и `symmetric`. Произвольного поворота
+  (`transform`/`rotate_deg`) в схеме нет — позиционирование через `at`/`axis`/`on_plane`.
+- Скругления и фаски: `fillet_all`/`chamfer_all` по всем рёбрам и `fillet_edges`/`chamfer_edges` по
+  выбранным (`edges`: `indices`, `at`+`tol` или `dir`+`tol`). Отверстия `hole` — круглые по Z;
+  сложные контуры — через `extrude`/`sketch_extrude` с `cut`. Направление —
+  [`docs/research/fillet-design.md`](research/fillet-design.md).
+- `extrude` выдавливает профиль (`circle`/`polygon`/`plate`) вдоль нормали плоскости (`xy` по умолчанию);
+  `sketch_extrude` — контур 2D-скетча с ограничениями (`coincident`, `horizontal`, `vertical`, `distance`,
+  `fixed_point`). `plate` в `loft`/`sweep` не поддержан. Направление —
+  [`docs/research/sketch-design.md`](research/sketch-design.md).
 - `scale` только равномерный (неравномерных `factors` нет); `split` только плоскостью и с сохранением
-  одной стороны (`keep: both` и разрез поверхностью не поддержаны); `offset` смещает все грани сразу
-  (выбор отдельных граней не поддержан). См. §4.6.
+  одной стороны (`keep`: `positive`/`negative`); `offset` смещает все грани сразу. `linear_pattern` и
+  `mirror` повторяют инструмент предыдущей фичи `of`. См. §4.6.
 - Результат каждой булевой операции должен быть **одним связным телом**. Разность, разрезающая деталь
   на две части, и объединение непересекающихся тел возвращают ошибку, а не два тела.
 
 **Формат**
 
-- Никаких выражений, переменных и ссылок: только литеральные числа. Параметрика — это правка чисел
-  и перестановка фич.
-- `units` масштабирует все длины, но `material.density_g_cm3` всегда в г/см³ и от `units` не зависит.
+- Параметры и выражения поддержаны (см. §3.3): `parameters` — числа или строки-выражения, ссылки в
+  числовых полях фич; длина выражения ≤ 512 символов, глубина ≤ 32, тригонометрия в градусах.
+  Неизвестные имена, циклы и арифметические ошибки — `E030`–`E036`.
+- `units` — только `mm`; длины всегда в миллиметрах, `material.density_g_cm3` — в г/см³.
 - Импорт STEP поддерживается как готового тела без истории (фича `step`, `qc import`,
   MCP `import_step`); редактировать внутреннюю историю импортированного тела нельзя —
   только добавлять фичи поверх. Импорт STL не поддерживается: STL→STEP не конвертируется
@@ -701,11 +828,13 @@ z от −1.90 до 19.90 вместо ±11 и −1…19).
    получается вырез с касанием — частый источник сбоя. Держите отступ ≥ 1 мм от края.
 3. **`add` лучше с перехлёстом, чем встык.** Два тела, касающиеся гранью в грань, объединяются хуже,
    чем перекрывающиеся на 0.5–1 мм.
-4. **Проверяйте до сборки.** `qc validate f.json` ловит опечатки и отрицательные размеры мгновенно
-   и без ядра; `--geometry` добавляет реальную сборку.
-5. **Одна деталь — один файл.** Сборок и массивов фич нет: восемь отверстий — это восемь фич
-   (см. `examples/parts/flange.json`). Файл остаётся статичным, даже если вы сгенерировали его скриптом.
-6. **Первая фича — `add`** (и не `fillet_all`/`chamfer_all` — им нечего обрабатывать), иначе `E010`.
+4. **Проверяйте до сборки.** `qc validate f.json` ловит опечатки, ошибки схемы/параметров и собирает
+   тело (без записи файлов); `--strict` считает предупреждения (пустое имя, маркер `rollback`)
+   ошибками, `--json` даёт машинный отчёт `{ok, verdict, problems}`.
+5. **История и массивы.** Одна деталь — один `part.json`; вместо ручного копирования фич есть
+   `linear_pattern` и `mirror` (повторяют инструмент предыдущей фичи `of`).
+6. **Первая фича — `add`** (и не операция над телом: `fillet_all`/`chamfer_all`/`shell`/`scale`/
+   `split`/`offset`/`linear_pattern`/`mirror` не могут быть первой), иначе `E010`.
 
 ### 8.1 Быстрая проверка без `qc`
 

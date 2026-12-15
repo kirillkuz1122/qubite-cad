@@ -1,8 +1,9 @@
 //! `qc doctor`: самодиагностика окружения и установки.
 //!
 //! Проверки дешёвые и не трогают сеть: версия `qc`, чтение/запись в текущий
-//! каталог, наличие `examples/parts`, каталог и файл `slicer.json`, поиск
-//! OrcaSlicer, версия glibc, свободное место на диске и `qc` в `PATH`.
+//! каталог, наличие `examples/parts` и `examples/templates`, каталог и файл
+//! `slicer.json`, поиск OrcaSlicer, версия glibc, свободное место на диске и
+//! `qc` в `PATH`.
 //! `--json` печатает массив `{id, status, title, detail, hint}`; код возврата
 //! `0`, если нет `fail`, и `5`, если есть хотя бы один `fail`.
 //!
@@ -155,6 +156,7 @@ pub fn run_checks(cwd: &Path) -> Vec<Check> {
         check_cwd_read(cwd),
         check_cwd_write(cwd),
         check_examples(cwd),
+        check_templates(cwd),
         check_config_dir(),
         check_config_file(),
         check_slicer(),
@@ -363,6 +365,71 @@ pub fn find_examples(cwd: &Path) -> Option<(PathBuf, usize)> {
                         .filter(|entry| {
                             entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
                         })
+                        .count()
+                })
+                .unwrap_or(0);
+            return Some((candidate, count));
+        }
+    }
+    None
+}
+
+/// Поиск `examples/templates` рядом с бинарём, в `/usr/share/qubite-cad` или
+/// в текущем каталоге.
+fn check_templates(cwd: &Path) -> Check {
+    match find_templates(cwd) {
+        Some((path, count)) if count > 0 => Check::new(
+            "templates",
+            CheckStatus::Ok,
+            "Шаблоны печати examples/templates",
+            format!("найдено шаблонов: {count} ({})", path.display()),
+        ),
+        Some((path, _)) => Check::new(
+            "templates",
+            CheckStatus::Warn,
+            "Шаблоны печати examples/templates",
+            format!("каталог найден, но шаблонов нет: {}", path.display()),
+        )
+        .with_hint("переустановите пакет или скопируйте examples из репозитория"),
+        None => Check::new(
+            "templates",
+            CheckStatus::Warn,
+            "Шаблоны печати examples/templates",
+            "каталог examples/templates не найден",
+        )
+        .with_hint(
+            "запустите qc из каталога проекта, установите .deb (шаблоны в /usr/share/qubite-cad/examples/templates) или скопируйте examples рядом с qc",
+        ),
+    }
+}
+
+/// Ищет каталог с шаблонами; возвращает путь и число шаблонов
+/// (`<каталог>/template.json`).
+pub fn find_templates(cwd: &Path) -> Option<(PathBuf, usize)> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("examples").join("templates"));
+        candidates.push(dir.join("..").join("examples").join("templates"));
+        candidates.push(
+            dir.join("..")
+                .join("share")
+                .join("qubite-cad")
+                .join("examples")
+                .join("templates"),
+        );
+    }
+    candidates.push(PathBuf::from("/usr/share/qubite-cad/examples/templates"));
+    candidates.push(cwd.join("examples").join("templates"));
+
+    for candidate in candidates {
+        if candidate.is_dir() {
+            let count = fs::read_dir(&candidate)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().join("template.json").is_file())
                         .count()
                 })
                 .unwrap_or(0);
@@ -726,6 +793,25 @@ mod tests {
         fs::write(parts.join("cube.json"), "{}").expect("записать пример");
         let (found, count) = find_examples(&dir).expect("каталог найден");
         assert_eq!(found, parts);
+        assert_eq!(count, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_templates_in_cwd() {
+        let dir = env::temp_dir().join(format!(
+            "qc-doctor-find-templates-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let template = dir.join("examples").join("templates").join("sample");
+        fs::create_dir_all(&template).expect("создать шаблон");
+        fs::write(template.join("template.json"), "{}").expect("записать шаблон");
+        let (found, count) = find_templates(&dir).expect("каталог найден");
+        assert_eq!(found, dir.join("examples").join("templates"));
         assert_eq!(count, 1);
         let _ = fs::remove_dir_all(&dir);
     }

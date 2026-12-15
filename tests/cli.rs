@@ -169,6 +169,130 @@ fn validate_good_part_exits_0() {
 }
 
 #[test]
+fn validate_flags_json_schema_ok() {
+    let part = project_path("examples/parts/cube.json");
+    let output = run(&[
+        "validate",
+        as_arg(&part),
+        "--strict",
+        "--geometry",
+        "--json",
+    ]);
+    assert_exit(&output, 0);
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout должен быть JSON");
+    assert_eq!(value["ok"], serde_json::Value::Bool(true));
+    assert_eq!(value["verdict"], "ok");
+    assert_eq!(
+        value["problems"].as_array().map(Vec::len),
+        Some(0),
+        "у куба нет проблем: {value}"
+    );
+}
+
+#[test]
+fn validate_warnings_and_strict_exit_codes() {
+    let dir = temp_dir("validate-warn");
+    let path = dir.join("empty_name.json");
+    fs::write(
+        &path,
+        r#"{"schema_version":2,"name":"","units":"mm","features":[{"id":1,"type":"box","size":[10,10,10]}]}"#,
+    )
+    .expect("записать деталь");
+
+    let output = run(&["validate", as_arg(&path), "--json"]);
+    assert_exit(&output, 0);
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout должен быть JSON");
+    assert_eq!(value["ok"], serde_json::Value::Bool(true));
+    assert_eq!(value["verdict"], "warnings");
+    let problems = value["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1, "одно предупреждение: {value}");
+    assert_eq!(problems[0]["severity"], "warning");
+    assert_eq!(problems[0]["path"], "/name");
+    assert!(!problems[0]["message"].as_str().unwrap_or("").is_empty());
+
+    let strict = run(&[
+        "validate",
+        as_arg(&path),
+        "--strict",
+        "--geometry",
+        "--json",
+    ]);
+    assert_exit(&strict, 2);
+    let value: serde_json::Value =
+        serde_json::from_slice(&strict.stdout).expect("stdout должен быть JSON");
+    assert_eq!(value["ok"], serde_json::Value::Bool(false));
+    assert_eq!(value["verdict"], "errors");
+    let problems = value["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0]["severity"], "error");
+    assert_eq!(problems[0]["path"], "/name");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_geometry_error_json_and_exit_3() {
+    let dir = temp_dir("validate-geo");
+    let path = dir.join("bad_fillet.json");
+    fs::write(
+        &path,
+        r#"{"schema_version":2,"name":"bad","units":"mm","features":[
+            {"id":1,"type":"box","size":[20,20,20]},
+            {"id":2,"type":"fillet_all","radius":100}]}"#,
+    )
+    .expect("записать деталь");
+
+    let output = run(&[
+        "validate",
+        as_arg(&path),
+        "--geometry",
+        "--strict",
+        "--json",
+    ]);
+    assert_exit(&output, 3);
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout должен быть JSON");
+    assert_eq!(value["ok"], serde_json::Value::Bool(false));
+    assert_eq!(value["verdict"], "errors");
+    let problems = value["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0]["severity"], "error");
+    assert!(!problems[0]["message"].as_str().unwrap_or("").is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_broken_json_with_json_flag_reports_errors() {
+    let dir = temp_dir("validate-json-broken");
+    let path = dir.join("broken.json");
+    fs::write(&path, "{ \"name\": \"broken\", \"features\": [").expect("записать битый JSON");
+
+    let output = run(&["validate", as_arg(&path), "--json"]);
+    assert_exit(&output, 2);
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout должен быть JSON-отчётом");
+    assert_eq!(value["ok"], serde_json::Value::Bool(false));
+    assert_eq!(value["verdict"], "errors");
+    assert_eq!(
+        value["problems"].as_array().map(Vec::len),
+        Some(1),
+        "одна проблема: {value}"
+    );
+
+    let missing = run(&["validate", as_arg(&dir.join("nope.json")), "--json"]);
+    assert_exit(&missing, 4);
+    let value: serde_json::Value =
+        serde_json::from_slice(&missing.stdout).expect("stdout должен быть JSON-отчётом");
+    assert_eq!(value["verdict"], "errors");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn export_stl_with_explicit_format() {
     let dir = temp_dir("export");
     let part = project_path("examples/parts/flange.json");

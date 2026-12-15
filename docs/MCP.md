@@ -53,6 +53,7 @@ mcp_servers:
 | `delete_feature` | удалить фичу (нельзя последнюю) |
 | `reorder_feature` | переставить фичу (`from` → `to`) с проверкой истории |
 | `freeze_feature` | rollback-бар: считать активными первые N фич (`through: null` — снять) |
+| `set_parameters` | задать именованные параметры (`parameters`) и пересчитать выражения фич |
 | `list_features` | компактный список истории |
 | `get_feature` | полный JSON одной фичи |
 | `evaluate` | построить тело → объём, габариты, грани, рёбра |

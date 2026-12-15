@@ -106,6 +106,7 @@ fn doctor_json_is_valid_array_with_stable_fields() {
         "cwd-read",
         "cwd-write",
         "examples",
+        "templates",
         "config-dir",
         "config",
         "slicer",
