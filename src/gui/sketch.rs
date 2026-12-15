@@ -3,6 +3,13 @@
 
 use super::*;
 
+#[path = "sketch_precision.rs"]
+mod precision;
+#[path = "sketch_profile.rs"]
+mod profile;
+use precision::PrecisionInput;
+pub(super) use profile::SketchPlanePreset;
+
 /// Инструмент рисования в 2D-эскизе.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SketchTool {
@@ -33,11 +40,28 @@ impl SketchTool {
     /// Горячая клавиша инструмента (пустая у выделения).
     pub fn shortcut(self) -> &'static str {
         match self {
-            Self::Select => "",
+            Self::Select => "V",
             Self::Line => "L",
             Self::Rect => "R",
             Self::Circle => "C",
             Self::Arc => "A",
+        }
+    }
+}
+
+impl SketchTool {
+    fn step(self, pending: usize) -> &'static str {
+        match (self, pending) {
+            (Self::Select, _) => "Укажите элемент",
+            (Self::Line, 0) => "1/2 · Начало отрезка",
+            (Self::Line, _) => "2/2 · Конец отрезка",
+            (Self::Rect, 0) => "1/2 · Первый угол",
+            (Self::Rect, _) => "2/2 · Второй угол или размер",
+            (Self::Circle, 0) => "1/2 · Центр окружности",
+            (Self::Circle, _) => "2/2 · Точка на окружности или радиус",
+            (Self::Arc, 0) => "1/3 · Начало дуги",
+            (Self::Arc, 1) => "2/3 · Точка на дуге",
+            (Self::Arc, _) => "3/3 · Конец дуги",
         }
     }
 }
@@ -59,8 +83,8 @@ pub enum SketchEntity {
         /// Радиус, мм.
         radius: f64,
     },
-    /// Дуга по трём точкам (хранится аналитически, для контура
-    /// приближается ломаной из [`ARC_SEGMENTS`] сегментов).
+    /// Дуга по трём точкам. В точном профиле сохраняется аналитически;
+    /// только устаревший профиль для вращения использует аппроксимацию.
     Arc {
         /// Начало дуги, мм.
         start: [f64; 2],
@@ -142,8 +166,9 @@ pub struct ProfileResult {
     pub profile: Profile,
 }
 
-/// Число сегментов, которыми дуга приближается ломаной.
+/// Число сегментов дуги для устаревшего полигонального профиля.
 pub const ARC_SEGMENTS: usize = 12;
+const ARC_DISPLAY_SEGMENTS: usize = 72;
 
 /// Допуск сшивки концов линий в общий узел контура, мм.
 const SKETCH_JOIN_TOL: f64 = 1.0e-6;
@@ -207,6 +232,7 @@ impl SketchEditor {
     pub fn set_tool(&mut self, tool: SketchTool) {
         if self.tool != tool {
             self.pending.clear();
+            self.update_anchor();
         }
         self.tool = tool;
         if tool != SketchTool::Select {
@@ -261,7 +287,7 @@ impl SketchEditor {
         through: [f64; 2],
         end: [f64; 2],
     ) -> Result<(), String> {
-        arc_polyline(start, through, end, ARC_SEGMENTS)?;
+        arc_geometry(start, through, end)?;
         self.push_history();
         self.entities.push(SketchEntity::Arc {
             start,
@@ -280,8 +306,11 @@ impl SketchEditor {
     /// - `Arc` — три точки на дуге;
     /// - `Select` — сбрасывает незавершённый элемент (выбор делает [`Self::pick`]).
     pub fn click_at(&mut self, point: [f64; 2]) -> Result<(), String> {
-        if !point[0].is_finite() || !point[1].is_finite() {
-            return Err("Координаты должны быть конечными числами".to_string());
+        if point
+            .into_iter()
+            .any(|v| !v.is_finite() || v.abs() > crate::exact_sketch::MAX_COORD_MM)
+        {
+            return Err("Координаты должны быть числами в пределах ±1 000 000 мм".into());
         }
         match self.tool {
             SketchTool::Select => {
@@ -350,11 +379,22 @@ impl SketchEditor {
         }
     }
 
+    fn update_anchor(&mut self) {
+        self.last_point = self.pending.last().copied().or_else(|| {
+            self.entities.last().map(|entity| match *entity {
+                SketchEntity::Line { p1, .. } => p1,
+                SketchEntity::Circle { center, .. } => center,
+                SketchEntity::Arc { end, .. } => end,
+            })
+        });
+    }
+
     /// Esc: отменить незавершённый элемент; иначе выйти из инструмента; а в
     /// режиме выделения — снять выделение.
     pub fn escape(&mut self) {
         if !self.pending.is_empty() {
             self.pending.clear();
+            self.update_anchor();
         } else if self.tool != SketchTool::Select {
             self.tool = SketchTool::Select;
         } else {
@@ -367,11 +407,13 @@ impl SketchEditor {
     pub fn undo(&mut self) -> bool {
         if !self.pending.is_empty() {
             self.pending.pop();
+            self.update_anchor();
             return true;
         }
         if let Some(previous) = self.history.pop() {
             self.entities = previous;
             self.selected = None;
+            self.update_anchor();
             return true;
         }
         false
@@ -394,6 +436,7 @@ impl SketchEditor {
         self.push_history();
         self.entities.remove(index);
         self.selected = None;
+        self.update_anchor();
         true
     }
 
@@ -412,14 +455,15 @@ impl SketchEditor {
                     start,
                     through,
                     end,
-                } => arc_polyline(*start, *through, *end, ARC_SEGMENTS)
-                    .map(|points| {
-                        points
-                            .windows(2)
-                            .map(|pair| distance_to_segment(point, pair[0], pair[1]))
-                            .fold(f64::INFINITY, f64::min)
-                    })
-                    .unwrap_or(f64::INFINITY),
+                } => arc_geometry(*start, *through, *end).map_or(f64::INFINITY, |arc| {
+                    let [x, y] = arc.center;
+                    let angle = (point[1] - y).atan2(point[0] - x);
+                    if arc.contains_angle(angle) {
+                        (point_distance(point, arc.center) - arc.radius).abs()
+                    } else {
+                        point_distance(point, *start).min(point_distance(point, *end))
+                    }
+                }),
             };
             if distance <= tolerance && best.is_none_or(|(_, best_d)| distance < best_d) {
                 best = Some((index, distance));
@@ -806,63 +850,91 @@ fn distance_to_segment(point: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
     (point[0] - cx).hypot(point[1] - cy)
 }
 
-/// Приближает дугу по трём точкам ломаной из `segments` сегментов.
+struct DraftArc {
+    center: [f64; 2],
+    radius: f64,
+    start_angle: f64,
+    sweep: f64,
+}
+
+impl DraftArc {
+    fn contains_angle(&self, angle: f64) -> bool {
+        let ccw = (angle - self.start_angle).rem_euclid(std::f64::consts::TAU);
+        let cw = (self.start_angle - angle).rem_euclid(std::f64::consts::TAU);
+        (self.sweep >= 0.0 && ccw <= self.sweep) || (self.sweep < 0.0 && cw <= -self.sweep)
+    }
+}
+
+/// Analytic pick/paint geometry for an uncommitted arc. Stored profiles are
+/// independently validated by ExactSketch before they are passed to OCCT.
+fn arc_geometry(start: [f64; 2], through: [f64; 2], end: [f64; 2]) -> Result<DraftArc, String> {
+    if point_distance(start, end) <= 1e-9 {
+        return Err("Начало и конец дуги совпадают".into());
+    }
+    // Compute relative to the first point, so distant sketches don't lose
+    // short local arcs to the subtraction of large squared coordinates.
+    let b = [through[0] - start[0], through[1] - start[1]];
+    let c = [end[0] - start[0], end[1] - start[1]];
+    let cross = b[0] * c[1] - b[1] * c[0];
+    if !cross.is_finite() || cross.abs() <= 1e-9 {
+        return Err("Три точки дуги лежат на одной прямой".into());
+    }
+    let b2 = b[0] * b[0] + b[1] * b[1];
+    let c2 = c[0] * c[0] + c[1] * c[1];
+    let u = [
+        (b2 * c[1] - c2 * b[1]) / (2.0 * cross),
+        (b[0] * c2 - c[0] * b2) / (2.0 * cross),
+    ];
+    let ta = (-u[1]).atan2(-u[0]);
+    let tb = (b[1] - u[1]).atan2(b[0] - u[0]);
+    let tc = (c[1] - u[1]).atan2(c[0] - u[0]);
+    let tau = std::f64::consts::TAU;
+    let ccw_end = (tc - ta).rem_euclid(tau);
+    let sweep = if (tb - ta).rem_euclid(tau) <= ccw_end {
+        ccw_end
+    } else {
+        ccw_end - tau
+    };
+    let radius = u[0].hypot(u[1]);
+    if !radius.is_finite() || !sweep.is_finite() {
+        return Err("Не удалось построить дугу".into());
+    }
+    Ok(DraftArc {
+        center: [start[0] + u[0], start[1] + u[1]],
+        radius,
+        start_angle: ta,
+        sweep,
+    })
+}
+
+/// Аппроксимация только для отображения и устаревшего полигонального профиля.
 fn arc_polyline(
     start: [f64; 2],
     through: [f64; 2],
     end: [f64; 2],
     segments: usize,
 ) -> Result<Vec<[f64; 2]>, String> {
+    let arc = arc_geometry(start, through, end)?;
     let segments = segments.max(2);
-    if point_distance(start, end) <= 1e-9 {
-        return Err("Начало и конец дуги совпадают".to_string());
-    }
-    let (ax, ay) = (start[0], start[1]);
-    let (bx, by) = (through[0], through[1]);
-    let (cx, cy) = (end[0], end[1]);
-    let cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    if cross.abs() <= 1e-9 {
-        return Err("Три точки дуги лежат на одной прямой".to_string());
-    }
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-    if d.abs() <= 1e-12 {
-        return Err("Три точки дуги лежат на одной прямой".to_string());
-    }
-    let a2 = ax * ax + ay * ay;
-    let b2 = bx * bx + by * by;
-    let c2 = cx * cx + cy * cy;
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
-    let ta = (ay - uy).atan2(ax - ux);
-    let tb = (by - uy).atan2(bx - ux);
-    let tc = (cy - uy).atan2(cx - ux);
-    let two_pi = std::f64::consts::TAU;
-    let ccw_through = (tb - ta).rem_euclid(two_pi);
-    let ccw_end = (tc - ta).rem_euclid(two_pi);
-    let sweep = if ccw_through <= ccw_end {
-        ccw_end
-    } else {
-        ccw_end - two_pi
-    };
-    let radius = (ax - ux).hypot(ay - uy);
     let mut points = Vec::with_capacity(segments + 1);
-    for step in 0..=segments {
-        if step == 0 {
-            points.push(start);
-        } else if step == segments {
-            points.push(end);
-        } else {
-            let t = step as f64 / segments as f64;
-            let angle = ta + sweep * t;
-            points.push([ux + radius * angle.cos(), uy + radius * angle.sin()]);
-        }
+    points.push(start);
+    for step in 1..segments {
+        let angle = arc.start_angle + arc.sweep * (step as f64 / segments as f64);
+        points.push([
+            arc.center[0] + arc.radius * angle.cos(),
+            arc.center[1] + arc.radius * angle.sin(),
+        ]);
     }
+    points.push(end);
     Ok(points)
 }
 
 /// Состояние холста эскиза: редактор и параметры вида (пан/зум).
 pub(crate) struct SketchSession {
     pub(super) editor: SketchEditor,
+    pub(super) plane: SketchPlanePreset,
+    precision: PrecisionInput,
+    snapping: bool,
     /// Смещение начала координат от центра холста в пикселях.
     pan: egui::Vec2,
     /// Масштаб: пикселей на миллиметр.
@@ -871,6 +943,7 @@ pub(crate) struct SketchSession {
     fitted: bool,
     /// Последняя ошибка ввода/подсказка инструмента.
     pub(super) message: Option<String>,
+    pub(super) blocked_preview: Option<String>,
 }
 
 impl SketchSession {
@@ -880,14 +953,37 @@ impl SketchSession {
     fn new() -> Self {
         Self {
             editor: SketchEditor::new(),
+            plane: SketchPlanePreset::default(),
+            precision: PrecisionInput::default(),
+            snapping: true,
             pan: egui::Vec2::ZERO,
             px_per_mm: 4.0,
             fitted: false,
             message: None,
+            blocked_preview: None,
         }
     }
 
-    fn to_screen(&self, rect: egui::Rect, point: [f64; 2]) -> egui::Pos2 {
+    pub(super) fn exact_profile(&self) -> Result<Profile, String> {
+        self.editor
+            .build_exact_profile_on(self.plane)
+            .map(|result| result.profile)
+    }
+
+    fn snap_at(&self, world: [f64; 2], bypass: bool) -> Option<SnapResult> {
+        if !self.snapping || bypass || self.editor.tool == SketchTool::Select {
+            return None;
+        }
+        if point_distance(world, [0.0; 2]) * f64::from(self.px_per_mm) <= 7.0 {
+            return Some(SnapResult {
+                pos: [0.0; 2],
+                kind: SnapKind::Point,
+            });
+        }
+        Some(self.editor.snap(world, f64::from(self.px_per_mm)))
+    }
+
+    pub(super) fn to_screen(&self, rect: egui::Rect, point: [f64; 2]) -> egui::Pos2 {
         let center = rect.center();
         egui::pos2(
             center.x + self.pan.x + point[0] as f32 * self.px_per_mm,
@@ -1020,7 +1116,7 @@ impl QcApp {
     }
 
     /// «Готово»: собирает профиль из замкнутого контура и окружностей внутри,
-    /// создаёт фичу [`FeatureKind::Extrude`] (polygon/plate/circle) и выходит в
+    /// создаёт фичу [`FeatureKind::Extrude`] с точным профилем и выходит в
     /// 3D. При ошибке эскиза режим остаётся открытым, причина — в статусе.
     ///
     /// # Errors
@@ -1032,8 +1128,8 @@ impl QcApp {
                 "режим эскиза не активен".to_string(),
             ));
         };
-        let profile_result = match session.editor.build_profile() {
-            Ok(result) => result,
+        let profile = match session.exact_profile() {
+            Ok(profile) => profile,
             Err(message) => {
                 let text = format!("Эскиз: {message}");
                 self.status = Status::Error(text.clone());
@@ -1048,7 +1144,7 @@ impl QcApp {
         }
         let mode = session.editor.mode;
         let kind = FeatureKind::Extrude {
-            profile: profile_result.profile,
+            profile,
             height,
             symmetric: false,
             on_plane: None,
@@ -1134,8 +1230,22 @@ impl QcApp {
         };
         workbench::eyebrow(ui, "ЭСКИЗ  /  КОНТУР", c);
         ui.heading("Текущий эскиз");
-        ui.colored_label(c.accent, "Плоскость XY · мм");
-        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Плоскость");
+            egui::ComboBox::from_id_salt("qc-sketch-plane")
+                .selected_text(session.plane.label())
+                .show_ui(ui, |ui| {
+                    for plane in SketchPlanePreset::ALL {
+                        ui.selectable_value(&mut session.plane, plane, plane.label());
+                    }
+                });
+            ui.weak("мм");
+        });
+        ui.checkbox(&mut session.snapping, "Привязки")
+            .on_hover_text("Начало координат, точки, центры, горизонталь/вертикаль и шаг 1 мм. Alt временно отключает.");
+        ui.weak(session.editor.tool.step(session.editor.pending.len()));
+        session.precision_ui(ui, c);
+        ui.separator();
         let (lines, circles, arcs) = session.editor.counts();
         workbench::studio_property(ui, "Отрезков", lines.to_string(), c);
         workbench::studio_property(ui, "Окружностей", circles.to_string(), c);
@@ -1211,9 +1321,8 @@ impl QcApp {
             }
         });
         ui.add_space(8.0);
-        ui.weak("ЛКМ рисует. СКМ или ПКМ перемещает вид. Колесо масштаба, F вписывает эскиз.");
-        ui.weak("L линия · R прямоугольник · C окружность · A дуга · Enter предпросмотр.");
-        ui.weak("Esc сбрасывает текущий элемент. Delete удаляет выделенный.");
+        ui.weak("Alt — временно без привязок. Ctrl+Z отменяет последнее действие в эскизе.");
+        ui.weak("V выбор · L линия · R прямоугольник · C окружность · A дуга · P точный ввод.");
         action
     }
 
@@ -1244,6 +1353,8 @@ impl QcApp {
                     egui::Key::R,
                     egui::Key::C,
                     egui::Key::A,
+                    egui::Key::V,
+                    egui::Key::P,
                     egui::Key::Z,
                     egui::Key::F,
                     egui::Key::Escape,
@@ -1272,8 +1383,15 @@ impl QcApp {
                     egui::Key::R => session.editor.set_tool(SketchTool::Rect),
                     egui::Key::C => session.editor.set_tool(SketchTool::Circle),
                     egui::Key::A => session.editor.set_tool(SketchTool::Arc),
+                    egui::Key::V => session.editor.set_tool(SketchTool::Select),
+                    egui::Key::P if session.editor.tool != SketchTool::Select => {
+                        session.precision.open = true;
+                        session.precision.focus_next = true;
+                        ui.ctx().request_repaint();
+                    }
                     egui::Key::Z if ctrl => {
                         session.editor.undo();
+                        session.message = None;
                     }
                     egui::Key::Z => {}
                     egui::Key::F => session.fit(rect),
@@ -1313,6 +1431,8 @@ impl QcApp {
             }
         }
 
+        // Alt временно отключает привязки, не меняя настроек эскиза.
+        let bypass_snap = ui.input(|input| input.modifiers.alt);
         // Клик ЛКМ: выбор сущности или постановка точки с привязкой.
         if keys_active
             && response.clicked_by(egui::PointerButton::Primary)
@@ -1325,8 +1445,10 @@ impl QcApp {
                     session.message = None;
                 }
                 _ => {
-                    let snapped = session.editor.snap(world, session.px_per_mm as f64);
-                    match session.editor.click_at(snapped.pos) {
+                    let point = session
+                        .snap_at(world, bypass_snap)
+                        .map_or(world, |snap| snap.pos);
+                    match session.editor.click_at(point) {
                         Ok(()) => session.message = None,
                         Err(message) => session.message = Some(message),
                     }
@@ -1336,13 +1458,24 @@ impl QcApp {
 
         let hover_pos = response.hover_pos();
         let cursor_world = hover_pos.map(|pos| session.to_world(rect, pos));
-        let hover_snap =
-            cursor_world.map(|world| session.editor.snap(world, session.px_per_mm as f64));
+        let hover_snap = cursor_world.and_then(|world| session.snap_at(world, bypass_snap));
+
+        // A corrected draft must not still show the previous preview error
+        // in the document status bar. Unrelated I/O errors remain visible.
+        if session.message.is_none()
+            && let Some(message) = session.blocked_preview.take()
+            && matches!(&self.status, Status::Error(current) if current == &message)
+        {
+            self.status = Status::Ok("Эскиз обновлён".into());
+        }
 
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, c.canvas);
         if self.studio.grid_visible {
-            draw_sketch_grid(&painter, rect, &session, c, self.studio.axes_visible);
+            draw_sketch_grid(&painter, rect, &session, c);
+        }
+        if self.studio.axes_visible {
+            draw_sketch_axes(&painter, rect, &session, c);
         }
         draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, c);
         draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap, c);
@@ -1352,15 +1485,23 @@ impl QcApp {
     }
 }
 
-/// Сетка 1 мм (крупная 10 мм) и оси X/Y на холсте эскиза.
+/// A 1–2–5 engineering grid sized for legibility in screen pixels.
+fn grid_step(scale: f32) -> f64 {
+    let target_step = 16.0 / f64::from(scale.max(0.0001));
+    let decade = 10.0_f64.powf(target_step.log10().floor());
+    [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|step| step * decade)
+        .find(|step| *step >= target_step)
+        .unwrap_or(10.0 * decade)
+}
+
 fn draw_sketch_grid(
     painter: &egui::Painter,
     rect: egui::Rect,
     session: &SketchSession,
     c: workbench::StudioColors,
-    show_axes: bool,
 ) {
-    let scale = session.px_per_mm.max(0.0001);
     let top_left = session.to_world(rect, rect.left_top());
     let bottom_right = session.to_world(rect, rect.right_bottom());
     let x_min = top_left[0].min(bottom_right[0]);
@@ -1368,14 +1509,7 @@ fn draw_sketch_grid(
     let y_min = top_left[1].min(bottom_right[1]);
     let y_max = top_left[1].max(bottom_right[1]);
 
-    // A readable 1–2–5 engineering grid, scaled to the current view.
-    let target_step = 16.0 / f64::from(scale);
-    let decade = 10.0_f64.powf(target_step.log10().floor());
-    let minor = [1.0, 2.0, 5.0, 10.0]
-        .into_iter()
-        .map(|step| step * decade)
-        .find(|step| *step >= target_step)
-        .unwrap_or(10.0 * decade);
+    let minor = grid_step(session.px_per_mm);
     let minor_color = c.border.gamma_multiply(0.40);
     let major_color = c.border.gamma_multiply(0.75);
 
@@ -1417,23 +1551,66 @@ fn draw_sketch_grid(
             );
         }
     }
+}
 
-    if show_axes && x_min <= 0.0 && x_max >= 0.0 {
+fn draw_sketch_axes(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    session: &SketchSession,
+    c: workbench::StudioColors,
+) {
+    let origin = session.to_screen(rect, [0.0; 2]);
+    let [u, v] = session.plane.names();
+    let axis_color = |name| match name {
+        "X" => egui::Color32::from_rgb(225, 123, 108),
+        "Y" => egui::Color32::from_rgb(119, 190, 132),
+        _ => egui::Color32::from_rgb(105, 163, 235),
+    };
+    let label = egui::FontId::monospace(12.0);
+    if origin.x >= rect.left() && origin.x <= rect.right() {
+        let color = axis_color(v);
         painter.line_segment(
             [
-                session.to_screen(rect, [0.0, y_min]),
-                session.to_screen(rect, [0.0, y_max]),
+                egui::pos2(origin.x, rect.top()),
+                egui::pos2(origin.x, rect.bottom()),
             ],
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(160, 80, 80)),
+            egui::Stroke::new(1.35, color.gamma_multiply(0.67)),
+        );
+        painter.text(
+            egui::pos2(origin.x + 7.0, rect.top() + 56.0),
+            egui::Align2::LEFT_CENTER,
+            v,
+            label.clone(),
+            color,
         );
     }
-    if show_axes && y_min <= 0.0 && y_max >= 0.0 {
+    if origin.y >= rect.top() && origin.y <= rect.bottom() {
+        let color = axis_color(u);
         painter.line_segment(
             [
-                session.to_screen(rect, [x_min, 0.0]),
-                session.to_screen(rect, [x_max, 0.0]),
+                egui::pos2(rect.left(), origin.y),
+                egui::pos2(rect.right(), origin.y),
             ],
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 150, 95)),
+            egui::Stroke::new(1.35, color.gamma_multiply(0.67)),
+        );
+        painter.text(
+            egui::pos2(rect.right() - 11.0, origin.y - 7.0),
+            egui::Align2::RIGHT_BOTTOM,
+            u,
+            label.clone(),
+            color,
+        );
+    }
+    if rect.contains(origin) {
+        painter.circle_filled(origin, 6.0, c.canvas);
+        painter.circle_stroke(origin, 5.0, egui::Stroke::new(1.5, c.muted));
+        painter.circle_filled(origin, 1.65, c.text);
+        painter.text(
+            origin + egui::vec2(9.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            "0, 0",
+            label,
+            c.muted,
         );
     }
 }
@@ -1476,7 +1653,7 @@ fn draw_sketch_entities(
                 through,
                 end,
             } => {
-                if let Ok(points) = arc_polyline(*start, *through, *end, ARC_SEGMENTS) {
+                if let Ok(points) = arc_polyline(*start, *through, *end, ARC_DISPLAY_SEGMENTS) {
                     for pair in points.windows(2) {
                         painter.line_segment(
                             [
@@ -1508,7 +1685,16 @@ fn draw_sketch_entities(
     }
 
     // Превью текущего элемента от незавершённых кликов до курсора.
-    let snap_pos = hover_snap.map(|snap| snap.pos).or(cursor_world);
+    let snap_pos = hover_snap
+        .map(|snap| snap.pos)
+        .or(cursor_world)
+        .or_else(|| {
+            if session.precision.open && !session.editor.pending.is_empty() {
+                session.numeric_placement().ok()
+            } else {
+                None
+            }
+        });
     if let Some(cursor) = snap_pos {
         let preview = egui::Stroke::new(1.5, preview_color);
         match session.editor.tool {
@@ -1555,7 +1741,8 @@ fn draw_sketch_entities(
                     );
                 }
                 [start, through] => {
-                    if let Ok(points) = arc_polyline(*start, *through, cursor, ARC_SEGMENTS) {
+                    if let Ok(points) = arc_polyline(*start, *through, cursor, ARC_DISPLAY_SEGMENTS)
+                    {
                         for pair in points.windows(2) {
                             painter.line_segment(
                                 [
@@ -1645,41 +1832,57 @@ fn draw_sketch_overlay(
     hover_snap: Option<SnapResult>,
     c: workbench::StudioColors,
 ) {
-    let mut status = format!("Инструмент: {}", session.editor.tool.label());
-    if let Some(world) = cursor_world {
-        status.push_str(&format!(" · X: {:.2} мм  Y: {:.2} мм", world[0], world[1]));
+    let [u, v] = session.plane.names();
+    let step = grid_step(session.px_per_mm);
+    let status = format!(
+        "ЭСКИЗ  ·  {}  ·  {}  ·  шаг вида {step} мм",
+        session.plane.label(),
+        session.editor.tool.label(),
+    );
+    let mut detail = session
+        .editor
+        .tool
+        .step(session.editor.pending.len())
+        .to_string();
+    if let Some([x, y]) = hover_snap.map(|snap| snap.pos).or(cursor_world) {
+        detail.push_str(&format!("  ·  {u} {x:.2}  {v} {y:.2} мм"));
     }
     if let Some(snap) = hover_snap {
-        status.push_str(&format!(" · привязка: {}", snap.kind.label()));
-        if let Some(&anchor) = session.editor.pending.last() {
-            status.push_str(&format!(
-                " · длина: {:.2} мм",
-                point_distance(anchor, snap.pos)
-            ));
-        }
+        detail.push_str(&format!("  ·  {}", snap.kind.label()));
     }
     painter.text(
-        rect.left_top() + egui::vec2(10.0, 8.0),
+        rect.left_top() + egui::vec2(12.0, 9.0),
         egui::Align2::LEFT_TOP,
         status,
+        egui::FontId::monospace(13.0),
+        c.accent,
+    );
+    painter.text(
+        rect.left_top() + egui::vec2(12.0, 29.0),
+        egui::Align2::LEFT_TOP,
+        detail,
         egui::FontId::proportional(13.0),
         c.text,
     );
     if let Some(message) = &session.message {
         painter.text(
-            rect.left_top() + egui::vec2(10.0, 28.0),
+            rect.left_top() + egui::vec2(12.0, 50.0),
             egui::Align2::LEFT_TOP,
             message,
             egui::FontId::proportional(13.0),
             c.error,
         );
     }
-    let hints = "ЛКМ — точка · ПКМ/СКМ — пан · колесо — зум · F — вписать · Enter — готово · Esc — отмена · Ctrl+Z — отменить";
+    let hints = if rect.width() >= 500.0 {
+        "ЛКМ точка  ·  СКМ/ПКМ пан  ·  колесо зум  ·  F вписать  ·  P точный ввод  ·  Enter предпросмотр"
+    } else {
+        "F вписать  ·  P точный ввод  ·  Enter предпросмотр"
+    };
     painter.text(
-        rect.left_bottom() + egui::vec2(10.0, -8.0),
+        rect.left_bottom() + egui::vec2(12.0, -9.0),
         egui::Align2::LEFT_BOTTOM,
         hints,
         egui::FontId::proportional(11.5),
-        egui::Color32::from_gray(145),
+        c.muted,
     );
 }

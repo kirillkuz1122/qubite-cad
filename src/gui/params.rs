@@ -549,14 +549,22 @@ impl FeatureEditor {
                 at,
                 mode,
             },
-            FeatureKind::Extrude { profile, .. } => FeatureKind::Extrude {
-                profile,
-                height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
-                symmetric: self.symmetric,
-                on_plane: parse_optional_plane(&self.on_plane),
-                at,
-                mode,
-            },
+            FeatureKind::Extrude { profile, .. } => {
+                let on_plane = if matches!(&profile, Profile::SketchV1 { sketch } if sketch.plane.is_some())
+                {
+                    None
+                } else {
+                    parse_optional_plane(&self.on_plane)
+                };
+                FeatureKind::Extrude {
+                    profile,
+                    height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
+                    symmetric: self.symmetric,
+                    on_plane,
+                    at,
+                    mode,
+                }
+            }
             FeatureKind::SketchExtrude { sketch, .. } => FeatureKind::SketchExtrude {
                 sketch,
                 height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
@@ -1181,11 +1189,18 @@ fn parse_edges(raw: &str) -> Result<EdgeSelector, CadError> {
 
 /// Строка редактора «подпись — текстовое поле» (число или выражение).
 fn number_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    number_row_with_id(ui, label, value, None);
+}
+
+fn number_row_with_id(ui: &mut egui::Ui, label: &str, value: &mut String, id: Option<egui::Id>) {
     ui.label(label);
-    ui.add(
-        egui::TextEdit::singleline(value).desired_width(ui.available_width().clamp(62.0, 115.0)),
-    )
-    .on_hover_text("Число или выражение (например, width/2)");
+    let mut input =
+        egui::TextEdit::singleline(value).desired_width(ui.available_width().clamp(62.0, 115.0));
+    if let Some(id) = id {
+        input = input.id(id);
+    }
+    ui.add(input)
+        .on_hover_text("Число или выражение (например, width/2)");
     ui.end_row();
 }
 
@@ -1268,12 +1283,25 @@ pub(crate) fn feature_fields_ui(
                     number_row(ui, "Радиус, мм", &mut editor.radius);
                     number_row(ui, "Глубина (— насквозь)", &mut editor.depth);
                 }
-                FeatureKind::Extrude { .. } => {
-                    number_row(ui, "Высота, мм", &mut editor.height);
+                FeatureKind::Extrude { profile, .. } => {
+                    number_row_with_id(
+                        ui,
+                        "Высота, мм",
+                        &mut editor.height,
+                        Some(egui::Id::unique("qc-feature-extrude-height")),
+                    );
                     ui.label("Симметрично");
                     ui.checkbox(&mut editor.symmetric, "");
                     ui.end_row();
-                    choice_row(ui, "Плоскость", &mut editor.on_plane, &["xy", "xz", "yz"]);
+                    if let Profile::SketchV1 { sketch } = profile
+                        && let Some(plane) = sketch.plane
+                    {
+                        ui.label("Плоскость эскиза");
+                        ui.label(SketchPlanePreset::label_of(plane));
+                        ui.end_row();
+                    } else {
+                        choice_row(ui, "Плоскость", &mut editor.on_plane, &["xy", "xz", "yz"]);
+                    }
                 }
                 FeatureKind::Shell { .. } => {
                     number_row(ui, "Толщина, мм", &mut editor.thickness);
