@@ -23,6 +23,7 @@ pub mod command_catalog;
 pub mod document;
 pub mod drawing;
 pub mod error;
+pub mod exact_sketch;
 pub mod expr;
 pub mod fillet;
 pub mod font5x7;

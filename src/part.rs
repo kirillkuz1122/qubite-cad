@@ -403,6 +403,11 @@ pub enum Profile {
         #[serde(default)]
         holes: Vec<Circle2>,
     },
+    /// Versioned analytic profile: stable anchors and closed, directed wires.
+    /// This format is additive and is currently supported by Extrude only.
+    SketchV1 {
+        sketch: Box<crate::exact_sketch::ExactSketch>,
+    },
 }
 
 /// Круглое отверстие в [`Profile::Plate`].
@@ -2259,6 +2264,12 @@ fn resolve_profile_in_place(
     let Some(obj) = profile.as_object_mut() else {
         return Ok(());
     };
+    if obj.get("type").and_then(Value::as_str) == Some("sketch_v1") {
+        if let Some(sketch) = obj.get_mut("sketch") {
+            resolve_exact_sketch_in_place(sketch, env, &format!("{base}.sketch"))?;
+        }
+        return Ok(());
+    }
     if let Some(radius) = obj.get_mut("radius") {
         resolve_scalar_expr(radius, env, &format!("{base}.radius"))?;
     }
@@ -2278,6 +2289,49 @@ fn resolve_profile_in_place(
             if let Some(center) = hole_obj.get_mut("center") {
                 resolve_numeric_array(center, env, &format!("{base}.holes[{index}].center"))?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_exact_sketch_in_place(
+    sketch: &mut Value,
+    env: &BTreeMap<String, f64>,
+    base: &str,
+) -> Result<(), CadError> {
+    let Some(obj) = sketch.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(points) = obj.get_mut("points").and_then(Value::as_array_mut) {
+        for (i, point) in points.iter_mut().enumerate() {
+            if let Some(xy) = point.get_mut("xy") {
+                resolve_numeric_array(xy, env, &format!("{base}.points[{i}].xy"))?;
+            }
+        }
+    }
+    if let Some(plane) = obj.get_mut("plane") {
+        for field in ["origin", "normal", "x_axis"] {
+            if let Some(value) = plane.get_mut(field) {
+                resolve_numeric_array(value, env, &format!("{base}.plane.{field}"))?;
+            }
+        }
+    }
+    let resolve_contour = |contour: &mut Value, path: &str| -> Result<(), CadError> {
+        if let Some(curves) = contour.get_mut("curves").and_then(Value::as_array_mut) {
+            for (i, curve) in curves.iter_mut().enumerate() {
+                if let Some(radius) = curve.get_mut("radius") {
+                    resolve_scalar_expr(radius, env, &format!("{path}.curves[{i}].radius"))?;
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(outer) = obj.get_mut("outer") {
+        resolve_contour(outer, &format!("{base}.outer"))?;
+    }
+    if let Some(holes) = obj.get_mut("holes").and_then(Value::as_array_mut) {
+        for (i, hole) in holes.iter_mut().enumerate() {
+            resolve_contour(hole, &format!("{base}.holes[{i}]"))?;
         }
     }
     Ok(())
@@ -3023,6 +3077,9 @@ fn validate_single_contour_profile(
             "{feature}: profile plate (внешний контур с отверстиями) не поддержан — нужен \
              один замкнутый контур (circle или polygon)"
         ))),
+        Profile::SketchV1 { .. } => Err(CadError::InvalidParameter(format!(
+            "{name}: {feature} does not yet support sketch_v1; use extrude"
+        ))),
     }
 }
 
@@ -3125,7 +3182,9 @@ fn build_loft(sections: &[LoftSection], ruled: bool) -> Result<Solid, CadError> 
                 built.push(edges);
                 previous_polygon = Some(shifted);
             }
-            Profile::Plate { .. } => unreachable!("plate rejected by validate_loft"),
+            Profile::Plate { .. } | Profile::SketchV1 { .. } => {
+                unreachable!("unsupported profile rejected by validate_loft")
+            }
         }
     }
     Solid::loft(built.iter().map(Vec::as_slice), ruled).map_err(|_| CadError::BooleanFailed)
@@ -4521,16 +4580,70 @@ fn build_extrude(
 ) -> Result<Solid, CadError> {
     let height = positive("height", height)?;
     let origin = kernel::point(at)?;
-    let (normal, u_axis) = plane_axes(on_plane)?;
+    let (edges, normal, u_axis, plane_origin, expected_volume) =
+        if let Profile::SketchV1 { sketch } = profile {
+            let resolved = sketch.resolve()?;
+            let (normal, u_axis, origin) = if let Some(plane) = resolved.plane {
+                if on_plane.is_some() {
+                    return Err(CadError::InvalidParameter(
+                        "profile.sketch_v1 plane conflicts with extrude on_plane; specify one"
+                            .into(),
+                    ));
+                }
+                (
+                    DVec3::from_array(plane.normal).normalize(),
+                    DVec3::from_array(plane.x_axis).normalize(),
+                    DVec3::from_array(plane.origin),
+                )
+            } else {
+                let (normal, u_axis) = plane_axes(on_plane)?;
+                (normal, u_axis, DVec3::ZERO)
+            };
+            let volume = resolved.area_mm2 * height;
+            if !volume.is_finite() {
+                return Err(CadError::InvalidParameter(
+                    "profile.sketch_v1 volume overflows".into(),
+                ));
+            }
+            (
+                resolved.exact_edges()?,
+                normal,
+                u_axis,
+                origin,
+                Some(volume),
+            )
+        } else {
+            let (normal, u_axis) = plane_axes(on_plane)?;
+            (
+                profile_edges(profile, 0.0)?,
+                normal,
+                u_axis,
+                DVec3::ZERO,
+                None,
+            )
+        };
 
-    let edges = profile_edges(profile, 0.0)?;
     let start = if symmetric { -height / 2.0 } else { 0.0 };
     let edges: Vec<Edge> = edges
         .into_iter()
         .map(|edge| edge.align_z(normal, u_axis).translate(normal * start))
         .collect();
-    let solid = Solid::extrude(&edges, normal * height).map_err(|_| CadError::BooleanFailed)?;
-    Ok(solid.translate(origin))
+    let solid = Solid::extrude(&edges, normal * height).map_err(|error| {
+        if expected_volume.is_some() {
+            CadError::InvalidParameter(format!("profile.sketch_v1: OCCT extrusion failed: {error}"))
+        } else {
+            CadError::BooleanFailed
+        }
+    })?;
+    if let Some(expected) = expected_volume {
+        let actual = solid.volume();
+        if !actual.is_finite() || (actual - expected).abs() > 1e-8 + expected * 1e-7 {
+            return Err(CadError::InvalidParameter(format!(
+                "profile.sketch_v1: OCCT volume {actual} mm³ disagrees with analytic volume {expected} mm³"
+            )));
+        }
+    }
+    Ok(solid.translate(origin + plane_origin))
 }
 
 /// Оси плоскости профиля: `(нормаль, ось локального u)`.
@@ -4750,6 +4863,11 @@ fn build_revolve(profile: &Profile, angle_deg: f64, at: [f64; 3]) -> Result<Soli
                     .to_string(),
             ));
         }
+        Profile::SketchV1 { .. } => {
+            return Err(CadError::InvalidParameter(
+                "profile: revolve does not yet support sketch_v1; use extrude".into(),
+            ));
+        }
     };
     validate_polygon("profile.points", points)?;
 
@@ -4798,6 +4916,9 @@ fn profile_edges(profile: &Profile, z: f64) -> Result<Vec<Edge>, CadError> {
             }
             Ok(edges)
         }
+        Profile::SketchV1 { .. } => Err(CadError::InvalidParameter(
+            "profile: sketch_v1 requires the dedicated extrude path".into(),
+        )),
     }
 }
 

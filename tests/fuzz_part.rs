@@ -1058,6 +1058,9 @@ fn profile_safe(profile: &Profile) -> bool {
                         && hole.center.iter().all(|&v| finite_in(v, -1000.0, 1000.0))
                 })
         }
+        Profile::SketchV1 { sketch } => {
+            sketch.points.len() <= 20 && sketch.holes.len() <= 10 && sketch.resolve().is_ok()
+        }
     }
 }
 
@@ -1141,6 +1144,7 @@ fn is_eval_safe(part: &Part) -> bool {
                     Profile::Polygon { points } => points_safe(points, 20),
                     Profile::Circle { radius } => positive_safe(*radius),
                     Profile::Plate { outer, holes } => points_safe(outer, 20) && holes.len() <= 10,
+                    Profile::SketchV1 { .. } => false,
                 }
         }
         FeatureKind::Hole {
