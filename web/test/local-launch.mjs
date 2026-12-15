@@ -219,6 +219,23 @@ try {
   const otherPlane=structuredClone(desktopPart);
   otherPlane.features[0].profile.sketch.plane.normal=[0,-1,0];
   assert.match((await send({id:'document.open'},JSON.stringify(otherPlane))).error,/ограниченные/);
+  const opaque={vendor:{revision:1,annotations:['keep',null]}};
+  for(const [input,nested] of [[desktopPart,false],[exchangeDoc,true]]){
+    const unknown=structuredClone(input);
+    const part=nested?unknown.components[0].body.part:unknown;
+    part.features[0].opaque_vendor_metadata=opaque;
+    const source=JSON.stringify(unknown);
+    const refused=await send({id:'document.open'},source);
+    assert.match(refused.error,/без потерь/);
+    assert.equal(refused.document,undefined);
+    assert.match((await send({id:'solid.extrude',profile,height},source,desktopFeature.id)).error,/без потерь/);
+  }
+  const opaqueBare={...desktopPart,opaque_vendor_metadata:opaque};
+  await page.locator('input[type=file]').setInputFiles({
+    name:'opaque-part.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(opaqueBare)),
+  });
+  await page.getByText('Проект содержит данные, которые веб-редактор не может сохранить без потерь.').waitFor();
+  assert.equal(JSON.parse((await download('Сохранить JSON')).toString()).components[0].body.part.features[0].profile.sketch.holes[0].curves[0].radius,'hole_radius','failed import leaves previous project unchanged');
   assert.ok(!page.url().includes(token));
   assert.equal(await page.locator('meta[name=qubite-local]').count(),0);
   assert.deepEqual(failures,[]);assert.deepEqual(outside,[]);assert.deepEqual(consoleErrors,[]);

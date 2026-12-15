@@ -448,6 +448,51 @@ fn describe(doc: &Document) -> Result<Value> {
     }))
 }
 
+/// Container wrapping and canonical serialization may add defaults, but must
+/// not discard incoming fields or replace values with a normalized subset.
+fn retains_input(input: &Value, canonical: &Value) -> bool {
+    match (input, canonical) {
+        (Value::Object(a), Value::Object(b)) => a
+            .iter()
+            .all(|(key, value)| b.get(key).is_some_and(|other| retains_input(value, other))),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(left, right)| retains_input(left, right))
+        }
+        (Value::Number(a), Value::Number(b)) => {
+            a == b
+                || (a.is_f64() != b.is_f64()
+                    && a.as_f64() == b.as_f64()
+                    && a.as_f64()
+                        .is_some_and(|number| number.abs() <= 9_007_199_254_740_991.))
+        }
+        _ => input == canonical,
+    }
+}
+
+fn open_document(input: &str) -> Result<Document> {
+    let doc = Document::from_json(input).map_err(|_| "Проект CAD не читается.")?;
+    checked_part(&doc)?;
+    let value: Value = serde_json::from_str(input).map_err(|_| "Проект CAD не читается.")?;
+    let canonical: Value = serde_json::from_str(&doc.to_json().map_err(|err| err.to_string())?)
+        .map_err(|_| "Не удалось проверить сохранение проекта CAD.")?;
+    // A standalone Part is wrapped, not transformed into a different format
+    // of Part. Compare against the serialized root Part in the new container.
+    let output = if value.get("format").is_some() {
+        Some(&canonical)
+    } else {
+        canonical.pointer("/components/0/body/part")
+    };
+    if !output.is_some_and(|output| retains_input(&value, output)) {
+        return Err(
+            "Проект содержит данные, которые веб-редактор не может сохранить без потерь.".into(),
+        );
+    }
+    Ok(doc)
+}
+
 fn handle(request: Request) -> Result<Value> {
     if request.version != 1 {
         return Err("Неподдерживаемая версия транспорта CAD.".into());
@@ -456,12 +501,7 @@ fn handle(request: Request) -> Result<Value> {
         let id = CommandId::SolidExtrude;
         return Ok(json!({"version":1,"commands":[id.definition()]}));
     }
-    let doc = request
-        .document
-        .as_deref()
-        .map(Document::from_json)
-        .transpose()
-        .map_err(|_| "Проект CAD не читается.")?;
+    let doc = request.document.as_deref().map(open_document).transpose()?;
     let result = match request.action {
         Action::Describe => unreachable!(),
         Action::Open => doc.ok_or("Выберите файл проекта CAD.")?,
