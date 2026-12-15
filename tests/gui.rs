@@ -2123,3 +2123,252 @@ fn app_profile_wizard_lists_profiles_and_writes_slicer_json() {
         .expect_err("неизвестный профиль — ошибка");
     assert!(err.contains("не найден"), "{err}");
 }
+
+// ==================== плита: несколько деталей на столе ====================
+
+fn example_part(name: &str) -> PathBuf {
+    PathBuf::from("examples/parts").join(format!("{name}.json"))
+}
+
+const BIG_PLATE_JSON: &str = r#"{
+    "schema_version": 1,
+    "name": "big",
+    "units": "mm",
+    "features": [
+        { "type": "box", "mode": "add", "size": [200, 200, 10], "at": [0, 0, 0] }
+    ]
+}"#;
+
+const HUGE_PLATE_JSON: &str = r#"{
+    "schema_version": 1,
+    "name": "huge",
+    "units": "mm",
+    "features": [
+        { "type": "box", "mode": "add", "size": [300, 300, 10], "at": [0, 0, 0] }
+    ]
+}"#;
+
+#[test]
+fn app_plate_add_cube_reports_name_and_size() {
+    let mut app = QcApp::new(None);
+    app.plate_set_bed((250.0, 210.0));
+    assert_eq!(app.plate_len(), 0);
+    assert!(app.plate_items().is_empty());
+    assert!(app.plate_bounds().is_none());
+    assert!(app.plate_mesh().is_none());
+
+    app.plate_add(&example_part("cube"))
+        .expect("cube.json добавляется на плиту");
+
+    assert_eq!(app.plate_len(), 1);
+    let item = &app.plate_items()[0];
+    assert_eq!(item.name, "cube");
+    assert!((item.size[0] - 20.0).abs() < 1e-6, "size={:?}", item.size);
+    assert!((item.size[1] - 20.0).abs() < 1e-6, "size={:?}", item.size);
+    assert!((item.size[2] - 20.0).abs() < 1e-6, "size={:?}", item.size);
+    assert!(
+        item.volume > 7999.0 && item.volume < 8001.0,
+        "{}",
+        item.volume
+    );
+    assert!(item.placement.is_some(), "автораскладка ставит деталь");
+    let bounds = app.plate_bounds().expect("габарит плиты");
+    assert!(bounds.1[0] <= 250.0 + 1e-6);
+    assert!(bounds.1[1] <= 210.0 + 1e-6);
+}
+
+#[test]
+fn app_plate_add_two_and_auto_layout_within_bed() {
+    let mut app = QcApp::new(None);
+    app.plate_set_bed((250.0, 210.0));
+    app.plate_add(&example_part("cube")).expect("cube");
+    app.plate_add(&example_part("plate_hole"))
+        .expect("plate_hole");
+    assert_eq!(app.plate_len(), 2);
+    // Имена уникальны; детали разные.
+    let names: Vec<&str> = app
+        .plate_items()
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["cube", "plate_hole"]);
+
+    app.plate_auto_layout().expect("раскладка помещается");
+    for item in app.plate_items() {
+        let placement = item.placement.expect("позиция после раскладки");
+        let (width, depth) = item.placed_size();
+        assert!(placement.x >= 0.0 && placement.y >= 0.0, "{placement:?}");
+        assert!(
+            placement.x + width <= 250.0 + 1e-6,
+            "{} выходит за стол по X",
+            item.name
+        );
+        assert!(
+            placement.y + depth <= 210.0 + 1e-6,
+            "{} выходит за стол по Y",
+            item.name
+        );
+    }
+    let bounds = app.plate_bounds().expect("габарит плиты");
+    assert!(bounds.0[0] >= 0.0 && bounds.0[1] >= 0.0);
+    assert!(bounds.1[0] <= 250.0 + 1e-6);
+    assert!(bounds.1[1] <= 210.0 + 1e-6);
+    assert!(app.plate_message().is_some());
+}
+
+#[test]
+fn app_plate_combines_mesh_and_duplicate_names_get_suffix() {
+    let mut app = QcApp::new(None);
+    app.plate_set_bed((250.0, 210.0));
+    app.plate_add(&example_part("cube")).expect("cube");
+    app.plate_add(&example_part("cube"))
+        .expect("cube второй раз");
+    let names: Vec<&str> = app
+        .plate_items()
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["cube", "cube_2"]);
+
+    let expected_triangles: usize = app
+        .plate_items()
+        .iter()
+        .map(|item| item.mesh.triangle_count())
+        .sum();
+    let expected_vertices: usize = app
+        .plate_items()
+        .iter()
+        .map(|item| item.mesh.vertex_count())
+        .sum();
+    let mesh = app.plate_mesh().expect("сводная сетка плиты");
+    assert_eq!(mesh.triangle_count(), expected_triangles);
+    assert_eq!(mesh.vertex_count(), expected_vertices);
+    // Сводная сетка плиты — то, что показывается во вьюпорте.
+    assert_eq!(
+        app.displayed_mesh().map(|mesh| mesh.triangle_count()),
+        Some(expected_triangles)
+    );
+    // Две детали не накладываются друг на друга.
+    let first = app.plate_items()[0].placement.expect("p0");
+    let second = app.plate_items()[1].placement.expect("p1");
+    assert!(
+        first.x != second.x || first.y != second.y,
+        "детали не должны стоять в одной точке: {first:?} {second:?}"
+    );
+}
+
+#[test]
+fn app_plate_export_3mf_writes_zip_with_two_objects() {
+    let dir = scratch_dir("plate-export");
+    let out = dir.join("plate.3mf");
+    let mut app = QcApp::new(None);
+    app.plate_set_bed((250.0, 210.0));
+    app.plate_add(&example_part("cube")).expect("cube");
+    app.plate_add(&example_part("plate_hole"))
+        .expect("plate_hole");
+    app.plate_auto_layout().expect("раскладка");
+
+    let stats = app.plate_export_3mf(&out).expect("3MF плиты записан");
+    assert!(stats.written);
+    assert!(stats.fits_bed);
+    assert_eq!(stats.objects, 2);
+    assert_eq!(stats.placements.len(), 2);
+    assert!(stats.bytes > 0);
+    assert!(stats.triangles > 0);
+
+    let bytes = std::fs::read(&out).expect("чтение 3MF");
+    assert_eq!(bytes.len() as u64, stats.bytes);
+    assert!(bytes.len() > 4);
+    assert_eq!(&bytes[..2], b"PK", "3MF — это ZIP-архив");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("3D/3dmodel.model"), "нет модели в архиве");
+    assert!(text.contains("name=\"cube\""), "нет объекта cube");
+    assert!(
+        text.contains("name=\"plate_hole\""),
+        "нет объекта plate_hole"
+    );
+    assert!(text.contains("<item objectid=\"1\"/>"));
+    assert!(text.contains("<item objectid=\"2\"/>"));
+}
+
+#[test]
+fn app_plate_remove_and_clear() {
+    let mut app = QcApp::new(None);
+    app.plate_set_bed((250.0, 210.0));
+    app.plate_add(&example_part("cube")).expect("cube");
+    app.plate_add(&example_part("plate_hole"))
+        .expect("plate_hole");
+    assert_eq!(app.plate_len(), 2);
+
+    app.plate_remove(0).expect("убрать первую деталь");
+    assert_eq!(app.plate_len(), 1);
+    assert_eq!(app.plate_items()[0].name, "plate_hole");
+    assert!(app.plate_items()[0].placement.is_some());
+    assert!(app.plate_mesh().is_some());
+    assert!(app.plate_remove(5).is_err(), "нет такого индекса");
+
+    app.plate_remove(0).expect("убрать последнюю");
+    assert_eq!(app.plate_len(), 0);
+    assert!(app.plate_bounds().is_none());
+    assert!(app.plate_mesh().is_none());
+    assert!(app.displayed_mesh().is_none());
+
+    app.plate_add(&example_part("cube")).expect("cube");
+    app.plate_clear();
+    assert_eq!(app.plate_len(), 0);
+    assert!(app.plate_bounds().is_none());
+    assert!(app.plate_mesh().is_none());
+}
+
+#[test]
+fn app_plate_overflow_returns_error() {
+    let dir = scratch_dir("plate-overflow");
+    let big_path = dir.join("big.json");
+    let huge_path = dir.join("huge.json");
+    std::fs::write(&big_path, BIG_PLATE_JSON).expect("записать big.json");
+    std::fs::write(&huge_path, HUGE_PLATE_JSON).expect("записать huge.json");
+
+    let mut app = QcApp::new(None);
+    app.plate_set_bed((250.0, 210.0));
+    app.plate_add(&big_path).expect("первая большая плита");
+    app.plate_add(&big_path).expect("вторая большая плита");
+    assert_eq!(app.plate_len(), 2);
+    let err = app
+        .plate_auto_layout()
+        .expect_err("две плиты 200×200 не влезают в 250×210");
+    assert!(err.contains("не помещаются"), "{err}");
+    assert!(err.contains("big"), "{err}");
+    let message = app.plate_message().expect("сообщение окна");
+    assert!(message.starts_with("Ошибка"), "{message}");
+
+    app.plate_clear();
+    app.plate_add(&huge_path)
+        .expect("огромная деталь добавляется");
+    let err = app
+        .plate_auto_layout()
+        .expect_err("300×300 больше стола 250×210");
+    assert!(err.contains("«huge»"), "{err}");
+    assert!(
+        err.contains("больше стола") || err.contains("не помещаются"),
+        "{err}"
+    );
+}
+
+#[test]
+fn app_plate_missing_file_and_empty_export_are_errors() {
+    let dir = scratch_dir("plate-errors");
+    let mut app = QcApp::new(None);
+    let missing = dir.join("no_such_part.json");
+    let err = app.plate_add(&missing).expect_err("нет файла");
+    assert!(!err.is_empty());
+    assert_eq!(app.plate_len(), 0);
+
+    let out = dir.join("empty.3mf");
+    let err = app
+        .plate_export_3mf(&out)
+        .expect_err("пустую плиту экспортировать нельзя");
+    assert!(err.contains("пуста"), "{err}");
+    assert!(!out.exists(), "файл не должен создаваться");
+    let message = app.plate_message().expect("сообщение об ошибке");
+    assert!(message.starts_with("Ошибка"), "{message}");
+}

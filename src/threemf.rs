@@ -512,6 +512,241 @@ pub fn export_3mf_meshes(
     })
 }
 
+/// Экспортирует несколько разных деталей в один 3MF по готовой раскладке.
+///
+/// В отличие от [`export_3mf_meshes`] раскладка не пересчитывается: `offsets`
+/// (параллельно `items`) задают левый нижний угол габарита на столе и флаг
+/// поворота на 90° вокруг Z (обычно это результат [`crate::pack::pack_plate`]).
+/// Проверка стола `bed = [X, Y, Z]` идёт по этим позициям; если деталь не
+/// влезает, файл не пишется и возвращается `fits_bed = false`.
+///
+/// # Errors
+/// см. [`export_3mf_meshes`]; дополнительно [`CadError::InvalidParameter`] при
+/// несовпадении длин `items`/`offsets` или неконечных координатах позиций.
+pub fn export_3mf_meshes_placed(
+    items: &[(&str, &Solid)],
+    offsets: &[crate::pack::Placement],
+    path: &Path,
+    tolerance: f64,
+    place_on_bed: bool,
+    bed: Option<[f64; 3]>,
+) -> Result<PlateStats, CadError> {
+    if items.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "plate: нужна хотя бы одна деталь".to_string(),
+        ));
+    }
+    if items.len() != offsets.len() {
+        return Err(CadError::InvalidParameter(format!(
+            "plate: число деталей {} не совпадает с числом позиций {}",
+            items.len(),
+            offsets.len()
+        )));
+    }
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(CadError::InvalidParameter(format!(
+            "tessellation tolerance must be a positive finite number, got {tolerance}"
+        )));
+    }
+    if let Some(bed) = bed {
+        for (axis, value) in ["x", "y", "z"].iter().zip(bed.iter()) {
+            if !value.is_finite() || *value <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "bed.{axis}: размер стола должен быть положительным конечным числом, получено {value}"
+                )));
+            }
+        }
+    }
+    for p in offsets {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return Err(CadError::InvalidParameter(format!(
+                "plate: позиция детали должна быть конечной, получено ({}, {})",
+                p.x, p.y
+            )));
+        }
+    }
+
+    struct Mesh {
+        name: String,
+        positions: Vec<[f64; 3]>,
+        indices: Vec<u32>,
+        min: [f64; 3],
+        size: [f64; 3],
+        volume: f64,
+    }
+    let mut meshes = Vec::with_capacity(items.len());
+    for (name, solid) in items {
+        let mesh = tessellate_mesh(solid, tolerance)?;
+        if mesh.triangle_count() == 0 {
+            return Err(CadError::BooleanFailed);
+        }
+        let signed = signed_mesh_volume(&mesh.positions, &mesh.indices);
+        let (positions, indices) = if signed < 0.0 {
+            flip_winding(&mesh.positions, &mesh.indices)
+        } else {
+            (mesh.positions, mesh.indices)
+        };
+        let (min, size) = mesh_bounds(&positions);
+        meshes.push(Mesh {
+            name: (*name).to_string(),
+            positions,
+            indices,
+            min,
+            size,
+            volume: solid.volume(),
+        });
+    }
+
+    let (bed_x, bed_y, bed_z) = match bed {
+        Some(bed) => (bed[0], bed[1], bed[2]),
+        None => (f64::INFINITY, f64::INFINITY, f64::INFINITY),
+    };
+
+    let mut bbox_min = [f64::INFINITY; 3];
+    let mut bbox_max = [f64::NEG_INFINITY; 3];
+    let mut placements = Vec::with_capacity(meshes.len());
+    let mut total_volume = 0.0;
+    let mut triangles = 0usize;
+    let mut vertices = 0usize;
+    let mut fits_bed = true;
+    for (mesh, offset) in meshes.iter().zip(offsets) {
+        let (placed_w, placed_d) = if offset.rotated {
+            (mesh.size[1], mesh.size[0])
+        } else {
+            (mesh.size[0], mesh.size[1])
+        };
+        let z_shift = if place_on_bed { -mesh.min[2] } else { 0.0 };
+        let z0 = mesh.min[2] + z_shift;
+        let z1 = z0 + mesh.size[2];
+        if offset.x < -1e-6
+            || offset.y < -1e-6
+            || offset.x + placed_w > bed_x + 1e-6
+            || offset.y + placed_d > bed_y + 1e-6
+            || z0 < -1e-6
+            || z1 > bed_z + 1e-6
+        {
+            fits_bed = false;
+        }
+        bbox_min[0] = bbox_min[0].min(offset.x);
+        bbox_min[1] = bbox_min[1].min(offset.y);
+        bbox_min[2] = bbox_min[2].min(z0);
+        bbox_max[0] = bbox_max[0].max(offset.x + placed_w);
+        bbox_max[1] = bbox_max[1].max(offset.y + placed_d);
+        bbox_max[2] = bbox_max[2].max(z1);
+        total_volume += mesh.volume;
+        triangles += mesh.indices.len() / 3;
+        vertices += mesh.positions.len();
+        placements.push(PlatePlacement {
+            name: mesh.name.clone(),
+            x: offset.x,
+            y: offset.y,
+            z_shift,
+            size: [placed_w, placed_d, mesh.size[2]],
+            volume_mm3: mesh.volume,
+        });
+    }
+
+    let objects = meshes.len();
+    if !fits_bed {
+        return Ok(PlateStats {
+            objects,
+            triangles,
+            vertices,
+            bytes: 0,
+            fits_bed: false,
+            written: false,
+            bbox_min,
+            bbox_max,
+            volume_mm3: total_volume,
+            placements,
+        });
+    }
+
+    let mut xml = String::with_capacity(256 + vertices * 56 + triangles * 32);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<model unit=\"millimeter\" xml:lang=\"en-US\" ");
+    xml.push_str("xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
+    xml.push_str("  <metadata name=\"Application\">Qubite CAD</metadata>\n");
+    xml.push_str("  <resources>\n");
+    for (slot, (mesh, offset)) in meshes.iter().zip(offsets).enumerate() {
+        let z_shift = if place_on_bed { -mesh.min[2] } else { 0.0 };
+        // Поворот на 90° вокруг Z: (x, y) → (-y, x). Сдвиг ставит левый
+        // нижний угол повёрнутого габарита в (offset.x, offset.y).
+        let (tx, ty) = if offset.rotated {
+            (
+                offset.x + mesh.min[1] + mesh.size[1],
+                offset.y - mesh.min[0],
+            )
+        } else {
+            (offset.x - mesh.min[0], offset.y - mesh.min[1])
+        };
+        xml.push_str(&format!(
+            "    <object id=\"{}\" type=\"model\" name=\"{}\">\n",
+            slot + 1,
+            xml_escape(&mesh.name)
+        ));
+        xml.push_str("      <mesh>\n        <vertices>\n");
+        for v in &mesh.positions {
+            let (x, y) = if offset.rotated {
+                (-v[1] + tx, v[0] + ty)
+            } else {
+                (v[0] + tx, v[1] + ty)
+            };
+            xml.push_str(&format!(
+                "          <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n",
+                fmt_num(x),
+                fmt_num(y),
+                fmt_num(v[2] + z_shift)
+            ));
+        }
+        xml.push_str("        </vertices>\n        <triangles>\n");
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            xml.push_str(&format!(
+                "          <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
+                triangle[0], triangle[1], triangle[2]
+            ));
+        }
+        xml.push_str("        </triangles>\n      </mesh>\n    </object>\n");
+    }
+    xml.push_str("  </resources>\n  <build>\n");
+    for slot in 1..=objects {
+        xml.push_str(&format!("    <item objectid=\"{slot}\"/>\n"));
+    }
+    xml.push_str("  </build>\n</model>\n");
+
+    let entries: [(&str, &[u8]); 3] = [
+        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+        ("_rels/.rels", RELS_XML.as_bytes()),
+        ("3D/3dmodel.model", xml.as_bytes()),
+    ];
+    let archive = build_zip(&entries);
+
+    ensure_parent_dir(path)?;
+    atomic::write_bytes(path, &archive).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let bytes = fs::metadata(path)
+        .map(|meta| meta.len())
+        .map_err(|source| CadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    Ok(PlateStats {
+        objects,
+        triangles,
+        vertices,
+        bytes,
+        fits_bed: true,
+        written: true,
+        bbox_min,
+        bbox_max,
+        volume_mm3: total_volume,
+        placements,
+    })
+}
+
 const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>

@@ -29,6 +29,7 @@ pub mod history;
 pub mod io;
 pub mod kernel;
 pub mod materials;
+pub mod pack;
 pub mod part;
 pub mod preflight;
 pub mod shell;

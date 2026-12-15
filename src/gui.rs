@@ -37,6 +37,7 @@ use crate::error::CadError;
 use crate::expr::{self, ParamValue};
 use crate::history::{self, HistoryCommand};
 use crate::io;
+use crate::pack::{PackItem, Placement, pack_plate};
 use crate::part::{
     Circle2, EdgeSelector, EvalReport, Feature, FeatureKind, FeatureStatus, Mode, Part, Profile,
     validate_kind,
@@ -66,6 +67,11 @@ const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Допуск тесселяции по умолчанию, мм (нижняя граница для мелких деталей).
 const DEFAULT_TESSELLATION: f64 = 0.02;
+
+/// Зазор между деталями на плите (GUI) по умолчанию, мм.
+pub const DEFAULT_PLATE_GAP: f64 = 3.0;
+/// Стол плиты по умолчанию `(X, Y)`, мм — если в `slicer.json` нет поля `bed`.
+pub const DEFAULT_PLATE_BED: (f64, f64) = (250.0, 210.0);
 
 /// Предел глубины стека отмены (число снимков).
 pub const UNDO_LIMIT: usize = 64;
@@ -2050,6 +2056,8 @@ enum Dialog {
     HoleWizard,
     ImportStep,
     Params,
+    /// Окно «Плита»: несколько деталей на столе, автораскладка, экспорт 3MF.
+    Plate,
 }
 
 /// Отложенное действие окна «Параметры».
@@ -2099,6 +2107,8 @@ enum PanelAction {
     CreateHole,
     /// Открыть окно «Параметры».
     ParamsDialog,
+    /// Открыть окно «Плита» (несколько деталей на столе).
+    PlateDialog,
     /// Открыть диалог импорта STEP.
     ImportStepDialog,
     /// Импортировать STEP из указанного пути.
@@ -2791,6 +2801,39 @@ struct PendingRestore {
     modified: SystemTime,
 }
 
+/// Одна деталь на плите (GUI): тело, сетка и позиция на столе.
+pub struct PlateItem {
+    /// Путь к исходному `part.json`.
+    pub path: PathBuf,
+    /// Уникальное имя на плите (дубликаты получают суффикс `_2`, `_3`, …).
+    pub name: String,
+    /// Построенное тело детали.
+    pub solid: Solid,
+    /// Сетка для вьюпорта (тесселяция детали).
+    pub mesh: MeshData,
+    /// Габариты готовой детали `[X, Y, Z]`, мм.
+    pub size: [f64; 3],
+    /// Объём тела, мм³.
+    pub volume: f64,
+    /// Позиция на столе после автораскладки (`None` — ещё не разложена).
+    pub placement: Option<Placement>,
+}
+
+impl PlateItem {
+    /// Габарит детали с учётом поворота: `(ширина по X, глубина по Y)`, мм.
+    pub fn placed_size(&self) -> (f64, f64) {
+        match self.placement {
+            Some(p) if p.rotated => (self.size[1], self.size[0]),
+            _ => (self.size[0], self.size[1]),
+        }
+    }
+}
+
+/// Состояние плиты: детали на столе.
+struct PlateState {
+    items: Vec<PlateItem>,
+}
+
 /// Приложение eframe: 3D-вьюпорт + боковая панель детали.
 pub struct QcApp {
     part: Option<Part>,
@@ -2909,6 +2952,20 @@ pub struct QcApp {
     recent: RecentFiles,
     /// Последний установленный заголовок окна.
     last_title: String,
+    /// Плита: несколько деталей на столе (`None` — плита не используется).
+    plate: Option<PlateState>,
+    /// Размер стола плиты `(X, Y)`, мм.
+    plate_bed: (f64, f64),
+    /// Зазор между деталями на плите, мм.
+    plate_gap: f64,
+    /// Путь к детали для добавления в плиту (поле в окне «Плита»).
+    plate_path_input: String,
+    /// Путь экспорта 3MF для плиты.
+    plate_export_path: String,
+    /// Строка статуса/ошибки окна «Плита».
+    plate_message: Option<String>,
+    /// Сводная сетка плиты (все детали со смещениями) для вьюпорта.
+    plate_mesh: Option<MeshData>,
 }
 
 impl QcApp {
@@ -2989,6 +3046,13 @@ impl QcApp {
             close_sent: false,
             recent: RecentFiles::open_default(),
             last_title: String::new(),
+            plate: None,
+            plate_bed: plate_default_bed(),
+            plate_gap: DEFAULT_PLATE_GAP,
+            plate_path_input: "examples/parts/cube.json".to_string(),
+            plate_export_path: "plate.3mf".to_string(),
+            plate_message: None,
+            plate_mesh: None,
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
@@ -4275,8 +4339,8 @@ impl QcApp {
 
     /// Вписывает деталь в кадр (то же, что клавиша F).
     pub fn reset_camera(&mut self) {
-        if let Some(stats) = self.stats {
-            self.camera.fit(stats.bbox);
+        if let Some(bbox) = self.active_camera_bbox() {
+            self.camera.fit(bbox);
             self.dirty = true;
             self.status = Status::Ok("Камера вписана в деталь".to_string());
         }
@@ -4303,8 +4367,8 @@ impl QcApp {
             target[1] + direction[1] * distance,
             target[2] + direction[2] * distance,
         ];
-        if let Some(stats) = self.stats {
-            self.camera.fit(stats.bbox);
+        if let Some(bbox) = self.active_camera_bbox() {
+            self.camera.fit(bbox);
         }
         self.dirty = true;
         self.status = Status::Ok(format!("Вид: {}", view.label()));
@@ -4895,6 +4959,322 @@ impl QcApp {
         )
     }
 
+    // ---- плита: несколько деталей на столе ----
+
+    /// Число деталей на плите.
+    pub fn plate_len(&self) -> usize {
+        self.plate.as_ref().map_or(0, |plate| plate.items.len())
+    }
+
+    /// Детали плиты (пустой срез, если плита не используется).
+    pub fn plate_items(&self) -> &[PlateItem] {
+        self.plate
+            .as_ref()
+            .map_or(&[], |plate| plate.items.as_slice())
+    }
+
+    /// Размер стола плиты `(X, Y)`, мм.
+    pub fn plate_bed(&self) -> (f64, f64) {
+        self.plate_bed
+    }
+
+    /// Задаёт размер стола плиты `(X, Y)`, мм.
+    pub fn plate_set_bed(&mut self, bed: (f64, f64)) {
+        if bed.0.is_finite() && bed.1.is_finite() && bed.0 > 0.0 && bed.1 > 0.0 {
+            self.plate_bed = bed;
+        }
+    }
+
+    /// Зазор между деталями на плите, мм.
+    pub fn plate_gap(&self) -> f64 {
+        self.plate_gap
+    }
+
+    /// Задаёт зазор между деталями на плите, мм.
+    pub fn plate_set_gap(&mut self, gap: f64) {
+        if gap.is_finite() && gap >= 0.0 {
+            self.plate_gap = gap;
+        }
+    }
+
+    /// Строка статуса/ошибки окна «Плита» после последнего действия.
+    pub fn plate_message(&self) -> Option<&str> {
+        self.plate_message.as_deref()
+    }
+
+    /// Сводная сетка плиты для вьюпорта (если есть детали).
+    pub fn plate_mesh(&self) -> Option<&MeshData> {
+        self.plate_mesh.as_ref()
+    }
+
+    /// Габарит плиты в координатах стола: `(min, max)` по X/Y/Z, мм.
+    pub fn plate_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+        let plate = self.plate.as_ref()?;
+        if plate.items.is_empty() {
+            return None;
+        }
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for item in &plate.items {
+            let placement = item.placement.unwrap_or(Placement::new(0.0, 0.0, false));
+            let (width, depth) = item.placed_size();
+            min[0] = min[0].min(placement.x);
+            min[1] = min[1].min(placement.y);
+            min[2] = min[2].min(0.0);
+            max[0] = max[0].max(placement.x + width);
+            max[1] = max[1].max(placement.y + depth);
+            max[2] = max[2].max(item.size[2]);
+        }
+        Some((min, max))
+    }
+
+    /// Добавляет деталь из `part.json` на плиту.
+    ///
+    /// # Errors
+    /// Ошибка чтения/построения детали или тесселяции (текст для окна «Плита»).
+    pub fn plate_add(&mut self, path: &Path) -> Result<(), String> {
+        let part = Part::from_file(path).map_err(|err| err.to_string())?;
+        let solid = part.evaluate().map_err(|err| err.to_string())?;
+        let [min, max] = solid.bounding_box();
+        let size = [max.x - min.x, max.y - min.y, max.z - min.z];
+        let stats = ModelStats::from_solid(&solid);
+        let mesh = MeshData::from_solid(&solid, stats.tolerance).map_err(|err| err.to_string())?;
+        let volume = solid.volume();
+        let base_name = if part.name.trim().is_empty() {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("part")
+                .to_string()
+        } else {
+            part.name.clone()
+        };
+        let plate = self.plate.get_or_insert(PlateState { items: Vec::new() });
+        let mut name = base_name.clone();
+        let mut suffix = 2;
+        while plate.items.iter().any(|item| item.name == name) {
+            name = format!("{base_name}_{suffix}");
+            suffix += 1;
+        }
+        plate.items.push(PlateItem {
+            path: path.to_path_buf(),
+            name: name.clone(),
+            solid,
+            mesh,
+            size,
+            volume,
+            placement: None,
+        });
+        self.plate_message = Some(format!(
+            "Добавлено: {name} ({:.1}×{:.1}×{:.1} мм)",
+            size[0], size[1], size[2]
+        ));
+        match self.layout_plate() {
+            Ok(()) => self.refresh_plate_mesh(),
+            Err(err) => {
+                self.plate_message = Some(format!("Ошибка: {err}"));
+                self.refresh_plate_mesh();
+            }
+        }
+        Ok(())
+    }
+
+    /// Убирает деталь с плиты по индексу (0-based).
+    ///
+    /// # Errors
+    /// Плита пуста или индекса нет.
+    pub fn plate_remove(&mut self, index: usize) -> Result<(), String> {
+        let Some(plate) = self.plate.as_mut() else {
+            return Err("плита пуста".to_string());
+        };
+        if index >= plate.items.len() {
+            return Err(format!("нет детали с номером {}", index + 1));
+        }
+        let removed = plate.items.remove(index);
+        if plate.items.is_empty() {
+            self.plate = None;
+            self.plate_mesh = None;
+            self.plate_message = Some(format!("Убрано: {}; плита пуста", removed.name));
+            self.dirty = true;
+            if let Some(stats) = self.stats {
+                self.camera.fit(stats.bbox);
+            }
+            return Ok(());
+        }
+        self.plate_message = Some(format!(
+            "Убрано: {}; осталось {}",
+            removed.name,
+            self.plate_len()
+        ));
+        match self.layout_plate() {
+            Ok(()) => self.refresh_plate_mesh(),
+            Err(err) => {
+                self.plate_message = Some(format!("Ошибка: {err}"));
+                self.refresh_plate_mesh();
+            }
+        }
+        Ok(())
+    }
+
+    /// Очищает плиту (вьюпорт возвращается к текущей детали).
+    pub fn plate_clear(&mut self) {
+        self.plate = None;
+        self.plate_mesh = None;
+        self.plate_message = Some("Плита очищена".to_string());
+        self.dirty = true;
+        if let Some(stats) = self.stats {
+            self.camera.fit(stats.bbox);
+        }
+    }
+
+    /// Раскладывает детали плиты полками ([`pack_plate`]) на столе `plate_bed`
+    /// с зазором `plate_gap`.
+    fn layout_plate(&mut self) -> Result<(), String> {
+        let Some(plate) = self.plate.as_ref() else {
+            return Ok(());
+        };
+        let items: Vec<PackItem> = plate
+            .items
+            .iter()
+            .map(|item| PackItem::new(item.name.clone(), item.size[0], item.size[1], item.size[2]))
+            .collect();
+        let placements = pack_plate(&items, self.plate_bed, self.plate_gap)?;
+        if let Some(plate) = self.plate.as_mut() {
+            for (item, placement) in plate.items.iter_mut().zip(placements) {
+                item.placement = Some(placement);
+            }
+        }
+        Ok(())
+    }
+
+    /// Габарит для вписывания камеры: плита (если активна) или текущая деталь.
+    fn active_camera_bbox(&self) -> Option<([f32; 3], [f32; 3])> {
+        if self.plate_mesh.is_some()
+            && let Some((min, max)) = self.plate_bounds()
+        {
+            return Some((
+                [min[0] as f32, min[1] as f32, min[2] as f32],
+                [max[0] as f32, max[1] as f32, max[2] as f32],
+            ));
+        }
+        self.stats.map(|stats| stats.bbox)
+    }
+
+    /// Пересобирает сводную сетку плиты и вписывает камеру в её габарит.
+    fn refresh_plate_mesh(&mut self) {
+        self.plate_mesh = self
+            .plate
+            .as_ref()
+            .and_then(|plate| combined_plate_mesh(&plate.items));
+        if let Some((min, max)) = self.plate_bounds() {
+            self.camera.fit((
+                [min[0] as f32, min[1] as f32, min[2] as f32],
+                [max[0] as f32, max[1] as f32, max[2] as f32],
+            ));
+        }
+        self.dirty = true;
+    }
+
+    /// Автоматически раскладывает детали плиты на столе.
+    ///
+    /// # Errors
+    /// [`pack_plate`] вернул ошибку (деталь больше стола или набор не влезает).
+    pub fn plate_auto_layout(&mut self) -> Result<(), String> {
+        let result = self.layout_plate();
+        self.refresh_plate_mesh();
+        match &result {
+            Ok(()) => {
+                self.plate_message = Some(format!(
+                    "Разложено: {} дет. на столе {:.0}×{:.0} мм, зазор {:.1} мм",
+                    self.plate_len(),
+                    self.plate_bed.0,
+                    self.plate_bed.1,
+                    self.plate_gap
+                ));
+            }
+            Err(err) => self.plate_message = Some(format!("Ошибка: {err}")),
+        }
+        result
+    }
+
+    /// Экспортирует плиту в 3MF по текущей раскладке (с проверкой стола).
+    ///
+    /// # Errors
+    /// Плита пуста, раскладка не влезает в стол или ошибка записи 3MF.
+    pub fn plate_export_3mf(&mut self, path: &Path) -> Result<crate::threemf::PlateStats, String> {
+        if self.plate_len() == 0 {
+            let message = "плита пуста — добавьте хотя бы одну деталь".to_string();
+            self.plate_message = Some(format!("Ошибка: {message}"));
+            return Err(message);
+        }
+        let needs_layout = self
+            .plate
+            .as_ref()
+            .is_some_and(|plate| plate.items.iter().any(|item| item.placement.is_none()));
+        if needs_layout {
+            if let Err(err) = self.layout_plate() {
+                self.plate_message = Some(format!("Ошибка: {err}"));
+                return Err(err);
+            }
+            self.refresh_plate_mesh();
+        }
+        let outcome = {
+            let Some(plate) = self.plate.as_ref() else {
+                let message = "плита пуста — добавьте хотя бы одну деталь".to_string();
+                self.plate_message = Some(format!("Ошибка: {message}"));
+                return Err(message);
+            };
+            let items: Vec<(&str, &Solid)> = plate
+                .items
+                .iter()
+                .map(|item| (item.name.as_str(), &item.solid))
+                .collect();
+            let offsets: Vec<Placement> = plate
+                .items
+                .iter()
+                .map(|item| item.placement.unwrap_or(Placement::new(0.0, 0.0, false)))
+                .collect();
+            let max_height = plate
+                .items
+                .iter()
+                .map(|item| item.size[2])
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
+            let bed = [self.plate_bed.0, self.plate_bed.1, max_height];
+            crate::threemf::export_3mf_meshes_placed(
+                &items,
+                &offsets,
+                path,
+                DEFAULT_TESSELLATION,
+                true,
+                Some(bed),
+            )
+        };
+        match outcome {
+            Ok(stats) if stats.written => {
+                self.plate_message = Some(format!(
+                    "3MF плиты записан: {} — {} байт, {} объектов",
+                    path.display(),
+                    stats.bytes,
+                    stats.objects
+                ));
+                Ok(stats)
+            }
+            Ok(_) => {
+                let message = format!(
+                    "плита не помещается в стол {:.0}×{:.0} мм",
+                    self.plate_bed.0, self.plate_bed.1
+                );
+                self.plate_message = Some(format!("Ошибка: {message}"));
+                Err(message)
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.plate_message = Some(format!("Ошибка: {message}"));
+                Err(message)
+            }
+        }
+    }
+
     // ---- доступы для тестов и внешнего кода ----
 
     /// Загруженная деталь, если есть.
@@ -4924,10 +5304,12 @@ impl QcApp {
         self.section_z
     }
 
-    /// Сетка, которая реально уходит в отрисовку: полная или обрезанная
+    /// Сетка, которая реально уходит в отрисовку: плита, полная или обрезанная
     /// разрезом по `Z`.
     pub fn displayed_mesh(&self) -> Option<&MeshData> {
-        if self.section_enabled {
+        if let Some(plate_mesh) = self.plate_mesh.as_ref() {
+            Some(plate_mesh)
+        } else if self.section_enabled {
             self.section_mesh.as_ref()
         } else {
             self.mesh.as_ref()
@@ -5303,7 +5685,7 @@ impl QcApp {
             && can_export
             && self.slice_rx.is_none()
             && !self.slice_output.trim().is_empty();
-        let can_view = self.stats.is_some();
+        let can_view = self.stats.is_some() || self.plate_mesh.is_some();
         let can_delete = self.editor.selected.is_some();
 
         egui::MenuBar::new().ui(ui, |ui| {
@@ -5509,6 +5891,12 @@ impl QcApp {
                     action = PanelAction::CheckPrint;
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("Плита… (несколько деталей на столе)").clicked()
+                {
+                    action = PanelAction::PlateDialog;
+                    ui.close();
+                }
             });
 
             ui.menu_button("Справка", |ui| {
@@ -5592,7 +5980,7 @@ impl QcApp {
             && can_export
             && self.slice_rx.is_none()
             && !self.slice_output.trim().is_empty();
-        let can_view = self.stats.is_some();
+        let can_view = self.stats.is_some() || self.plate_mesh.is_some();
 
         ui.horizontal(|ui| {
             if ui
@@ -5656,6 +6044,13 @@ impl QcApp {
                 .clicked()
             {
                 action = PanelAction::HoleWizardDialog;
+            }
+            if ui
+                .button("Плита…")
+                .on_hover_text("Несколько деталей на столе: автораскладка и экспорт 3MF")
+                .clicked()
+            {
+                action = PanelAction::PlateDialog;
             }
             ui.separator();
             let undo_hover = self
@@ -5804,6 +6199,16 @@ impl QcApp {
                 .clicked()
             {
                 action = PanelAction::OpenDialog;
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    [240.0, 34.0],
+                    egui::Button::new("Плита… (несколько деталей)"),
+                )
+                .clicked()
+            {
+                action = PanelAction::PlateDialog;
             }
             ui.add_space(16.0);
             ui.separator();
@@ -6210,6 +6615,197 @@ impl QcApp {
                             self.reload_parameters_editor();
                         }
                         Err(err) => self.params_editor.error = Some(err.to_string()),
+                    }
+                }
+            }
+            Dialog::Plate => {
+                let mut add_requested = false;
+                let mut layout_requested = false;
+                let mut clear_requested = false;
+                let mut export_requested = false;
+                let mut remove_index: Option<usize> = None;
+                let mut example_pick: Option<&'static str> = None;
+                egui::Window::new("Плита (несколько деталей на столе)")
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_width(560.0)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(540.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Стол, мм:");
+                            ui.label("X");
+                            ui.add(
+                                egui::DragValue::new(&mut self.plate_bed.0)
+                                    .speed(1.0)
+                                    .range(1.0..=2000.0),
+                            );
+                            ui.label("Y");
+                            ui.add(
+                                egui::DragValue::new(&mut self.plate_bed.1)
+                                    .speed(1.0)
+                                    .range(1.0..=2000.0),
+                            );
+                            ui.separator();
+                            ui.label("Зазор:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.plate_gap)
+                                    .speed(0.5)
+                                    .range(0.0..=100.0)
+                                    .suffix(" мм"),
+                            );
+                        });
+                        ui.separator();
+
+                        let rows: Vec<(String, [f64; 3], Option<Placement>)> = self
+                            .plate_items()
+                            .iter()
+                            .map(|item| (item.name.clone(), item.size, item.placement))
+                            .collect();
+                        if rows.is_empty() {
+                            ui.weak("Деталей нет. Добавьте part.json ниже.");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("qc-plate-list")
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for (index, (name, size, placement)) in rows.iter().enumerate()
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.strong(name);
+                                            ui.label(format!(
+                                                "{:.1}×{:.1}×{:.1} мм",
+                                                size[0], size[1], size[2]
+                                            ));
+                                            match placement {
+                                                Some(p) => {
+                                                    let rot = if p.rotated { " · 90°" } else { "" };
+                                                    ui.weak(format!(
+                                                        "x={:.1} y={:.1}{rot}",
+                                                        p.x, p.y
+                                                    ));
+                                                }
+                                                None => {
+                                                    ui.weak("не разложена");
+                                                }
+                                            }
+                                            if ui.small_button("Убрать").clicked() {
+                                                remove_index = Some(index);
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                        ui.separator();
+                        ui.label("Добавить деталь (part.json):");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.plate_path_input)
+                                    .desired_width(330.0)
+                                    .hint_text("examples/parts/cube.json"),
+                            );
+                            if ui.button("Добавить файл…").clicked() {
+                                add_requested = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Из примеров:");
+                            egui::ComboBox::from_id_salt("qc-plate-example")
+                                .selected_text("выбрать…")
+                                .show_ui(ui, |ui| {
+                                    for name in EXAMPLE_PARTS {
+                                        if ui.selectable_label(false, *name).clicked() {
+                                            example_pick = Some(name);
+                                        }
+                                    }
+                                });
+                            ui.weak("или впишите путь выше");
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !rows.is_empty(),
+                                    egui::Button::new("Разложить автоматически"),
+                                )
+                                .clicked()
+                            {
+                                layout_requested = true;
+                            }
+                            if ui
+                                .add_enabled(!rows.is_empty(), egui::Button::new("Очистить"))
+                                .clicked()
+                            {
+                                clear_requested = true;
+                            }
+                        });
+                        ui.separator();
+                        ui.label("Экспорт 3MF:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.plate_export_path)
+                                    .desired_width(330.0)
+                                    .hint_text("plate.3mf"),
+                            );
+                            if ui
+                                .add_enabled(!rows.is_empty(), egui::Button::new("Экспорт 3MF"))
+                                .clicked()
+                            {
+                                export_requested = true;
+                            }
+                        });
+                        ui.weak(
+                            "Нарезка плиты пока не поддерживается: экспортируйте 3MF и откройте его в OrcaSlicer.",
+                        );
+                        if let Some(message) = &self.plate_message {
+                            ui.separator();
+                            if message.starts_with("Ошибка") {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(230, 110, 100),
+                                    message,
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(90, 200, 120),
+                                    message,
+                                );
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                    });
+                if let Some(name) = example_pick {
+                    self.plate_path_input = example_path(name)
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| format!("examples/parts/{name}.json"));
+                }
+                if let Some(index) = remove_index
+                    && let Err(err) = self.plate_remove(index)
+                {
+                    self.plate_message = Some(format!("Ошибка: {err}"));
+                }
+                if add_requested {
+                    let raw = self.plate_path_input.trim().to_string();
+                    if raw.is_empty() {
+                        self.plate_message = Some("Ошибка: путь к детали пуст".to_string());
+                    } else if let Err(err) = self.plate_add(Path::new(&raw)) {
+                        self.plate_message = Some(format!("Ошибка: {err}"));
+                    }
+                }
+                if layout_requested {
+                    let _ = self.plate_auto_layout();
+                }
+                if clear_requested {
+                    self.plate_clear();
+                }
+                if export_requested {
+                    let raw = self.plate_export_path.trim().to_string();
+                    if raw.is_empty() {
+                        self.plate_message = Some("Ошибка: путь 3MF пуст".to_string());
+                    } else {
+                        let _ = self.plate_export_3mf(Path::new(&raw));
                     }
                 }
             }
@@ -6623,6 +7219,12 @@ impl QcApp {
             }
             PanelAction::ImportStepDialog => self.dialog = Dialog::ImportStep,
             PanelAction::ParamsDialog => self.open_parameters_dialog(),
+            PanelAction::PlateDialog => {
+                self.dialog = Dialog::Plate;
+                if let Some(path) = self.part_path.clone() {
+                    self.plate_path_input = path.display().to_string();
+                }
+            }
             PanelAction::ImportStep => {
                 let path = PathBuf::from(self.import_path.trim());
                 if path.as_os_str().is_empty() {
@@ -7270,11 +7872,22 @@ impl QcApp {
     }
 
     fn viewport_panel(&mut self, ui: &mut egui::Ui) -> PanelAction {
-        if self.part.is_none() {
+        if self.part.is_none() && self.plate_mesh.is_none() {
             return self.start_screen(ui);
         }
 
-        ui.horizontal(|ui| self.section_controls(ui));
+        if self.plate_mesh.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Плита: {} дет. на столе {:.0}×{:.0} мм",
+                    self.plate_len(),
+                    self.plate_bed.0,
+                    self.plate_bed.1
+                ));
+            });
+        } else {
+            ui.horizontal(|ui| self.section_controls(ui));
+        }
         ui.separator();
 
         let available = ui.available_size();
@@ -7316,7 +7929,7 @@ impl QcApp {
                     egui::CornerRadius::ZERO,
                     egui::Color32::from_rgb(16, 20, 28),
                 );
-                let message = if self.mesh.is_some() {
+                let message = if self.mesh.is_some() || self.plate_mesh.is_some() {
                     "Рендер вьюпорта недоступен: нет wgpu-адаптера (Vulkan/GL)"
                 } else {
                     "Загрузите деталь, чтобы увидеть 3D-вьюпорт"
@@ -7330,10 +7943,15 @@ impl QcApp {
                 );
             }
         }
+        let hint = if self.plate_mesh.is_some() {
+            "Плита: ЛКМ — орбита · колесо — зум · F — вписать"
+        } else {
+            "ЛКМ — орбита · колесо — зум · F — вписать деталь"
+        };
         ui.painter().text(
             rect.left_bottom() + egui::vec2(10.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
-            "ЛКМ — орбита · колесо — зум · F — вписать деталь",
+            hint,
             egui::FontId::proportional(12.0),
             egui::Color32::from_gray(150),
         );
@@ -7344,7 +7962,7 @@ impl QcApp {
     /// текстуру. Троттлит рендер по времени, чтобы software-растеризация не
     /// блокировала UI на каждом кадре egui.
     fn render_if_needed(&mut self, ctx: &egui::Context, rect: egui::Rect) {
-        if !self.dirty || self.mesh.is_none() {
+        if !self.dirty || (self.mesh.is_none() && self.plate_mesh.is_none()) {
             self.dirty = false;
             return;
         }
@@ -7371,7 +7989,9 @@ impl QcApp {
             }
         }
 
-        let mesh = if self.section_enabled {
+        let mesh = if let Some(plate_mesh) = self.plate_mesh.as_ref() {
+            Some(plate_mesh)
+        } else if self.section_enabled {
             self.section_mesh
                 .as_ref()
                 .filter(|mesh| !mesh.is_empty())
@@ -7773,6 +8393,91 @@ fn format_slice_outcome(
 /// (например, на headless-сервере без X11/Wayland).
 pub fn run(initial: Option<PathBuf>) -> eframe::Result<()> {
     QcApp::run(initial)
+}
+
+/// Стол плиты по умолчанию: `bed` из `slicer.json` (`"250x210x210"` → `(250, 210)`),
+/// иначе [`DEFAULT_PLATE_BED`].
+fn plate_default_bed() -> (f64, f64) {
+    if let Some(text) = slicer::load_config().bed.as_deref()
+        && let Some(bed) = parse_plate_bed_xy(text)
+    {
+        return bed;
+    }
+    DEFAULT_PLATE_BED
+}
+
+/// Разбирает `"XxYxZ"`/`"XxY"` в `(X, Y)`; нечисловое/неположительное — `None`.
+fn parse_plate_bed_xy(text: &str) -> Option<(f64, f64)> {
+    let mut parts = text.split(['x', 'X', '*']).map(str::trim);
+    let x: f64 = parts.next()?.parse().ok()?;
+    let y: f64 = parts.next()?.parse().ok()?;
+    if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
+        return None;
+    }
+    Some((x, y))
+}
+
+/// Собирает сводную сетку плиты: все детали со сдвигом `(x, y)` и поворотом
+/// на 90° вокруг Z. Нормали поворачиваются так же, как вершины.
+fn combined_plate_mesh(items: &[PlateItem]) -> Option<MeshData> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    for item in items {
+        let placement = item.placement.unwrap_or(Placement::new(0.0, 0.0, false));
+        let mesh = &item.mesh;
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            continue;
+        }
+        // Минимум габарита сетки после поворота (если он есть).
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        for p in &mesh.positions {
+            let (rx, ry) = if placement.rotated {
+                (-p[1], p[0])
+            } else {
+                (p[0], p[1])
+            };
+            min_x = min_x.min(rx);
+            min_y = min_y.min(ry);
+        }
+        let tx = placement.x as f32 - min_x;
+        let ty = placement.y as f32 - min_y;
+        let base = positions.len() as u32;
+        for p in &mesh.positions {
+            let (rx, ry) = if placement.rotated {
+                (-p[1], p[0])
+            } else {
+                (p[0], p[1])
+            };
+            positions.push([rx + tx, ry + ty, p[2]]);
+        }
+        if mesh.normals.len() == mesh.positions.len() {
+            for n in &mesh.normals {
+                let (nx, ny) = if placement.rotated {
+                    (-n[1], n[0])
+                } else {
+                    (n[0], n[1])
+                };
+                normals.push([nx, ny, n[2]]);
+            }
+        } else {
+            for _ in 0..mesh.positions.len() {
+                normals.push([0.0, 0.0, 1.0]);
+            }
+        }
+        for &index in &mesh.indices {
+            indices.push(base + index);
+        }
+    }
+    if indices.len() < 3 || positions.is_empty() {
+        return None;
+    }
+    Some(MeshData {
+        positions,
+        normals,
+        indices,
+    })
 }
 
 /// Ищет файл встроенного примера `examples/parts/<name>.json`: сначала в
