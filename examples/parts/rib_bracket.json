@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "rib_bracket",
+  "units": "mm",
+  "features": [
+    { "type": "box", "size": [60, 40, 5], "at": [0, 0, 2.5], "mode": "add" },
+    { "type": "rib", "start": [-25, 0, 5], "end": [25, 0, 5], "thickness": 4, "height": 12, "mode": "add" }
+  ]
+}

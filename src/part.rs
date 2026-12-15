@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
-use cadrum::{Boundary, DVec3, Edge, Frame, Solid};
+use cadrum::{Boolean, Boundary, DVec3, Edge, Frame, Solid};
 
 use crate::boolean;
 use crate::error::CadError;
@@ -109,6 +109,15 @@ pub const MAX_FEATURE_NAME_LEN: usize = 64;
 
 /// Максимум копий линейного массива (`linear_pattern.count`).
 pub const MAX_PATTERN_COUNT: u32 = 1000;
+
+/// Ограничение длины строки фичи `text`, символов.
+pub const MAX_TEXT_LEN: usize = 200;
+
+/// Число строк глифа шрифта `text` (высота заглавной = `height`).
+const TEXT_ROWS: usize = 7;
+
+/// Шаг буквы в клетках глифа: 5 клеток ширины + 1 клетка пробела.
+const TEXT_LETTER_STEP: usize = 6;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -740,6 +749,48 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: Mode,
     },
+    /// Плоская 3D-надпись встроенным сегментным шрифтом 5×7.
+    ///
+    /// Текст лежит в плоскости XY: высота заглавных букв — `height` мм,
+    /// клетка глифа — `height / 7`, шаг буквы — 6 клеток. Нижняя грань текста
+    /// на уровне `at[1]`, центр нижней грани — `at[0]` (выравнивание по центру
+    /// по X). Выдавливается вдоль `+Z` от `at[2]` до `at[2] + depth`.
+    /// Поддерживаются заглавные латинские `A–Z`, цифры `0–9`, заглавные
+    /// кириллические `А–Я`/`Ё`, пробел и знаки `- _ . , : / ! ?`; строчные
+    /// приводятся к заглавным. `mode: add` — выступ, `cut` — гравировка.
+    Text {
+        /// Текст надписи (непустой, до [`MAX_TEXT_LEN`] символов).
+        text: String,
+        /// Высота заглавных букв, мм (> 0).
+        height: f64,
+        /// Глубина выдавливания вдоль `+Z`, мм (> 0).
+        depth: f64,
+        /// Центр нижней грани текста: низ — `at[1]`, плоскость — `at[2]`.
+        #[serde(default)]
+        at: [f64; 3],
+        /// Режим применения (`add` или `cut`).
+        #[serde(default)]
+        mode: Mode,
+    },
+    /// Ребро жёсткости (rib): пластина шириной `thickness` вокруг отрезка
+    /// `start`→`end` в плоскости XY, поднятая на `height` вдоль `+Z`.
+    ///
+    /// Отрезок обязан быть горизонтальным (`start[2] == end[2]`) и ненулевой
+    /// длины по XY; в плане получается прямоугольник ±`thickness / 2`
+    /// перпендикулярно отрезку, который выдавливается на `height`.
+    Rib {
+        /// Начало ребра, мм.
+        start: [f64; 3],
+        /// Конец ребра, мм (`end[2] == start[2]`).
+        end: [f64; 3],
+        /// Толщина пластины, мм (> 0).
+        thickness: f64,
+        /// Высота пластины вдоль `+Z`, мм (> 0).
+        height: f64,
+        /// Режим применения.
+        #[serde(default)]
+        mode: Mode,
+    },
     /// Скругление всех рёбер текущего тела; не имеет `mode`.
     FilletAll {
         /// Радиус скругления, мм (> 0).
@@ -873,6 +924,8 @@ impl FeatureKind {
             FeatureKind::ChamferEdges { .. } => "chamfer_edges",
             FeatureKind::LinearPattern { .. } => "linear_pattern",
             FeatureKind::Mirror { .. } => "mirror",
+            FeatureKind::Text { .. } => "text",
+            FeatureKind::Rib { .. } => "rib",
         }
     }
 
@@ -902,6 +955,8 @@ impl FeatureKind {
             FeatureKind::ChamferEdges { .. } => "ChamferEdges",
             FeatureKind::LinearPattern { .. } => "LinearPattern",
             FeatureKind::Mirror { .. } => "Mirror",
+            FeatureKind::Text { .. } => "Text",
+            FeatureKind::Rib { .. } => "Rib",
         }
     }
 
@@ -935,6 +990,8 @@ impl FeatureKind {
             | FeatureKind::Sweep { mode, .. }
             | FeatureKind::Coil { mode, .. }
             | FeatureKind::Step { mode, .. }
+            | FeatureKind::Text { mode, .. }
+            | FeatureKind::Rib { mode, .. }
             | FeatureKind::Hole { mode, .. } => *mode,
             FeatureKind::Thread { kind, .. } => match kind {
                 ThreadKind::External => Mode::Add,
@@ -1010,7 +1067,9 @@ impl Feature {
     /// - `Mirror`: `of`, `offset`;
     /// - `Scale`: `factor`, `center_x`/`center_y`/`center_z`;
     /// - `Split`: `point_*`, `normal_*`;
-    /// - `Offset`: `distance`.
+    /// - `Offset`: `distance`;
+    /// - `Text`: `height` (`h`), `depth` (`d`), `at_*`;
+    /// - `Rib`: `thickness` (`t`), `height` (`h`), `start_*`, `end_*`.
     pub fn set_param(&mut self, key: &str, value: f64) -> Result<(), CadError> {
         if !value.is_finite() {
             return Err(CadError::InvalidParameter(format!(
@@ -1127,6 +1186,60 @@ impl Feature {
                     true
                 }
                 _ => set_at(at, &key, value),
+            },
+            FeatureKind::Text {
+                height, depth, at, ..
+            } => match key.as_str() {
+                "height" | "h" => {
+                    *height = value;
+                    true
+                }
+                "depth" | "d" => {
+                    *depth = value;
+                    true
+                }
+                _ => set_at(at, &key, value),
+            },
+            FeatureKind::Rib {
+                start,
+                end,
+                thickness,
+                height,
+                ..
+            } => match key.as_str() {
+                "thickness" | "t" => {
+                    *thickness = value;
+                    true
+                }
+                "height" | "h" => {
+                    *height = value;
+                    true
+                }
+                "start_x" | "start0" => {
+                    start[0] = value;
+                    true
+                }
+                "start_y" | "start1" => {
+                    start[1] = value;
+                    true
+                }
+                "start_z" | "start2" => {
+                    start[2] = value;
+                    true
+                }
+                "end_x" | "end0" => {
+                    end[0] = value;
+                    true
+                }
+                "end_y" | "end1" => {
+                    end[1] = value;
+                    true
+                }
+                "end_z" | "end2" => {
+                    end[2] = value;
+                    true
+                }
+                _ => false,
             },
             FeatureKind::Step { at, scale, .. } => match key.as_str() {
                 "scale" => {
@@ -1298,6 +1411,8 @@ impl Feature {
             | FeatureKind::Sweep { mode: current, .. }
             | FeatureKind::Coil { mode: current, .. }
             | FeatureKind::Step { mode: current, .. }
+            | FeatureKind::Text { mode: current, .. }
+            | FeatureKind::Rib { mode: current, .. }
             | FeatureKind::Hole { mode: current, .. } => *current = mode,
             FeatureKind::Thread { mode: current, .. } => *current = Some(mode),
             FeatureKind::FilletAll { .. }
@@ -1942,7 +2057,7 @@ fn resolve_feature_value_in_place(
     let Some(obj) = feature.as_object_mut() else {
         return Ok(());
     };
-    for key in ["size", "at", "center", "point", "normal"] {
+    for key in ["size", "at", "center", "point", "normal", "start", "end"] {
         if let Some(value) = obj.get_mut(key) {
             resolve_numeric_array(value, env, &format!("{base}.{key}"))?;
         }
@@ -2240,6 +2355,7 @@ fn apply_kind(
             apply_tool(solid, *mode, tool)
         }
         FeatureKind::Thread { .. } => apply_thread(solid, &features[index].kind, base_dir),
+        FeatureKind::Text { .. } => apply_text(solid, &features[index].kind),
         _ => {
             let (mode, tool) = build_feature(kind, base_dir)?;
             apply_tool(solid, mode, tool)
@@ -2572,6 +2688,28 @@ pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
         FeatureKind::Scale { factor, center } => validate_scale(*factor, *center),
         FeatureKind::Split { point, normal, .. } => validate_split(*point, *normal),
         FeatureKind::Offset { distance } => validate_offset(*distance),
+        FeatureKind::Text {
+            text,
+            height,
+            depth,
+            at,
+            mode,
+        } => {
+            if *mode == Mode::Intersect {
+                return Err(CadError::InvalidParameter(
+                    "text: режим intersect не поддерживается (используйте add или cut)".to_string(),
+                ));
+            }
+            let _ = text_layout(text, *height, *depth, *at, 0.0)?;
+            Ok(())
+        }
+        FeatureKind::Rib {
+            start,
+            end,
+            thickness,
+            height,
+            ..
+        } => validate_rib(*start, *end, *thickness, *height),
         FeatureKind::FilletEdges { radius, edges } => {
             positive("radius", *radius)?;
             validate_edge_selector(edges)
@@ -3630,6 +3768,304 @@ fn apply_thread(
     }
 }
 
+/// Прямоугольник клеток/серий клеток текста в плоскости XY.
+#[derive(Debug, Clone, Copy)]
+struct TextRect {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+}
+
+impl TextRect {
+    /// Выдавливает прямоугольник вдоль +Z от `at[2]` на `depth`.
+    fn extrusion(self, at: [f64; 3], depth: f64) -> Solid {
+        Solid::cube(
+            DVec3::new(self.x0, self.y0, at[2]),
+            DVec3::new(self.x1, self.y1, at[2] + depth),
+        )
+    }
+}
+
+/// Раскладка строки `text` в набор прямоугольников (горизонтальные серии
+/// заполненных клеток, склеенные по вертикали при совпадении X-диапазона).
+///
+/// Координаты мировые: нижняя грань текста — `at[1]`, центр — `at[0]`,
+/// плоскость — `at[2]`; клетка — `height / 7`, шаг буквы — 6 клеток.
+/// `inflate` расширяет каждый прямоугольник по X/Y (нужно только для
+/// сборки отдельного тела из угловых касаний; для булевых с телом — 0).
+fn text_layout(
+    text: &str,
+    height: f64,
+    depth: f64,
+    at: [f64; 3],
+    inflate: f64,
+) -> Result<Vec<TextRect>, CadError> {
+    let height = positive("height", height)?;
+    positive("depth", depth)?;
+    kernel::point(at)?;
+    if text.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "text: строка не должна быть пустой".to_string(),
+        ));
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > MAX_TEXT_LEN {
+        return Err(CadError::InvalidParameter(format!(
+            "text: длина не больше {MAX_TEXT_LEN} символов, получено {}",
+            chars.len()
+        )));
+    }
+    let cell = height / TEXT_ROWS as f64;
+    let width = (chars.len() * TEXT_LETTER_STEP - 1) as f64 * cell;
+    let start_x = at[0] - width / 2.0;
+    let mut rects: Vec<TextRect> = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        let rows = crate::font5x7::glyph(*ch).ok_or_else(|| {
+            CadError::InvalidParameter(format!(
+                "text: неизвестный символ «{ch}» (поддерживаются латинские A–Z, цифры 0–9, \
+                 кириллица А–Я/Ё, пробел и знаки - _ . , : / ! ?)"
+            ))
+        })?;
+        let base_x = start_x + index as f64 * TEXT_LETTER_STEP as f64 * cell;
+        for (row_index, row) in rows.iter().enumerate() {
+            let mut col = 0usize;
+            while col < 5 {
+                if row & (1 << (4 - col)) == 0 {
+                    col += 1;
+                    continue;
+                }
+                let run_start = col;
+                while col < 5 && (row & (1 << (4 - col))) != 0 {
+                    col += 1;
+                }
+                let x0 = base_x + run_start as f64 * cell;
+                let x1 = base_x + col as f64 * cell;
+                let y_hi = at[1] + (7 - row_index) as f64 * cell;
+                let y_lo = at[1] + (6 - row_index) as f64 * cell;
+                if let Some(prev) = rects.iter_mut().find(|rect| {
+                    (rect.x0 - x0).abs() <= 1e-12
+                        && (rect.x1 - x1).abs() <= 1e-12
+                        && (rect.y0 - y_hi).abs() <= 1e-12
+                }) {
+                    prev.y0 = y_lo;
+                } else {
+                    rects.push(TextRect {
+                        x0,
+                        x1,
+                        y0: y_lo,
+                        y1: y_hi,
+                    });
+                }
+            }
+        }
+    }
+    if rects.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "text: строка не содержит видимых символов (только пробелы)".to_string(),
+        ));
+    }
+    if inflate > 0.0 {
+        for rect in &mut rects {
+            rect.x0 -= inflate;
+            rect.x1 += inflate;
+            rect.y0 -= inflate;
+            rect.y1 += inflate;
+        }
+    }
+    Ok(rects)
+}
+
+/// Число связных групп прямоугольников (касание стороной или углом — связь).
+fn text_component_count(rects: &[TextRect]) -> usize {
+    let mut visited = vec![false; rects.len()];
+    let mut components = 0usize;
+    for start in 0..rects.len() {
+        if visited[start] {
+            continue;
+        }
+        components += 1;
+        visited[start] = true;
+        let mut stack = vec![start];
+        while let Some(current) = stack.pop() {
+            let a = rects[current];
+            for (index, b) in rects.iter().enumerate() {
+                if visited[index] {
+                    continue;
+                }
+                if a.x0 <= b.x1 + 1e-9
+                    && b.x0 <= a.x1 + 1e-9
+                    && a.y0 <= b.y1 + 1e-9
+                    && b.y0 <= a.y1 + 1e-9
+                {
+                    visited[index] = true;
+                    stack.push(index);
+                }
+            }
+        }
+    }
+    components
+}
+
+/// Применяет [`FeatureKind::Text`] к телу (или строит отдельное тело).
+///
+/// Все прямоугольники надписи применяются одной булевой DNF-операцией
+/// (`Boolean` из cadrum): `add` — объединение, `cut` — разность. Режим
+/// `intersect` для текста не поддерживается. Отдельным телом (первой фичей)
+/// текст может быть только из одной связной части (например, «H»); связные
+/// между собой буквы набираются на пластине.
+fn apply_text(solid: Option<&Solid>, kind: &FeatureKind) -> Result<Solid, CadError> {
+    let FeatureKind::Text {
+        text,
+        height,
+        depth,
+        at,
+        mode,
+    } = kind
+    else {
+        unreachable!("apply_text вызван не для Text");
+    };
+    if *mode == Mode::Intersect {
+        return Err(CadError::InvalidParameter(
+            "text: режим intersect не поддерживается (используйте add или cut)".to_string(),
+        ));
+    }
+    match solid {
+        None => {
+            if *mode != Mode::Add {
+                return Err(CadError::InvalidParameter(format!(
+                    "первая фича должна быть режима add (сейчас {}), иначе деталь не из чего строить",
+                    mode_name(*mode)
+                )));
+            }
+            build_text_standalone(text, *height, *depth, *at)
+        }
+        Some(body) => {
+            let rects = text_layout(text, *height, *depth, *at, 0.0)?;
+            let boxes: Vec<Solid> = rects
+                .iter()
+                .map(|rect| rect.extrusion(*at, *depth))
+                .collect();
+            let mut iter = boxes.iter();
+            let Some(first) = iter.next() else {
+                return Err(CadError::BooleanFailed);
+            };
+            let mut expr = match mode {
+                Mode::Add => body + first,
+                Mode::Cut => body - first,
+                Mode::Intersect => unreachable!(),
+            };
+            for tool in iter {
+                expr = match mode {
+                    Mode::Add => expr + tool,
+                    Mode::Cut => expr - tool,
+                    Mode::Intersect => unreachable!(),
+                };
+            }
+            match expr.build_vec() {
+                Ok(mut solids) if solids.len() == 1 => Ok(solids.pop().expect("len == 1")),
+                Ok(_) | Err(_) => Err(CadError::BooleanFailed),
+            }
+        }
+    }
+}
+
+/// Собирает текст как отдельное тело (первая фича, режим `add`).
+///
+/// Буквы разделены пробелом-клеткой, поэтому несколько букв — несколько
+/// несвязных тел; `Solid` в Qubite одно тело, поэтому такой текст
+/// отвергается с подсказкой, а одна связная буква (например, «H») строится.
+fn build_text_standalone(
+    text: &str,
+    height: f64,
+    depth: f64,
+    at: [f64; 3],
+) -> Result<Solid, CadError> {
+    // Небольшое перекрытие превращает касание клеток углом в общий объём,
+    // иначе OpenCASCADE не объединяет их в одно тело.
+    const OVERLAP: f64 = 1.0e-4;
+    let rects = text_layout(text, height, depth, at, OVERLAP)?;
+    let components = text_component_count(&rects);
+    if components != 1 {
+        return Err(CadError::InvalidParameter(format!(
+            "text: надпись «{text}» состоит из {components} несвязных частей и не может быть \
+             отдельным телом (первой фичей); добавьте её к пластине в режиме add/cut или \
+             используйте одну связную букву"
+        )));
+    }
+    let boxes: Vec<Solid> = rects.iter().map(|rect| rect.extrusion(at, depth)).collect();
+    let mut expr: Boolean<'_, Solid> = Boolean::default();
+    for tool in &boxes {
+        expr = expr + tool;
+    }
+    match expr.build_vec() {
+        Ok(mut solids) if solids.len() == 1 => Ok(solids.pop().expect("len == 1")),
+        Ok(_) | Err(_) => Err(CadError::BooleanFailed),
+    }
+}
+
+/// Структурная валидация [`FeatureKind::Rib`].
+fn validate_rib(
+    start: [f64; 3],
+    end: [f64; 3],
+    thickness: f64,
+    height: f64,
+) -> Result<(), CadError> {
+    kernel::point(start)?;
+    kernel::point(end)?;
+    positive("thickness", thickness)?;
+    positive("height", height)?;
+    if (start[2] - end[2]).abs() > 1.0e-9 {
+        return Err(CadError::InvalidParameter(format!(
+            "rib: ребро должно быть горизонтальным: start[2] = {} и end[2] = {} не совпадают",
+            start[2], end[2]
+        )));
+    }
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    if (dx * dx + dy * dy).sqrt() <= 1.0e-12 {
+        return Err(CadError::InvalidParameter(
+            "rib: длина отрезка start→end по XY должна быть больше нуля".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Вершины прямоугольника-пластины вокруг отрезка `start`→`end` в плане XY.
+fn rib_points(start: [f64; 3], end: [f64; 3], thickness: f64) -> Vec<[f64; 2]> {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let length = (dx * dx + dy * dy).sqrt();
+    let half = thickness / 2.0;
+    let nx = -dy / length * half;
+    let ny = dx / length * half;
+    vec![
+        [start[0] + nx, start[1] + ny],
+        [end[0] + nx, end[1] + ny],
+        [end[0] - nx, end[1] - ny],
+        [start[0] - nx, start[1] - ny],
+    ]
+}
+
+/// Строит [`FeatureKind::Rib`]: прямоугольник в плане → выдавливание на `height`
+/// вдоль `+Z` от `start[2]` (переиспользует [`build_extrude`]).
+fn build_rib(
+    start: [f64; 3],
+    end: [f64; 3],
+    thickness: f64,
+    height: f64,
+) -> Result<Solid, CadError> {
+    validate_rib(start, end, thickness, height)?;
+    let points = rib_points(start, end, thickness);
+    build_extrude(
+        &Profile::Polygon { points },
+        height,
+        false,
+        Some("xy"),
+        [0.0, 0.0, start[2]],
+    )
+}
+
 /// Строит примитив фичи и возвращает его режим применения.
 ///
 /// [`FeatureKind::FilletAll`], [`FeatureKind::ChamferAll`], `Shell`,
@@ -3749,6 +4185,20 @@ fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, S
             scale,
             mode,
         } => (*mode, build_step(path, *at, *scale, base_dir)?),
+        FeatureKind::Text {
+            text,
+            height,
+            depth,
+            at,
+            mode,
+        } => (*mode, build_text_standalone(text, *height, *depth, *at)?),
+        FeatureKind::Rib {
+            start,
+            end,
+            thickness,
+            height,
+            mode,
+        } => (*mode, build_rib(*start, *end, *thickness, *height)?),
         FeatureKind::FilletAll { .. }
         | FeatureKind::ChamferAll { .. }
         | FeatureKind::Hole { .. }

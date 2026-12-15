@@ -113,18 +113,16 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
 fn feature_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|scale|split|offset|step|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|thread|step|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?). step импортирует STEP-файл из sandbox (path относительно --root).",
+        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|thread|scale|split|offset|step|text|rib|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?), text — плоская надпись шрифтом 5×7 (text, height, depth, at?, mode add|cut), rib — ребро жёсткости (start, end, thickness, height, mode), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
         "properties": {
             "type": {
                 "type": "string",
                 "enum": [
                     "box", "cylinder", "sphere", "cone", "extrude",
                     "sketch_extrude", "revolve", "loft", "sweep", "coil",
-                    "scale", "split", "offset", "step", "fillet_all",
-                    "sketch_extrude", "revolve", "loft", "sweep", "coil", "thread", "step", "fillet_all",
-                    "chamfer_all", "hole", "shell", "fillet_edges",
-                    "chamfer_edges", "linear_pattern", "mirror"
+                    "thread", "scale", "split", "offset", "step", "text", "rib",
+                    "fillet_all", "chamfer_all", "hole", "shell",
+                    "fillet_edges", "chamfer_edges", "linear_pattern", "mirror"
                 ]
             },
             "name": { "type": "string", "maxLength": 128 },
@@ -2240,6 +2238,20 @@ const EXAMPLES: &[Example] = &[
         description: "Фланец из 11 фич с финальным скруглением всех рёбер R1.5.",
         tags: &["flange", "rounded", "holes", "fillet"],
         json: include_str!("../../examples/parts/flange_rounded.json"),
+    },
+    Example {
+        name: "text_plate",
+        title: "Пластина 60×20×5 с гравировкой «ABC»",
+        description: "Пластина и вырезанная надпись встроенным шрифтом 5×7 высотой 10 мм.",
+        tags: &["text", "engraving", "plate"],
+        json: include_str!("../../examples/parts/text_plate.json"),
+    },
+    Example {
+        name: "rib_bracket",
+        title: "Пластина 60×40×5 с ребром жёсткости",
+        description: "Пластина и ребро жёсткости 50×4×12 вдоль оси X.",
+        tags: &["rib", "plate", "stiffener"],
+        json: include_str!("../../examples/parts/rib_bracket.json"),
     },
 ];
 

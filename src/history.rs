@@ -517,6 +517,20 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
             plane: "yz".to_string(),
             offset: 0.0,
         },
+        "text" => FeatureKind::Text {
+            text: "H".to_string(),
+            height: 8.0,
+            depth: 1.0,
+            at,
+            mode: Mode::Add,
+        },
+        "rib" => FeatureKind::Rib {
+            start: at,
+            end: [10.0, 0.0, 0.0],
+            thickness: 2.0,
+            height: 5.0,
+            mode: Mode::Add,
+        },
         "sketch_extrude" => {
             return Err(CadError::InvalidParameter(
                 "sketch_extrude: задайте фичу через --feature-json".to_string(),
@@ -530,8 +544,8 @@ pub fn default_kind(type_name: &str) -> Result<FeatureKind, CadError> {
         other => {
             return Err(CadError::InvalidParameter(format!(
                 "неизвестный тип фичи «{other}» (box, cylinder, sphere, cone, extrude, revolve, \
-                 loft, sweep, coil, thread, scale, split, offset, step, fillet_all, chamfer_all, \
-                 hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror)"
+                 loft, sweep, coil, thread, scale, split, offset, step, text, rib, fillet_all, \
+                 chamfer_all, hole, shell, fillet_edges, chamfer_edges, linear_pattern, mirror)"
             )));
         }
     };

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "text_plate",
+  "units": "mm",
+  "features": [
+    { "type": "box", "size": [60, 20, 5], "at": [0, 0, 2.5], "mode": "add" },
+    { "type": "text", "text": "ABC", "height": 10, "depth": 1.2, "at": [0, 0, 3.8], "mode": "cut" }
+  ]
+}
