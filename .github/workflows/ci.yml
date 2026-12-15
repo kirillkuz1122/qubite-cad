@@ -126,7 +126,7 @@ jobs:
           QUBITE_CAD_REQUIRE_WGPU_TEST: "1"
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d)"
-          cargo test --locked --features gui --lib --test gui
+          cargo test --locked --features gui --lib --test gui --test part_document
 
   linux-preview:
     # Build and test locally on the runner; never upload or publish the archive.

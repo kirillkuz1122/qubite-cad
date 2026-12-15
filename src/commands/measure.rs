@@ -7,6 +7,7 @@ use clap::Args;
 use serde_json::{Value, json};
 
 use qubite_cad::Solid;
+use qubite_cad::document::{Document, DocumentError, is_project_path};
 use qubite_cad::error::CadError;
 use qubite_cad::materials;
 use qubite_cad::part::Part;
@@ -130,9 +131,27 @@ pub(crate) fn evaluate_through(part: &Part, through: Option<usize>) -> Result<So
     }
 }
 
+fn project_error(error: DocumentError) -> CadError {
+    match error {
+        DocumentError::Io { path, source } => CadError::Io { path, source },
+        other => CadError::InvalidParameter(other.to_string()),
+    }
+}
+
 /// `qc measure <part.json> [--material] [--density] [--through N] [--json]`.
 pub fn run(cli: &Cli, args: &MeasureArgs) -> Result<ExitCode, CadError> {
-    let (part, material_value, _bytes) = read_part_with_material(&args.part)?;
+    let (part, material_value) = if is_project_path(&args.part) {
+        let (doc, _) = Document::open_project(&args.part).map_err(project_error)?;
+        let part = doc.editable_root_part().map_err(project_error)?;
+        let material = part
+            .material
+            .as_ref()
+            .map(qubite_cad::part::PartMaterial::to_value);
+        (part, material)
+    } else {
+        let (part, material, _) = read_part_with_material(&args.part)?;
+        (part, material)
+    };
     let solid = evaluate_through(&part, args.through)?;
     let metrics = GeometryMetrics::from_solid(&solid);
     let material = materials::resolve(

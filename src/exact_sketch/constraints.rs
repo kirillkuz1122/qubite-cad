@@ -51,7 +51,7 @@ pub enum ConstraintError {
     #[error("invalid sketch constraint input: {0}")]
     InvalidInput(String),
     #[error(
-        "contradictory {axis:?} coordinate: point {first:?} requires {first_mm} mm          and point {second:?} requires {second_mm} mm in the same equality group"
+        "contradictory {axis:?} coordinate: point {first:?} requires {first_mm} mm and point {second:?} requires {second_mm} mm in the same equality group"
     )]
     Contradictory {
         axis: Axis,
