@@ -94,12 +94,11 @@ impl QcApp {
                     && response.clicked_by(egui::PointerButton::Primary)
                     && let Some(point) = response.interact_pointer_pos()
                 {
-                    if let Some(hit) = self.studio_pick_point(rect, point) {
-                        self.select_studio_body(Some(hit));
-                    } else {
-                        self.studio.body_selected = false;
-                        self.studio.picked_point = None;
-                    }
+                    self.viewport_primary_click(
+                        rect,
+                        target_size(rect, ui.ctx().pixels_per_point()),
+                        point,
+                    );
                 }
             }
         }
@@ -317,14 +316,37 @@ impl QcApp {
         }
     }
 
-    fn studio_pick_point(&self, rect: egui::Rect, point: egui::Pos2) -> Option<[f32; 3]> {
-        let camera = self.frame_camera?;
-        let mesh = if self.section_enabled {
-            self.section_mesh.as_ref()?
+    fn viewport_primary_click(&mut self, rect: egui::Rect, size: (u32, u32), point: egui::Pos2) {
+        let eligible = self.face_probe_enabled()
+            && !self.dirty
+            && self.view_size == size
+            && self.frame_camera == Some(self.camera);
+        if !eligible {
+            self.invalidate_face_probe();
+        }
+        let hit = self.frame_camera.and_then(|camera| {
+            let mesh = if self.section_enabled {
+                self.section_mesh.as_ref()?
+            } else {
+                self.mesh.as_ref()?
+            };
+            mesh_hit(mesh, camera, rect, self.studio_frame_aspect(rect), point)
+        });
+        if let Some(probe) = &mut self.face_probe {
+            probe.select(hit.as_ref().map_or(&[], |h| h.triangles.as_slice()));
+        }
+        if let Some(hit) = hit {
+            self.select_studio_body(Some(hit.point));
         } else {
-            self.mesh.as_ref()?
-        };
-        mesh_hit(mesh, camera, rect, self.studio_frame_aspect(rect), point)
+            self.studio.body_selected = false;
+            self.studio.picked_point = None;
+        }
+    }
+
+    fn mark_face_probe_presented(&mut self, probe_frame: bool) {
+        if let Some(probe) = &mut self.face_probe {
+            probe.presented = probe_frame;
+        }
     }
 }
 
@@ -383,13 +405,18 @@ fn screen_point(
     }
 }
 
+struct MeshHit {
+    point: [f32; 3],
+    triangles: Vec<usize>,
+}
+
 fn mesh_hit(
     mesh: &MeshData,
     camera: Camera,
     rect: egui::Rect,
     aspect: f32,
     point: egui::Pos2,
-) -> Option<[f32; 3]> {
+) -> Option<MeshHit> {
     if mesh.is_empty() || !rect.contains(point) {
         return None;
     }
@@ -400,12 +427,15 @@ fn mesh_hit(
         0.0,
     );
     let origin = inverse.project_point3(ndc);
-    let direction = (inverse.project_point3(ndc.with_z(1.0)) - origin).normalize_or_zero();
+    let view_ray = inverse.project_point3(ndc.with_z(1.0)) - origin;
+    let far = view_ray.length();
+    let direction = view_ray.normalize_or_zero();
     if !origin.is_finite() || direction == Vec3::ZERO || !direction.is_finite() {
         return None;
     }
     let mut distance = f32::INFINITY;
-    for ids in mesh.indices.as_chunks::<3>().0 {
+    let mut triangles = Vec::new();
+    for (triangle, ids) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         let (Some(a), Some(b), Some(c)) = (
             mesh.positions.get(ids[0] as usize),
             mesh.positions.get(ids[1] as usize),
@@ -432,13 +462,21 @@ fn mesh_hit(
             continue;
         }
         let hit = v.dot(k) / det;
-        if hit > 0.0 && hit < distance {
-            distance = hit;
+        if hit > 0.0 && hit <= far {
+            distance = distance.min(hit);
+            // Keep co-depth candidates long enough to reject an ambiguous
+            // face at a seam, without refusing diagonal splits of one face.
+            let tolerance = 8.0 * f32::EPSILON * distance.max(1.0);
+            triangles.retain(|&(_, depth)| depth <= distance + tolerance);
+            if hit <= distance + tolerance {
+                triangles.push((triangle, hit));
+            }
         }
     }
-    distance
-        .is_finite()
-        .then(|| (origin + direction * distance).to_array())
+    distance.is_finite().then(|| MeshHit {
+        point: (origin + direction * distance).to_array(),
+        triangles: triangles.into_iter().map(|(index, _)| index).collect(),
+    })
 }
 
 fn paint_axis_badge(painter: &egui::Painter, rect: egui::Rect, camera: Camera, c: StudioColors) {
@@ -474,6 +512,16 @@ impl QcApp {
     /// Submit the workbench's active mesh to the direct renderer. Keep the
     /// last presented camera/size for ray picking while the GPU is busy.
     fn render_if_needed(&mut self, ctx: &egui::Context, rect: egui::Rect) {
+        let probe_frame = self.face_probe_enabled() && self.face_probe.is_some();
+        let size = target_size(rect, ctx.pixels_per_point());
+        let probe_ready = self.face_probe.as_ref().is_some_and(|p| p.presented);
+        if self.dirty
+            || self.view_size != size
+            || self.frame_camera != Some(self.camera)
+            || !probe_frame
+        {
+            self.invalidate_face_probe();
+        }
         let mesh = if let Some(preview) = self
             .operation
             .as_ref()
@@ -495,9 +543,15 @@ impl QcApp {
             return;
         };
 
-        let size = target_size(rect, ctx.pixels_per_point());
-        if !self.dirty && self.view_size == size && self.frame_camera.is_some() {
+        if !self.dirty
+            && self.view_size == size
+            && self.frame_camera == Some(self.camera)
+            && (!probe_frame || probe_ready)
+        {
             return;
+        }
+        if let Some(probe) = &mut self.face_probe {
+            probe.invalidate();
         }
         self.dirty = true;
         if let Some(viewport) = &mut self.direct_viewport {
@@ -507,6 +561,7 @@ impl QcApp {
                     self.frame_camera = Some(self.camera);
                     self.view_size = size;
                     self.dirty = false;
+                    self.mark_face_probe_presented(probe_frame);
                     return;
                 }
                 Ok(Present::Wait(delay)) => {
@@ -571,6 +626,7 @@ impl QcApp {
                 self.last_frame = Some(started.elapsed());
                 self.last_render_at = Some(Instant::now());
                 self.dirty = false;
+                self.mark_face_probe_presented(probe_frame);
             }
             Err(err) => {
                 self.status = Status::Error(format!("рендер кадра: {err}"));
@@ -617,4 +673,137 @@ pub(crate) fn quantize(value: f32) -> u32 {
     };
     let steps = (value / SIZE_STEP as f32).round().max(1.0) as u32;
     (steps * SIZE_STEP).clamp(MIN_SIDE, MAX_SIDE)
+}
+
+#[cfg(test)]
+mod face_probe_tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn model() -> QcApp {
+        let mut app = QcApp::new(None);
+        app.load_part_str(
+            r#"{
+              "schema_version":2,"name":"Blind bore","units":"mm",
+              "parameters":{"width":10},
+              "features":[
+                {"id":1,"type":"box","size":["width",8,10]},
+                {"id":2,"type":"hole","radius":1.5,"depth":3,"at":[0,0,6]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        app.camera.eye = [3.0, 0.3, 35.0];
+        app.camera.target = [3.0, 0.3, 0.0];
+        app.camera.up = [0.0, 1.0, 0.0];
+        assert!(app.face_probe_enabled());
+        app
+    }
+
+    fn assert_top_face(app: &QcApp) {
+        let face = app.fresh_face_details().expect("visible exact top face");
+        assert_eq!(face.kind, "Плоскость");
+        // The hidden underside measures 80 mm², unlike the visible blind-bore rim.
+        assert!((face.area - (80.0 - PI * 1.5_f64.powi(2))).abs() < 1e-6);
+        assert!((app.studio.picked_point.unwrap()[2] - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn part_face_probe_maps_the_visible_triangle_and_rejects_stale_frames() {
+        let mut app = model();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512.0, 384.0));
+        let size = target_size(rect, 1.0);
+        // Exercise the same input path with real OCCT tessellation, independently
+        // of a machine's ability to present the native WGPU frame.
+        let make_frame = |app: &mut QcApp| {
+            app.frame_camera = Some(app.camera);
+            app.view_size = size;
+            app.dirty = false;
+            app.mark_face_probe_presented(true);
+        };
+        make_frame(&mut app);
+        app.viewport_primary_click(rect, size, rect.center());
+        assert_top_face(&app);
+
+        app.camera.orbit(0.1, 0.0);
+        app.viewport_primary_click(rect, size, rect.center());
+        assert!(app.fresh_face_details().is_none());
+        assert!(!app.face_probe.as_ref().unwrap().presented);
+        app.camera.eye = [3.0, 0.3, 35.0];
+        make_frame(&mut app);
+        app.viewport_primary_click(rect, (size.0 - 1, size.1), rect.center());
+        assert!(app.fresh_face_details().is_none());
+
+        make_frame(&mut app);
+        app.viewport_primary_click(rect, size, rect.center());
+        assert_top_face(&app);
+        app.set_section_enabled(true);
+        app.viewport_primary_click(rect, size, rect.center());
+        assert!(app.fresh_face_details().is_none());
+        assert!(!app.face_probe.as_ref().unwrap().presented);
+        app.set_section_enabled(false);
+
+        make_frame(&mut app);
+        app.studio.tab = StudioTab::Print;
+        app.viewport_primary_click(rect, size, rect.center());
+        assert!(app.fresh_face_details().is_none());
+        app.studio.tab = StudioTab::Model;
+        make_frame(&mut app);
+        app.viewport_primary_click(rect, size, rect.center());
+        assert_top_face(&app);
+
+        app.set_parameter("width", "12").unwrap();
+        assert!(!app.face_probe.as_ref().unwrap().presented);
+        app.viewport_primary_click(rect, size, rect.center());
+        assert!(app.fresh_face_details().is_none());
+        make_frame(&mut app);
+        app.viewport_primary_click(rect, size, rect.center());
+        let next = app.fresh_face_details().unwrap();
+        assert!((next.area - (96.0 - PI * 1.5_f64.powi(2))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn presented_viewport_accepts_a_real_egui_pointer_click() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let mut app = model();
+        let ctx = egui::Context::default();
+        let mut point = egui::Pos2::ZERO;
+        let mut pass = |app: &mut QcApp, events: Vec<Event>| {
+            let frame = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(frame, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    point = ui.available_rect_before_wrap().center();
+                    app.viewport_panel(ui);
+                });
+            });
+            out.textures_delta.clear();
+            point
+        };
+        let center = pass(&mut app, vec![]);
+        if !app.face_probe.as_ref().unwrap().presented {
+            assert_ne!(
+                std::env::var("QUBITE_CAD_REQUIRE_WGPU_TEST").as_deref(),
+                Ok("1"),
+                "CI must present a real WGPU frame for the native probe test"
+            );
+            return;
+        }
+        let button = |pressed| Event::PointerButton {
+            pos: center,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        pass(&mut app, vec![Event::PointerMoved(center), button(true)]);
+        pass(&mut app, vec![button(false)]);
+        assert_top_face(&app);
+    }
 }

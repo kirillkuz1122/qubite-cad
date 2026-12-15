@@ -510,6 +510,7 @@ impl QcApp {
         self.statuses.clear();
         self.failed_at = None;
         self.mesh = None;
+        self.face_probe = None;
         self.stats = None;
         self.section_enabled = false;
         self.section_mesh = None;

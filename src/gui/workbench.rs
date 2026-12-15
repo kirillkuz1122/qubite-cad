@@ -688,6 +688,9 @@ impl QcApp {
         if self.select_feature(Some(index)).is_ok() {
             self.studio.body_selected = false;
             self.studio.picked_point = None;
+            if let Some(probe) = &mut self.face_probe {
+                probe.clear_selection();
+            }
             self.studio.inspector_visible = true;
         }
     }
@@ -755,6 +758,12 @@ impl QcApp {
             studio_property(ui, "Граней", stats.faces.to_string(), c);
             if let Some([x, y, z]) = self.studio.picked_point {
                 studio_property(ui, "Точка сетки ≈", format!("{x:.2}, {y:.2}, {z:.2}"), c);
+            }
+            if let Some(face) = self.fresh_face_details() {
+                ui.separator();
+                ui.label("Грань под указателем");
+                studio_property(ui, "Поверхность", face.kind.into(), c);
+                studio_property(ui, "Площадь грани", format!("{:.3} мм²", face.area), c);
             }
             if let Some(part) = &self.part
                 && let Some(material) = &part.material
