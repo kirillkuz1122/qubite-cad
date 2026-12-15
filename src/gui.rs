@@ -43,6 +43,7 @@ use crate::part::{
     validate_kind,
 };
 use crate::slicer;
+use crate::template::{self, Catalog};
 use crate::viewport::{Camera, MeshData, OffscreenRenderer};
 
 /// Заголовок окна.
@@ -2058,6 +2059,8 @@ enum Dialog {
     Params,
     /// Окно «Плита»: несколько деталей на столе, автораскладка, экспорт 3MF.
     Plate,
+    /// Окно «Шаблоны печати»: карточки шаблонов с параметрами.
+    Templates,
 }
 
 /// Отложенное действие окна «Параметры».
@@ -2109,6 +2112,8 @@ enum PanelAction {
     ParamsDialog,
     /// Открыть окно «Плита» (несколько деталей на столе).
     PlateDialog,
+    /// Открыть окно «Шаблоны печати» (карточки шаблонов с параметрами).
+    TemplatesDialog,
     /// Открыть диалог импорта STEP.
     ImportStepDialog,
     /// Импортировать STEP из указанного пути.
@@ -2834,6 +2839,130 @@ struct PlateState {
     items: Vec<PlateItem>,
 }
 
+/// Поле числового параметра шаблона на карточке окна «Шаблоны».
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateParamField {
+    /// Имя параметра в `template.json` (`length`, `wall`, …).
+    pub name: String,
+    /// Подпись для человека из `param_specs` (может быть пустой).
+    pub label: String,
+    /// Значение по умолчанию из `template.json`.
+    pub default: f64,
+    /// Минимальное допустимое значение (`None` — без границы).
+    pub min: Option<f64>,
+    /// Максимальное допустимое значение (`None` — без границы).
+    pub max: Option<f64>,
+    /// Шаг для поля ввода.
+    pub step: f64,
+    /// Требуется целое значение.
+    pub integer: bool,
+}
+
+/// Переключатель шаблона (`variant`) на карточке окна «Шаблоны».
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateVariantField {
+    /// Имя переключателя (`variant`).
+    pub name: String,
+    /// Допустимые значения (`magnet`, `plain`, `screw`).
+    pub options: Vec<String>,
+    /// Значение по умолчанию.
+    pub default: String,
+}
+
+/// Карточка шаблона печати для окна «Шаблоны».
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateCard {
+    /// Машинное имя шаблона (`enclosure`, `gridfinity-box`).
+    pub name: String,
+    /// Название для человека (`title`).
+    pub title: String,
+    /// Тип генератора (`enclosure`, `gridfinity`).
+    pub kind: String,
+    /// Краткое описание: `title` и описания частей (`parts[].note`).
+    pub description: String,
+    /// Выходные файлы частей (`body.json`, `lid.json`, …).
+    pub parts: Vec<String>,
+    /// Числовые параметры с дефолтами и диапазонами.
+    pub params: Vec<TemplateParamField>,
+    /// Строковые переключатели.
+    pub variants: Vec<TemplateVariantField>,
+}
+
+impl TemplateCard {
+    /// Собирает карточку из разобранного `template.json`.
+    fn from_def(def: &template::TemplateDef) -> Self {
+        let parts_text = def
+            .parts
+            .iter()
+            .map(|part| {
+                if part.note.is_empty() {
+                    part.file.clone()
+                } else {
+                    format!("{} — {}", part.file, part.note)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let description = if parts_text.is_empty() {
+            def.title.clone()
+        } else {
+            format!("{}: {}", def.title, parts_text)
+        };
+        let params = def
+            .parameters
+            .iter()
+            .map(|(name, default)| {
+                let spec = def.param_specs.get(name);
+                TemplateParamField {
+                    name: name.clone(),
+                    label: spec.map(|spec| spec.label.clone()).unwrap_or_default(),
+                    default: *default,
+                    min: spec.map(|spec| spec.min),
+                    max: spec.map(|spec| spec.max),
+                    step: spec
+                        .map(|spec| if spec.step > 0.0 { spec.step } else { 1.0 })
+                        .unwrap_or(1.0),
+                    integer: spec.map(|spec| spec.integer).unwrap_or(false),
+                }
+            })
+            .collect();
+        let variants = def
+            .variants
+            .iter()
+            .map(|(name, spec)| TemplateVariantField {
+                name: name.clone(),
+                options: spec.options.clone(),
+                default: spec.default.clone(),
+            })
+            .collect();
+        Self {
+            name: def.name.clone(),
+            title: def.title.clone(),
+            kind: def.kind.as_str().to_string(),
+            description,
+            parts: def.parts.iter().map(|part| part.file.clone()).collect(),
+            params,
+            variants,
+        }
+    }
+}
+
+/// Запрос из карточки шаблона: имя, параметры и переключатели.
+type TemplateRequest = (String, BTreeMap<String, f64>, BTreeMap<String, String>);
+
+/// Состояние окна «Шаблоны»: карточки и введённые значения полей.
+#[derive(Debug, Default)]
+struct TemplatesPanelState {
+    cards: Vec<TemplateCard>,
+    /// Значения числовых полей по имени шаблона и имени параметра.
+    values: BTreeMap<String, BTreeMap<String, f64>>,
+    /// Выбранные переключатели по имени шаблона и имени переключателя.
+    variant_pick: BTreeMap<String, BTreeMap<String, String>>,
+    loaded: bool,
+    error: Option<String>,
+    message: Option<String>,
+}
+
 /// Приложение eframe: 3D-вьюпорт + боковая панель детали.
 pub struct QcApp {
     part: Option<Part>,
@@ -2966,6 +3095,12 @@ pub struct QcApp {
     plate_message: Option<String>,
     /// Сводная сетка плиты (все детали со смещениями) для вьюпорта.
     plate_mesh: Option<MeshData>,
+    /// Окно «Шаблоны»: карточки, значения полей, сообщения.
+    templates: TemplatesPanelState,
+    /// Каталог шаблонов; `None` — искать `examples/templates` как `qc template`.
+    templates_dir: Option<PathBuf>,
+    /// Корневой каталог раскрытия шаблонов из GUI (по умолчанию temp).
+    template_output_dir: PathBuf,
 }
 
 impl QcApp {
@@ -3053,6 +3188,9 @@ impl QcApp {
             plate_export_path: "plate.3mf".to_string(),
             plate_message: None,
             plate_mesh: None,
+            templates: TemplatesPanelState::default(),
+            templates_dir: None,
+            template_output_dir: std::env::temp_dir().join("qubite-cad-templates"),
         };
         if let Some(path) = initial {
             let _ = app.load_part(&path);
@@ -5275,6 +5413,186 @@ impl QcApp {
         }
     }
 
+    // ---- Шаблоны печати: карточки, создание, отправка на плиту ----
+
+    /// Каталог шаблонов: переопределённый или `examples/templates` как `qc template`.
+    fn resolve_templates_root(&self) -> Result<PathBuf, String> {
+        match &self.templates_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => template::resolve_catalog_dir(None).map_err(|err| err.to_string()),
+        }
+    }
+
+    /// Переопределяет каталог шаблонов (для тестов).
+    pub fn set_templates_directory(&mut self, dir: PathBuf) {
+        self.templates_dir = Some(dir);
+        self.templates.loaded = false;
+        self.templates.cards.clear();
+    }
+
+    /// Переопределяет корневой каталог раскрытия шаблонов (по умолчанию temp).
+    pub fn set_template_output_dir(&mut self, dir: PathBuf) {
+        self.template_output_dir = dir;
+    }
+
+    /// Показывает окно «Шаблоны» (для тестов: загружает каталог и открывает окно).
+    pub fn open_templates_dialog(&mut self) {
+        let _ = self.templates_list();
+        self.templates.message = None;
+        self.dialog = Dialog::Templates;
+    }
+
+    /// Список карточек шаблонов из каталога (окно «Шаблоны» и тесты).
+    ///
+    /// Значения полей ввода инициализируются дефолтами из `template.json`.
+    pub fn templates_list(&mut self) -> Result<Vec<TemplateCard>, String> {
+        let root = self.resolve_templates_root()?;
+        let catalog = Catalog::load(&root).map_err(|err| err.to_string())?;
+        let cards: Vec<TemplateCard> = catalog
+            .entries()
+            .iter()
+            .map(|entry| TemplateCard::from_def(&entry.def))
+            .collect();
+        if cards.is_empty() && !catalog.warnings.is_empty() {
+            self.templates.error = Some(format!(
+                "каталог шаблонов пуст: {}",
+                catalog.warnings.join("; ")
+            ));
+        }
+        let mut values: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        let mut variant_pick: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for card in &cards {
+            let entry = values.entry(card.name.clone()).or_default();
+            for param in &card.params {
+                entry.entry(param.name.clone()).or_insert(param.default);
+            }
+            let picks = variant_pick.entry(card.name.clone()).or_default();
+            for variant in &card.variants {
+                picks
+                    .entry(variant.name.clone())
+                    .or_insert_with(|| variant.default.clone());
+            }
+        }
+        self.templates.cards = cards.clone();
+        self.templates.values = values;
+        self.templates.variant_pick = variant_pick;
+        self.templates.loaded = true;
+        self.templates.error = None;
+        Ok(cards)
+    }
+
+    /// Раскрывает шаблон в отдельный каталог под `template_output_dir`.
+    ///
+    /// # Errors
+    /// Каталог шаблонов не найден, шаблона с именем `id` нет, параметр вне
+    /// диапазона или часть не строится — `Err` без изменения детали и плиты.
+    fn expand_template_to_temp(
+        &self,
+        id: &str,
+        params: &BTreeMap<String, f64>,
+        variants: &BTreeMap<String, String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let root = self.resolve_templates_root()?;
+        let catalog = Catalog::load(&root).map_err(|err| err.to_string())?;
+        let entry = catalog.get(id).ok_or_else(|| {
+            let known = catalog
+                .entries()
+                .iter()
+                .map(|entry| entry.def.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "шаблон «{id}» не найден; известные: {}",
+                if known.is_empty() {
+                    "—".to_string()
+                } else {
+                    known
+                }
+            )
+        })?;
+        let out = self.fresh_template_dir(&entry.def.name);
+        let expanded = template::expand_to_dir(&entry.def, params, variants, &out)
+            .map_err(|err| err.to_string())?;
+        Ok(expanded
+            .parts
+            .iter()
+            .map(|part| part.path.clone())
+            .collect())
+    }
+
+    /// Уникальный подкаталог раскрытия: `<имя>-<pid>-<счётчик>-<наносек>`.
+    fn fresh_template_dir(&self, name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = self
+            .template_output_dir
+            .join(format!("{name}-{}-{counter}-{nanos}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Раскрывает шаблон в temp-каталог и открывает первую часть (body) как
+    /// текущую деталь. Возвращает пути всех созданных частей.
+    ///
+    /// # Errors
+    /// Неизвестный шаблон, параметр вне диапазона или нестроящаяся часть —
+    /// `Err`; состояние детали и плиты не меняется.
+    pub fn template_create(
+        &mut self,
+        id: &str,
+        params: &BTreeMap<String, f64>,
+    ) -> Result<Vec<PathBuf>, String> {
+        self.template_create_with(id, params, &BTreeMap::new())
+    }
+
+    /// [template_create] с явными переключателями (`variant`).
+    pub fn template_create_with(
+        &mut self,
+        id: &str,
+        params: &BTreeMap<String, f64>,
+        variants: &BTreeMap<String, String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let paths = self.expand_template_to_temp(id, params, variants)?;
+        if let Some(first) = paths.first() {
+            self.load_part(first).map_err(|err| err.to_string())?;
+        }
+        Ok(paths)
+    }
+
+    /// Раскрывает шаблон и кладёт все его части на плиту
+    /// (`plate_add` + автораскладка). Текущая деталь не меняется.
+    ///
+    /// # Errors
+    /// Неизвестный шаблон или параметр вне диапазона — `Err` без изменения
+    /// детали и плиты.
+    pub fn template_plate_add(
+        &mut self,
+        id: &str,
+        params: &BTreeMap<String, f64>,
+    ) -> Result<Vec<PathBuf>, String> {
+        self.template_plate_add_with(id, params, &BTreeMap::new())
+    }
+
+    /// [template_plate_add] с явными переключателями (`variant`).
+    pub fn template_plate_add_with(
+        &mut self,
+        id: &str,
+        params: &BTreeMap<String, f64>,
+        variants: &BTreeMap<String, String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let paths = self.expand_template_to_temp(id, params, variants)?;
+        for path in &paths {
+            self.plate_add(path)?;
+        }
+        self.plate_auto_layout()?;
+        Ok(paths)
+    }
+
     // ---- доступы для тестов и внешнего кода ----
 
     /// Загруженная деталь, если есть.
@@ -5697,6 +6015,10 @@ impl QcApp {
                 }
                 if ui.button("Новая деталь").clicked() {
                     action = PanelAction::NewPart;
+                    ui.close();
+                }
+                if ui.button("Шаблоны… (печать)").clicked() {
+                    action = PanelAction::TemplatesDialog;
                     ui.close();
                 }
                 ui.menu_button("Недавние", |ui| {
@@ -6169,8 +6491,8 @@ impl QcApp {
     }
 
     /// Центральный стартовый экран, пока деталь не открыта: заголовок,
-    /// «Новая деталь», «Открыть…» и список встроенных примеров.
-    fn start_screen(&self, ui: &mut egui::Ui) -> PanelAction {
+    /// «Новая деталь», «Открыть…», «Шаблоны…» и список встроенных примеров.
+    fn start_screen(&mut self, ui: &mut egui::Ui) -> PanelAction {
         let mut action = PanelAction::None;
         ui.vertical_centered(|ui| {
             ui.add_space(28.0);
@@ -6209,6 +6531,17 @@ impl QcApp {
                 .clicked()
             {
                 action = PanelAction::PlateDialog;
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    [240.0, 34.0],
+                    egui::Button::new("Шаблоны… (печать)"),
+                )
+                .on_hover_text("Каталог печатных шаблонов: задайте параметры и создайте деталь или отправьте части на плиту")
+                .clicked()
+            {
+                action = PanelAction::TemplatesDialog;
             }
             ui.add_space(16.0);
             ui.separator();
@@ -6615,6 +6948,273 @@ impl QcApp {
                             self.reload_parameters_editor();
                         }
                         Err(err) => self.params_editor.error = Some(err.to_string()),
+                    }
+                }
+            }
+            Dialog::Templates => {
+                if !self.templates.loaded && self.templates.cards.is_empty() {
+                    let _ = self.templates_list();
+                }
+                let cards = self.templates.cards.clone();
+                let mut values = self.templates.values.clone();
+                let mut variant_pick = self.templates.variant_pick.clone();
+                let mut create_request: Option<TemplateRequest> = None;
+                let mut plate_request: Option<TemplateRequest> = None;
+                let mut reload_requested = false;
+                egui::Window::new("Шаблоны печати")
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_width(680.0)
+                    .default_height(560.0)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(660.0);
+                        ui.label(
+                            "Готовые параметрические шаблоны: проверьте параметры, нажмите «Создать» (откроется первая часть) или «На плиту» (все части на стол).",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Обновить список").clicked() {
+                                reload_requested = true;
+                            }
+                            if let Some(message) = &self.templates.message {
+                                ui.colored_label(egui::Color32::from_rgb(90, 200, 120), message);
+                            }
+                        });
+                        if let Some(err) = &self.templates.error {
+                            ui.colored_label(egui::Color32::from_rgb(230, 110, 100), err);
+                        }
+                        ui.separator();
+                        if cards.is_empty() {
+                            ui.weak("Шаблоны не найдены. Проверьте каталог examples/templates.");
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("qc-templates-cards")
+                            .max_height(450.0)
+                            .show(ui, |ui| {
+                                for card in &cards {
+                                    let card_values = values.entry(card.name.clone()).or_default();
+                                    for param in &card.params {
+                                        card_values
+                                            .entry(param.name.clone())
+                                            .or_insert(param.default);
+                                    }
+                                    let picks = variant_pick.entry(card.name.clone()).or_default();
+                                    for variant in &card.variants {
+                                        picks
+                                            .entry(variant.name.clone())
+                                            .or_insert_with(|| variant.default.clone());
+                                    }
+                                    ui.group(|ui| {
+                                        ui.horizontal(|ui| {
+                                            // Превью-заглушка: контур корпуса/крышки; полноценный рендер не делаем.
+                                            let (preview_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(72.0, 52.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            {
+                                                let painter = ui.painter();
+                                                painter.rect_filled(
+                                                    preview_rect,
+                                                    4.0,
+                                                    egui::Color32::from_rgb(22, 28, 38),
+                                                );
+                                                let body = preview_rect.shrink(8.0);
+                                                painter.rect_stroke(
+                                                    body,
+                                                    2.0,
+                                                    egui::Stroke::new(
+                                                        1.2,
+                                                        egui::Color32::from_rgb(120, 170, 230),
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                if card.parts.len() > 1 {
+                                                    let lid = egui::Rect::from_min_size(
+                                                        body.left_top(),
+                                                        egui::vec2(body.width(), 7.0),
+                                                    );
+                                                    painter.rect_stroke(
+                                                        lid,
+                                                        2.0,
+                                                        egui::Stroke::new(
+                                                            1.0,
+                                                            egui::Color32::from_rgb(230, 180, 100),
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.heading(&card.title);
+                                                ui.label(format!(
+                                                    "{} · {} · частей: {}",
+                                                    card.name,
+                                                    card.kind,
+                                                    card.parts.len()
+                                                ));
+                                                ui.weak(&card.description);
+                                            });
+                                        });
+                                        ui.separator();
+                                        egui::CollapsingHeader::new(format!(
+                                            "Параметры ({})",
+                                            card.params.len()
+                                        ))
+                                        .id_salt(format!("qc-template-params-{}", card.name))
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(format!(
+                                                    "qc-template-params-scroll-{}",
+                                                    card.name
+                                                ))
+                                                .max_height(200.0)
+                                                .show(ui, |ui| {
+                                                    egui::Grid::new(format!(
+                                                        "qc-template-grid-{}",
+                                                        card.name
+                                                    ))
+                                                    .num_columns(2)
+                                                    .spacing([8.0, 4.0])
+                                                    .show(ui, |ui| {
+                                                        for param in &card.params {
+                                                            let value = card_values
+                                                                .entry(param.name.clone())
+                                                                .or_insert(param.default);
+                                                            let label = if param.label.is_empty() {
+                                                                param.name.clone()
+                                                            } else {
+                                                                format!(
+                                                                    "{} ({})",
+                                                                    param.label, param.name
+                                                                )
+                                                            };
+                                                            ui.label(label);
+                                                            let speed = if param.integer {
+                                                                1.0
+                                                            } else {
+                                                                param.step.max(0.05)
+                                                            };
+                                                            let mut drag =
+                                                                egui::DragValue::new(value)
+                                                                    .speed(speed);
+                                                            if param.integer {
+                                                                drag = drag.fixed_decimals(0);
+                                                            }
+                                                            if let (Some(min), Some(max)) =
+                                                                (param.min, param.max)
+                                                            {
+                                                                drag = drag.range(min..=max);
+                                                            }
+                                                            ui.add(drag);
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                                });
+                                        });
+                                        for variant in &card.variants {
+                                            let current = picks
+                                                .get(&variant.name)
+                                                .cloned()
+                                                .unwrap_or_else(|| variant.default.clone());
+                                            ui.horizontal(|ui| {
+                                                ui.label(format!("Вариант «{}»:", variant.name));
+                                                egui::ComboBox::from_id_salt(format!(
+                                                    "qc-template-variant-{}-{}",
+                                                    card.name, variant.name
+                                                ))
+                                                .selected_text(current.clone())
+                                                .show_ui(ui, |ui| {
+                                                    for option in &variant.options {
+                                                        let selected = picks
+                                                            .get(&variant.name)
+                                                            .map(String::as_str)
+                                                            == Some(option.as_str());
+                                                        if ui
+                                                            .selectable_label(selected, option)
+                                                            .clicked()
+                                                        {
+                                                            picks.insert(
+                                                                variant.name.clone(),
+                                                                option.clone(),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button("Создать")
+                                                .on_hover_text(
+                                                    "Раскрыть шаблон и открыть первую часть",
+                                                )
+                                                .clicked()
+                                            {
+                                                create_request = Some((
+                                                    card.name.clone(),
+                                                    card_values.clone(),
+                                                    picks.clone(),
+                                                ));
+                                            }
+                                            if ui
+                                                .button("На плиту")
+                                                .on_hover_text(
+                                                    "Добавить все части шаблона на плиту и разложить",
+                                                )
+                                                .clicked()
+                                            {
+                                                plate_request = Some((
+                                                    card.name.clone(),
+                                                    card_values.clone(),
+                                                    picks.clone(),
+                                                ));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                            });
+                        ui.separator();
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                    });
+                if !reload_requested {
+                    self.templates.values = values;
+                    self.templates.variant_pick = variant_pick;
+                }
+                if reload_requested {
+                    let _ = self.templates_list();
+                }
+                if let Some((id, params, variants)) = create_request {
+                    match self.template_create_with(&id, &params, &variants) {
+                        Ok(paths) => {
+                            self.templates.message =
+                                Some(format!("Шаблон «{id}» создан: {} частей", paths.len()));
+                            self.templates.error = None;
+                            self.dialog = Dialog::None;
+                        }
+                        Err(err) => {
+                            self.templates.error = Some(err);
+                            self.templates.message = None;
+                        }
+                    }
+                }
+                if let Some((id, params, variants)) = plate_request {
+                    match self.template_plate_add_with(&id, &params, &variants) {
+                        Ok(paths) => {
+                            self.templates.message = Some(format!(
+                                "На плиту добавлено {} частей шаблона «{id}»",
+                                paths.len()
+                            ));
+                            self.templates.error = None;
+                            self.dialog = Dialog::Plate;
+                        }
+                        Err(err) => {
+                            self.templates.error = Some(err);
+                            self.templates.message = None;
+                        }
                     }
                 }
             }
@@ -7225,6 +7825,7 @@ impl QcApp {
                     self.plate_path_input = path.display().to_string();
                 }
             }
+            PanelAction::TemplatesDialog => self.open_templates_dialog(),
             PanelAction::ImportStep => {
                 let path = PathBuf::from(self.import_path.trim());
                 if path.as_os_str().is_empty() {

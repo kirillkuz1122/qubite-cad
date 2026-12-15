@@ -3,6 +3,11 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Added
+- **GUI: шаблоны как продукт:** окно «Шаблоны печати» (меню «Файл», стартовый экран) с карточками из каталога `examples/templates`: название, тип, описание частей, миниатюра-заглушка (контур детали/крышки), поля числовых параметров с дефолтами и диапазонами из `template.json`, переключатели вариантов. **Создать** раскрывает шаблон в отдельный temp-каталог (`<tmp>/qubite-cad-templates/`) и открывает первую часть (`body`/`box`) как текущую деталь; **На плиту** добавляет все части шаблона на плиту с автораскладкой (`plate_add` + `plate_auto_layout`), не меняя текущую деталь. Публичные методы `QcApp::templates_list`, `template_create`, `template_create_with`, `template_plate_add`, `template_plate_add_with`, `set_templates_directory`, `set_template_output_dir`, `open_templates_dialog`; типы `TemplateCard`, `TemplateParamField`, `TemplateVariantField`. Ошибки неизвестного шаблона/параметра возвращают `Err` и не меняют деталь и плиту. Тесты `tests/gui.rs`; `docs/USAGE.md` §1.7, README шаблонов.
+
 ## [0.16.0] — 2026-12-15
 
 ### Added
