@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use qubite_cad::{
     command_catalog::CommandId,
     document::{ComponentKind, Document},
-    exact_sketch::{Anchor, Contour, Curve, CurveId, ExactSketch, LoopId, PointId},
+    exact_sketch::{Anchor, Contour, Curve, CurveId, ExactSketch, LoopId, PointId, SketchPlane},
     io::tessellate_mesh,
     part::{Feature, FeatureKind, Mode, Part, Profile},
 };
@@ -13,6 +13,14 @@ use serde_json::{Value, json};
 
 const MAX_REQUEST: usize = 96 * 1024;
 const MAX_FEATURES: usize = 24;
+const MAX_PART_PARAMETERS: usize = 16;
+const XY_PLANE: SketchPlane = SketchPlane {
+    origin: [0.0; 3],
+    normal: [0.0, 0.0, 1.0],
+    x_axis: [1.0, 0.0, 0.0],
+};
+const TOPOLOGY_EDIT_BLOCK: &str =
+    "В импортированном эскизе можно менять размеры, но нельзя добавлять или удалять контур.";
 const MAX_TRIANGLES: usize = 40_000;
 const EXPRESSION_EDIT_BLOCK: &str = "Эта операция содержит формулы. Их можно просмотреть, но редактирование в веб-версии пока недоступно.";
 
@@ -67,8 +75,13 @@ fn checked_part(doc: &Document) -> Result<&Part> {
     if part.features.is_empty() || part.features.len() > MAX_FEATURES || part.rollback.is_some() {
         return Err("История вне допуска web worker или перемотана.".into());
     }
-    if !part.parameters.is_empty() || !doc.parameters().is_empty() {
-        return Err("Именованные выражения пока не поддерживаются web worker.".into());
+    if !doc.parameters().is_empty()
+        || (!part.parameters.is_empty()
+            && (part.parameters.len() > MAX_PART_PARAMETERS
+                || part.features.len() != 1
+                || editable_exact(&part.features[0].kind).is_none()))
+    {
+        return Err("Именованные выражения поддерживаются только в одной точной операции XY (до 16 параметров).".into());
     }
     for f in &part.features {
         let supported = match &f.kind {
@@ -105,7 +118,7 @@ fn checked_part(doc: &Document) -> Result<&Part> {
 }
 
 fn bounded_sketch(sketch: &ExactSketch) -> bool {
-    sketch.plane.is_none()
+    (sketch.plane.is_none() || sketch.plane == Some(XY_PLANE))
         && (1..=16).contains(&sketch.points.len())
         && sketch.points.iter().all(|p| coords_ok(&p.xy))
         && (1..=12).contains(&sketch.outer.curves.len())
@@ -173,28 +186,85 @@ fn rect_sketch(x: f64, y: f64, circle: Option<[f64; 3]>) -> ExactSketch {
     }
 }
 
-/// Web-native rectangular XY topology; compare all persistent IDs and topology
-/// before rewriting, never normalize an arbitrary desktop sketch silently.
-fn editable_sketch(sketch: &ExactSketch) -> Option<([f64; 2], Option<[f64; 3]>)> {
-    let [x, y] = [
-        sketch.points.get(1)?.xy[0] * 2.,
-        sketch.points.get(2)?.xy[1] * 2.,
-    ];
-    if !extent_ok(x) || !extent_ok(y) {
+type RectProfile = ([f64; 2], Option<[f64; 3]>);
+
+/// Recognize a centered, axis-aligned rectangle from its directed ring,
+/// independent of desktop insertion order, winding, or identifier values.
+fn editable_sketch(sketch: &ExactSketch) -> Option<RectProfile> {
+    if !bounded_sketch(sketch) || sketch.outer.curves.len() != 4 {
         return None;
     }
+    let coords = |id| sketch.points.iter().find(|p| p.id == id).map(|p| p.xy);
+    let mut ring = Vec::with_capacity(4);
+    for edge in &sketch.outer.curves {
+        let Curve::Line { start, end, .. } = *edge else {
+            return None;
+        };
+        let [a, b] = [coords(start)?, coords(end)?];
+        if (a[0] == b[0]) == (a[1] == b[1]) {
+            return None;
+        }
+        ring.push((start, end, a));
+    }
+    for i in 0..4 {
+        if ring[i].1 != ring[(i + 1) % 4].0 {
+            return None;
+        }
+    }
+    let [rx, ry] = ring[0].2.map(f64::abs);
+    if !extent_ok(2. * rx) || !extent_ok(2. * ry) {
+        return None;
+    }
+    for corner in [[-rx, -ry], [rx, -ry], [rx, ry], [-rx, ry]] {
+        if !ring.iter().any(|entry| entry.2 == corner) {
+            return None;
+        }
+    }
     let circle = match sketch.holes.as_slice() {
-        [] => None,
-        [hole] => {
-            let [Curve::Circle { radius, .. }] = hole.curves.as_slice() else {
+        [] if sketch.points.len() == 4 => None,
+        [hole] if sketch.points.len() == 5 => {
+            let [Curve::Circle { center, radius, .. }] = hole.curves.as_slice() else {
                 return None;
             };
-            let [cx, cy] = sketch.points.get(4)?.xy;
+            if ring.iter().any(|entry| entry.0 == *center) {
+                return None;
+            }
+            let [cx, cy] = coords(*center)?;
             Some([cx, cy, *radius])
         }
         _ => return None,
     };
-    (rect_sketch(x, y, circle) == *sketch).then_some(([x, y], circle))
+    Some(([rx * 2., ry * 2.], circle))
+}
+
+fn web_owned_topology(sketch: &ExactSketch, dims: RectProfile) -> bool {
+    let ([x, y], circle) = dims;
+    *sketch == rect_sketch(x, y, circle)
+}
+
+/// Use the incoming numeric values as a dimension patch, never replace the
+/// imported topology with browser-local IDs or an implicit plane.
+fn resize_preserving_topology(original: &ExactSketch, dims: RectProfile) -> Result<ExactSketch> {
+    let ([x, y], circle) = dims;
+    let mut revised = original.clone();
+    let center = match (revised.holes.as_mut_slice(), circle) {
+        ([], None) => None,
+        ([hole], Some([cx, cy, r])) => {
+            let [Curve::Circle { center, radius, .. }] = hole.curves.as_mut_slice() else {
+                return Err(TOPOLOGY_EDIT_BLOCK.into());
+            };
+            *radius = r;
+            Some((*center, [cx, cy]))
+        }
+        _ => return Err(TOPOLOGY_EDIT_BLOCK.into()),
+    };
+    for p in &mut revised.points {
+        p.xy = match center {
+            Some((id, xy)) if p.id == id => xy,
+            _ => [x.copysign(p.xy[0]) / 2., y.copysign(p.xy[1]) / 2.],
+        };
+    }
+    Ok(revised)
 }
 
 fn editable_exact(kind: &FeatureKind) -> Option<([f64; 3], Option<[f64; 3]>)> {
@@ -263,7 +333,7 @@ fn own_rectangle(kind: &FeatureKind) -> Option<[f64; 3]> {
     }
 }
 
-fn revise(doc: Option<Document>, kind: FeatureKind, id: Option<u32>) -> Result<Document> {
+fn revise(doc: Option<Document>, mut kind: FeatureKind, id: Option<u32>) -> Result<Document> {
     match (doc, id) {
         (None, None) => {
             let part = Part::from_json(
@@ -295,8 +365,23 @@ fn revise(doc: Option<Document>, kind: FeatureKind, id: Option<u32>) -> Result<D
                     "Редактируется только прямоугольное выдавливание XY этого инструмента.".into(),
                 );
             }
-            if editable_exact(&f.kind).is_some() && editable_exact(&kind).is_none() {
-                return Err("Эскиз SketchV1 нельзя заменить устаревшим полигоном.".into());
+            if let FeatureKind::Extrude {
+                profile: Profile::SketchV1 { sketch: original },
+                ..
+            } = &f.kind
+            {
+                let prior = editable_sketch(original).ok_or(TOPOLOGY_EDIT_BLOCK)?;
+                let FeatureKind::Extrude {
+                    profile: Profile::SketchV1 { sketch: requested },
+                    ..
+                } = &mut kind
+                else {
+                    return Err("Эскиз SketchV1 нельзя заменить устаревшим полигоном.".into());
+                };
+                if !web_owned_topology(original, prior) {
+                    let dims = editable_sketch(requested).ok_or(TOPOLOGY_EDIT_BLOCK)?;
+                    **requested = resize_preserving_topology(original, dims)?;
+                }
             }
             f.kind = kind;
             doc.replace_part(doc.root(), part)
@@ -322,7 +407,15 @@ fn describe(doc: &Document) -> Result<Value> {
                 .then(|| own_rectangle(&f.kind))
                 .flatten()
                 .or_else(|| exact.map(|(rect, _)| rect));
+            let preserve_topology = match &f.kind {
+                FeatureKind::Extrude {
+                    profile: Profile::SketchV1 { sketch },
+                    ..
+                } => editable_sketch(sketch).is_some_and(|dims| !web_owned_topology(sketch, dims)),
+                _ => false,
+            };
             json!({
+                "preserve_topology": preserve_topology,
                 "id": f.id, "name":f.name.as_deref().unwrap_or(f.kind.display_name()),
                 "kind": f.kind.type_name(),
                 "rectangle": if has_formula { None } else { rectangle },
@@ -355,6 +448,51 @@ fn describe(doc: &Document) -> Result<Value> {
     }))
 }
 
+/// Container wrapping and canonical serialization may add defaults, but must
+/// not discard incoming fields or replace values with a normalized subset.
+fn retains_input(input: &Value, canonical: &Value) -> bool {
+    match (input, canonical) {
+        (Value::Object(a), Value::Object(b)) => a
+            .iter()
+            .all(|(key, value)| b.get(key).is_some_and(|other| retains_input(value, other))),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(left, right)| retains_input(left, right))
+        }
+        (Value::Number(a), Value::Number(b)) => {
+            a == b
+                || (a.is_f64() != b.is_f64()
+                    && a.as_f64() == b.as_f64()
+                    && a.as_f64()
+                        .is_some_and(|number| number.abs() <= 9_007_199_254_740_991.))
+        }
+        _ => input == canonical,
+    }
+}
+
+fn open_document(input: &str) -> Result<Document> {
+    let doc = Document::from_json(input).map_err(|_| "Проект CAD не читается.")?;
+    checked_part(&doc)?;
+    let value: Value = serde_json::from_str(input).map_err(|_| "Проект CAD не читается.")?;
+    let canonical: Value = serde_json::from_str(&doc.to_json().map_err(|err| err.to_string())?)
+        .map_err(|_| "Не удалось проверить сохранение проекта CAD.")?;
+    // A standalone Part is wrapped, not transformed into a different format
+    // of Part. Compare against the serialized root Part in the new container.
+    let output = if value.get("format").is_some() {
+        Some(&canonical)
+    } else {
+        canonical.pointer("/components/0/body/part")
+    };
+    if !output.is_some_and(|output| retains_input(&value, output)) {
+        return Err(
+            "Проект содержит данные, которые веб-редактор не может сохранить без потерь.".into(),
+        );
+    }
+    Ok(doc)
+}
+
 fn handle(request: Request) -> Result<Value> {
     if request.version != 1 {
         return Err("Неподдерживаемая версия транспорта CAD.".into());
@@ -363,12 +501,7 @@ fn handle(request: Request) -> Result<Value> {
         let id = CommandId::SolidExtrude;
         return Ok(json!({"version":1,"commands":[id.definition()]}));
     }
-    let doc = request
-        .document
-        .as_deref()
-        .map(Document::from_json)
-        .transpose()
-        .map_err(|_| "Проект CAD не читается.")?;
+    let doc = request.document.as_deref().map(open_document).transpose()?;
     let result = match request.action {
         Action::Describe => unreachable!(),
         Action::Open => doc.ok_or("Выберите файл проекта CAD.")?,
@@ -404,6 +537,11 @@ fn handle(request: Request) -> Result<Value> {
             let ([x, y], circle) = editable_sketch(&sketch).ok_or(
                 "Веб-редактор строит прямоугольник XY с одним круглым сквозным отверстием.",
             )?;
+            if !web_owned_topology(&sketch, ([x, y], circle)) {
+                return Err(
+                    "Изменение ожидает числовые размеры веб-профиля, а не замену топологии.".into(),
+                );
+            }
             if let Some([cx, cy, r]) = circle
                 && (cx.abs() + r + 0.01 > x / 2. || cy.abs() + r + 0.01 > y / 2.)
             {

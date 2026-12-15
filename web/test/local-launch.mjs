@@ -116,14 +116,18 @@ try {
   assert.deepEqual(profile.sketch.holes,[{id:2,curves:[{type:'circle',id:5,center:5,radius:5}]}]);
   assert.deepEqual(profile.sketch.points[4],{id:5,xy:[7,-3]});
   const withHole=await download('Скачать STL');
-  const view=new DataView(withHole.buffer,withHole.byteOffset,withHole.byteLength);
-  let vol=0,onCylinder=0;
-  for(let n=0;n<view.getUint32(80,true);n++){
-    const vertices=[0,1,2].map(j=>[0,1,2].map(k=>view.getFloat32(96+n*50+j*12+k*4,true)));
-    const [a,b,c]=vertices;
-    vol+=(a[0]*(b[1]*c[2]-b[2]*c[1])+a[1]*(b[2]*c[0]-b[0]*c[2])+a[2]*(b[0]*c[1]-b[1]*c[0]))/6;
-    onCylinder+=vertices.filter(([x,y])=>Math.abs(Math.hypot(x-7,y+3)-5)<.001).length;
+  function cylinderEvidence(stl,cx,cy,r){
+    const view=new DataView(stl.buffer,stl.byteOffset,stl.byteLength);
+    let vol=0,onCylinder=0;
+    for(let n=0;n<view.getUint32(80,true);n++){
+      const vertices=[0,1,2].map(j=>[0,1,2].map(k=>view.getFloat32(96+n*50+j*12+k*4,true)));
+      const [a,b,c]=vertices;
+      vol+=(a[0]*(b[1]*c[2]-b[2]*c[1])+a[1]*(b[2]*c[0]-b[0]*c[2])+a[2]*(b[0]*c[1]-b[1]*c[0]))/6;
+      onCylinder+=vertices.filter(([x,y])=>Math.abs(Math.hypot(x-cx,y-cy)-r)<.001).length;
+    }
+    return {vol,onCylinder};
   }
+  const {vol,onCylinder}=cylinderEvidence(withHole,7,-3,5);
   assert.ok(onCylinder>100,'STL contains a tessellated analytic cylinder at 7,-3');
   assert.ok(Math.abs(vol-(50*30-Math.PI*25)*12)<15,'cutout removes the expected material');
   await page.locator('input[type=file]').setInputFiles({name:'exact.qcad.json',mimeType:'application/json',buffer:exact});
@@ -149,11 +153,94 @@ try {
   assert.match(loaded.history[0].edit_blocked,/формулы/i);
   assert.equal(JSON.parse(loaded.document).components[0].body.part.features[0].profile.sketch.holes[0].curves[0].radius,'2+3');
   assert.match((await send({id:'solid.extrude',profile,height},expr,id)).error,/формулы/i);
+  const desktopPart = JSON.parse(await fs.readFile(new URL('./fixtures/desktop-circle-part.json',import.meta.url), 'utf8'));
+  const desktopFeature = desktopPart.features[0];
+  const nativeSketch = desktopFeature.profile.sketch;
+  const nativeHole = nativeSketch.holes[0].curves[0];
+  assert.deepEqual(nativeSketch.plane,{origin:[0,0,0],normal:[0,0,1],x_axis:[1,0,0]});
+  assert.equal(nativeHole.id,1);
+  assert.equal(nativeHole.center,1);
+  async function openFixture(name, content){
+    await page.locator('input[type=file]').setInputFiles({
+      name,mimeType:'application/json',buffer:Buffer.from(JSON.stringify(content)),
+    });
+    await page.getByText('Проект открыт.').waitFor();
+  }
+  await openFixture('desktop-circle-part.json',desktopPart);
+  await draw.click();
+  assert.ok(await page.getByRole('checkbox',{name:'Круглое сквозное отверстие'}).isDisabled());
+  assert.equal(await page.getByLabel('Центр X, мм').inputValue(),'7');
+  assert.equal(await page.getByLabel('Радиус, мм').inputValue(),'5');
+  await page.getByLabel('Ширина X, мм').fill('56');
+  await page.getByLabel('Центр Y, мм').fill('-2');
+  await page.getByLabel('Радиус, мм').fill('6');
+  await page.getByRole('button',{name:'Применить'}).click();
+  await page.getByText('Геометрия готова.',{exact:false}).waitFor();
+  const exchangeBytes=await download('Сохранить JSON');
+  if(process.env.QUBITE_EXCHANGE_OUTPUT)await fs.writeFile(process.env.QUBITE_EXCHANGE_OUTPUT,exchangeBytes);
+  const exchangeDoc=JSON.parse(exchangeBytes.toString());
+  const exchangePart=exchangeDoc.components[0].body.part;
+  const revised=exchangePart.features[0];
+  assert.equal(revised.id,desktopFeature.id);
+  assert.equal(exchangePart.next_feature_id,desktopPart.next_feature_id);
+  const expected=structuredClone(nativeSketch);
+  for(const anchor of expected.points){
+    if(anchor.id===nativeHole.center)anchor.xy=[7,-2];
+    else anchor.xy[0]=Math.sign(anchor.xy[0])*28;
+  }
+  expected.holes[0].curves[0].radius=6;
+  assert.deepEqual(revised.profile.sketch,expected,'desktop identity plane, loop winding, stable IDs and coordinates preserved');
+  const exchangeStl=await download('Скачать STL');
+  assert.deepEqual(parseSTL(exchangeStl.buffer.slice(exchangeStl.byteOffset,exchangeStl.byteOffset+exchangeStl.byteLength)).dimensions,[56,30,desktopFeature.height]);
+  const exchangedCylinder=cylinderEvidence(exchangeStl,7,-2,6);
+  assert.ok(exchangedCylinder.onCylinder>100);
+  assert.ok(Math.abs(exchangedCylinder.vol-(56*30-Math.PI*36)*desktopFeature.height)<15);
+  const removeHole=structuredClone(profile);
+  removeHole.sketch.points.pop();
+  delete removeHole.sketch.holes;
+  assert.match((await send({id:'solid.extrude',profile:removeHole,height},JSON.stringify(desktopPart),desktopFeature.id)).error,/нельзя добавлять или удалять/);
+  await openFixture('desktop-edited.qcad.json',exchangeDoc);
+  await draw.click();
+  assert.equal(await page.getByLabel('Радиус, мм').inputValue(),'6');
+  assert.equal(await page.getByLabel('Центр Y, мм').inputValue(),'-2');
+  await page.keyboard.press('Escape');
+  const parametric=structuredClone(desktopPart);
+  parametric.parameters={hole_radius:5};
+  parametric.features[0].profile.sketch.holes[0].curves[0].radius='hole_radius';
+  await openFixture('desktop-expression.json',parametric);
+  assert.ok(await draw.isDisabled());
+  await page.getByText('Эта операция содержит формулы.',{exact:false}).waitFor();
+  const formulaDoc=JSON.parse((await download('Сохранить JSON')).toString());
+  const fromFormula=formulaDoc.components[0].body.part;
+  assert.equal(fromFormula.features[0].profile.sketch.holes[0].curves[0].radius,'hole_radius');
+  assert.equal(Number(fromFormula.parameters.hole_radius),5);
+  assert.deepEqual(fromFormula.features[0].profile.sketch.plane,nativeSketch.plane);
+  assert.match((await send({id:'solid.extrude',profile,height},JSON.stringify(parametric),desktopFeature.id)).error,/формулы/i);
+  const otherPlane=structuredClone(desktopPart);
+  otherPlane.features[0].profile.sketch.plane.normal=[0,-1,0];
+  assert.match((await send({id:'document.open'},JSON.stringify(otherPlane))).error,/ограниченные/);
+  const opaque={vendor:{revision:1,annotations:['keep',null]}};
+  for(const [input,nested] of [[desktopPart,false],[exchangeDoc,true]]){
+    const unknown=structuredClone(input);
+    const part=nested?unknown.components[0].body.part:unknown;
+    part.features[0].opaque_vendor_metadata=opaque;
+    const source=JSON.stringify(unknown);
+    const refused=await send({id:'document.open'},source);
+    assert.match(refused.error,/без потерь/);
+    assert.equal(refused.document,undefined);
+    assert.match((await send({id:'solid.extrude',profile,height},source,desktopFeature.id)).error,/без потерь/);
+  }
+  const opaqueBare={...desktopPart,opaque_vendor_metadata:opaque};
+  await page.locator('input[type=file]').setInputFiles({
+    name:'opaque-part.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(opaqueBare)),
+  });
+  await page.getByText('Проект содержит данные, которые веб-редактор не может сохранить без потерь.').waitFor();
+  assert.equal(JSON.parse((await download('Сохранить JSON')).toString()).components[0].body.part.features[0].profile.sketch.holes[0].curves[0].radius,'hole_radius','failed import leaves previous project unchanged');
   assert.ok(!page.url().includes(token));
   assert.equal(await page.locator('meta[name=qubite-local]').count(),0);
   assert.deepEqual(failures,[]);assert.deepEqual(outside,[]);assert.deepEqual(consoleErrors,[]);
   console.log(JSON.stringify({browser:useFirefox?'Firefox':'Chromium',drawingMm:[50,30],solidMm:[50,30,12],
-    canonicalRoundTrip:true,exactHoleVolumeMm3:vol,formulaPreserved:true,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
+    canonicalRoundTrip:true,exactHoleVolumeMm3:vol,formulaPreserved:true,desktopPartExchange:true,exchangedStlVolumeMm3:exchangedCylinder.vol,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
 }finally{
   await browser?.close();
   if(server.exitCode===null){server.kill();await once(server,'exit');}
