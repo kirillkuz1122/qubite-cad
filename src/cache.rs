@@ -7,10 +7,10 @@
 //! либо пересчитывает только суффикс фич, изменившихся после ближайшего
 //! чекпоинта.
 //!
-//! Ключ — FNV-1a-подобный накопительный хэш разрешённых `Feature` +
-//! параметров + `base_dir` (для STEP-путей). При совпадении хэша состояние
-//! дополнительно сверяется целиком (`Vec<Feature>` + параметры + `base_dir`),
-//! поэтому коллизия не может отдать устаревшее тело.
+//! Чекпоинты одного построения делят снимок разрешённых фич. При поиске
+//! сравниваем фичи напрямую, без сериализации JSON и без риска коллизии.
+//! Чекпоинты после операции, читающей STEP, не сохраняются: результат зависит
+//! от содержимого внешнего файла, которое может измениться между вызовами.
 //!
 //! Кэш живёт в объекте и не глобальный: переживает между вызовами, но не
 //! течёт между разными деталями (ключ частично зависит от состояния `Part`).
@@ -43,14 +43,13 @@
 //! изменённых фич.
 
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cadrum::Solid;
 
 use crate::error::CadError;
-use crate::part::{Feature, ParamValue, Part, apply_kind};
+use crate::part::{Feature, FeatureKind, ParamValue, Part, apply_kind};
 
 /// Максимум тел-чекпоинтов в кэше по умолчанию.
 ///
@@ -63,9 +62,9 @@ pub const DEFAULT_MAX_ENTRIES: usize = 8;
 pub struct CacheStats {
     /// Сколько чекпоинтов хранится сейчас.
     pub entries: usize,
-    /// Сколько вызовов полностью удовлетворились кэшем (`features_built == 0`).
+    /// Сколько вызовов вернули тело из кэша без перестроения.
     pub hits: u64,
-    /// Сколько вызовов хоть что-то перестроили.
+    /// Сколько вызовов строили фичи или не вернули тело из кэша.
     pub misses: u64,
     /// Фич, реально применённых к телу в последнем вызове (без подавленных).
     pub features_built: usize,
@@ -73,21 +72,20 @@ pub struct CacheStats {
     pub features_reused: usize,
 }
 
+/// Снимок фич, общий для всех чекпоинтов одного построения.
+struct Snapshot {
+    features: Vec<Feature>,
+    parameters: BTreeMap<String, ParamValue>,
+    base_dir: Option<PathBuf>,
+}
+
 /// Чекпоинт: точное состояние истории и тело после `prefix_len` фич.
 struct Entry {
-    /// Накопительный хэш состояния (`prefix_keys`).
-    key: u64,
-    /// Сколько фич включено в это состояние (`= последний индекс + 1`).
+    snapshot: Arc<Snapshot>,
     prefix_len: usize,
-    /// Точная копия `features[0..prefix_len]` для сверки при попадании.
-    features: Vec<Feature>,
-    /// Точная копия `parameters` на момент построения.
-    parameters: BTreeMap<String, ParamValue>,
-    /// `base_dir` для разрешения относительных STEP-путей.
-    base_dir: Option<PathBuf>,
-    /// Тело после `prefix_len` фич (владелец; наружу отдаются `shallow()`-копии).
+    /// Сколько фич было применено (без подавленных).
+    applied: usize,
     solid: Solid,
-    /// Метка последнего использования (для вытеснения LRU).
     last_used: u64,
 }
 
@@ -161,57 +159,68 @@ impl EvalCache {
         }
     }
 
-    /// Строит всю деталь (как `Part::evaluate`) с переиспользованием кэша.
-    ///
-    /// # Errors
-    /// Как у [`EvalCache::evaluate_prefix`] с `prefix = features.len()`.
+    /// Строит деталь как [`Part::evaluate`], учитывая маркер отката и
+    /// возвращая ошибку при сбое любой активной фичи.
     pub fn evaluate(&mut self, part: &Part) -> Result<Solid, CadError> {
-        self.evaluate_prefix(part, part.features.len())
+        self.build(part, part.built_count(), false)
     }
 
-    /// Строит первые `prefix` фич (как `Part::evaluate_prefix`), переиспользуя
-    /// кэшированные чекпоинты.
-    ///
-    /// Пересчитываются только фичи после ближайшего совпавшего чекпоинта;
-    /// промежуточные тела снова запоминаются. Результат (объём/габариты)
-    /// совпадает с холодным `Part::evaluate_prefix`.
-    ///
-    /// # Errors
-    /// Как у `Part::evaluate_prefix`: при `prefix == 0` или когда ни одна
-    /// фича до маркера не построилась — [`CadError::InvalidParameter`];
-    /// геометрический сбой фичи — ошибка ядра.
+    /// Строит только первые `prefix` фич, независимо от маркера отката.
+    /// При сбое после успешной фичи возвращает последнее тело, как
+    /// [`Part::evaluate_prefix`].
     pub fn evaluate_prefix(&mut self, part: &Part, prefix: usize) -> Result<Solid, CadError> {
-        let bound = prefix.min(part.features.len());
-        let keys = prefix_keys(part, bound);
+        self.build(part, prefix.min(part.features.len()), true)
+    }
 
-        // Ищем самый длинный совпавший чекпоинт: от конца префикса вниз.
-        let mut reused = 0usize;
-        let mut start = 0usize;
-        let mut solid: Option<Solid> = None;
-        for p in (0..bound).rev() {
-            if let Some(index) = self.find_match(part, &keys, p) {
-                self.clock += 1;
-                self.entries[index].last_used = self.clock;
-                let shallow = self.entries[index].solid.shallow();
-                reused = p + 1;
-                start = p + 1;
-                solid = Some(shallow);
-                break;
-            }
+    fn build(&mut self, part: &Part, bound: usize, allow_partial: bool) -> Result<Solid, CadError> {
+        // Pattern/mirror reference a tool even when the source feature is disabled.
+        let cacheable = part.features[..bound]
+            .iter()
+            .position(|f| {
+                f.enabled
+                    && match f.kind {
+                        FeatureKind::Step { .. } => true,
+                        FeatureKind::Mirror { of, .. } | FeatureKind::LinearPattern { of, .. } => {
+                            part.features.get(of).is_some_and(|source| {
+                                matches!(source.kind, FeatureKind::Step { .. })
+                            })
+                        }
+                        _ => false,
+                    }
+            })
+            .unwrap_or(bound);
+        let mut reused = 0;
+        let mut start = 0;
+        let mut solid = None;
+        if let Some(index) = self.find_match(part, cacheable) {
+            self.clock += 1;
+            let entry = &mut self.entries[index];
+            entry.last_used = self.clock;
+            reused = entry.applied;
+            start = entry.prefix_len;
+            solid = Some(entry.solid.shallow());
         }
 
-        let mut built = 0usize;
-        let mut error: Option<CadError> = None;
-        for (i, &key) in keys.iter().enumerate().take(bound).skip(start) {
-            let feature = &part.features[i];
-            if !feature.enabled {
+        let mut snapshot = None;
+        let mut built = 0;
+        let mut error = None;
+        for i in start..bound {
+            if !part.features[i].enabled {
                 continue;
             }
             match apply_kind(solid.as_ref(), &part.features, i, part.base_dir.as_deref()) {
                 Ok(next) => {
                     built += 1;
-                    // Запоминаем чекпоинт после фичи `i`, продолжаем на владельце.
-                    self.store_checkpoint(part, key, i, &next);
+                    if i < cacheable {
+                        let snapshot = snapshot.get_or_insert_with(|| {
+                            Arc::new(Snapshot {
+                                features: part.features[..cacheable].to_vec(),
+                                parameters: part.parameters.clone(),
+                                base_dir: part.base_dir.clone(),
+                            })
+                        });
+                        self.store_checkpoint(snapshot, i + 1, reused + built, &next);
+                    }
                     solid = Some(next);
                 }
                 Err(err) => {
@@ -223,50 +232,77 @@ impl EvalCache {
 
         self.last_reused = reused;
         self.last_built = built;
-        if built == 0 {
+        if built == 0 && error.is_none() && solid.is_some() {
             self.hits += 1;
         } else {
             self.misses += 1;
         }
 
-        if let Some(solid) = solid {
-            return Ok(solid);
+        match (solid, error) {
+            (Some(solid), error) if allow_partial || error.is_none() => Ok(solid),
+            (_, Some(error)) => Err(error),
+            _ => Err(CadError::InvalidParameter(if allow_partial {
+                "ничего не построено: все фичи префикса подавлены".to_string()
+            } else {
+                "нет построенного тела: все фичи до маркера подавлены или rollback равен 0"
+                    .to_string()
+            })),
         }
-        if let Some(error) = error {
-            return Err(error);
-        }
-        Err(CadError::InvalidParameter(
-            "ничего не построено: все фичи префикса подавлены".to_string(),
-        ))
     }
 
-    /// Ищет чекпоинт, точно совпадающий с состоянием `part` после `p` фич.
-    fn find_match(&self, part: &Part, keys: &[u64], p: usize) -> Option<usize> {
-        self.entries.iter().position(|entry| {
-            entry.prefix_len == p + 1
-                && entry.key == keys[p]
-                && entry.parameters == part.parameters
-                && entry.base_dir == part.base_dir
-                && entry.features == part.features[..=p]
-        })
+    /// Выбирает длиннейший совпавший префикс. Один снимок сравнивается
+    /// лишь раз, даже если на него ссылаются все восемь чекпоинтов.
+    fn find_match(&self, part: &Part, bound: usize) -> Option<usize> {
+        let mut best_len = 0;
+        let mut best = None;
+        let mut compared: Vec<(&Arc<Snapshot>, usize)> = Vec::new();
+        // Свежие чекпоинты обычно длиннее: полное попадание не требует
+        // даже создавать список проверенных снимков.
+        for (index, entry) in self.entries.iter().enumerate().rev() {
+            if entry.prefix_len <= best_len || entry.prefix_len > bound {
+                continue;
+            }
+            let snapshot = &entry.snapshot;
+            if snapshot.parameters != part.parameters || snapshot.base_dir != part.base_dir {
+                continue;
+            }
+            let common = if let Some((_, len)) = compared
+                .iter()
+                .find(|(seen, _)| Arc::ptr_eq(seen, snapshot))
+            {
+                *len
+            } else {
+                let limit = entry.prefix_len;
+                let len = snapshot.features[..limit]
+                    .iter()
+                    .zip(&part.features[..limit])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                // Сохраняем только найденное расхождение: если весь
+                // префикс совпал, другой (более длинный) может отличаться.
+                if len < limit {
+                    compared.push((snapshot, len));
+                }
+                len
+            };
+            if common >= entry.prefix_len {
+                best = Some(index);
+                best_len = entry.prefix_len;
+                if best_len == bound {
+                    break;
+                }
+            }
+        }
+        best
     }
 
-    /// Сохраняет/обновляет чекпоинт после фичи `i`; при переполнении
-    /// вытесняет наименее использованный.
-    fn store_checkpoint(&mut self, part: &Part, key: u64, i: usize, solid: &Solid) {
-        let prefix_len = i + 1;
-        if let Some(index) = self.entries.iter().position(|entry| {
-            entry.prefix_len == prefix_len
-                && entry.key == key
-                && entry.parameters == part.parameters
-                && entry.base_dir == part.base_dir
-                && entry.features == part.features[..=i]
-        }) {
-            self.clock += 1;
-            self.entries[index].last_used = self.clock;
-            self.entries[index].solid = solid.shallow();
-            return;
-        }
+    fn store_checkpoint(
+        &mut self,
+        snapshot: &Arc<Snapshot>,
+        prefix_len: usize,
+        applied: usize,
+        solid: &Solid,
+    ) {
         if self.entries.len() >= self.max_entries
             && let Some((position, _)) = self
                 .entries
@@ -278,50 +314,13 @@ impl EvalCache {
         }
         self.clock += 1;
         self.entries.push(Entry {
-            key,
+            snapshot: Arc::clone(snapshot),
             prefix_len,
-            features: part.features[..=i].to_vec(),
-            parameters: part.parameters.clone(),
-            base_dir: part.base_dir.clone(),
+            applied,
             solid: solid.shallow(),
             last_used: self.clock,
         });
     }
-}
-
-/// Накопительные ключи состояния `features[0..bound]`: `keys[p]` — хэш
-/// состояния до фичи `p` включительно.
-fn prefix_keys(part: &Part, bound: usize) -> Vec<u64> {
-    let seed = state_seed(part);
-    let mut keys = Vec::with_capacity(bound.min(part.features.len()));
-    let mut running = seed;
-    for (index, feature) in part.features.iter().take(bound).enumerate() {
-        let mut hasher = DefaultHasher::new();
-        hasher.write_usize(index);
-        hasher.write_u8(u8::from(feature.enabled));
-        let kind = serde_json::to_vec(&feature.kind).unwrap_or_default();
-        hasher.write(&kind);
-        let feature_hash = hasher.finish();
-        // FNV-1a-подобное смешивание с накопленным значением.
-        running ^= feature_hash;
-        running = running.wrapping_mul(0x0000_0100_0000_01b3);
-        keys.push(running);
-    }
-    keys
-}
-
-/// Семя ключа: часть состояния, не входящая в фичи, но влияющая на геометрию —
-/// таблица параметров и `base_dir` (относительные STEP-пути).
-fn state_seed(part: &Part) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    let parameters = serde_json::to_vec(&part.parameters).unwrap_or_default();
-    hasher.write(&parameters);
-    hasher.write_u8(0xff);
-    if let Some(dir) = &part.base_dir {
-        hasher.write(dir.as_os_str().as_encoded_bytes());
-    }
-    hasher.write_u8(0xfe);
-    hasher.finish()
 }
 
 /// Compile-time проверка свойств потока, задокументированных модулем.

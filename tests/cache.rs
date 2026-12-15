@@ -294,3 +294,131 @@ fn repeated_evaluate_is_not_slower_than_cold() {
     }
     assert_eq!(stats(&cache).features_built, 0, "warm ничего не строит");
 }
+
+#[test]
+fn cached_edit_honors_rollback_but_explicit_prefix_can_go_beyond_it() {
+    let mut part = Part::from_json(FOUR).expect("part");
+    let mut cache = EvalCache::new();
+    cache.evaluate(&part).expect("fill entire timeline");
+    part.rollback = Some(2);
+    assert_same_body(
+        &part.evaluate().expect("rollback body"),
+        &cache.evaluate(&part).expect("cached rollback body"),
+        "rollback",
+    );
+    assert_eq!(stats(&cache).features_reused, 2);
+    assert_same_body(
+        &part.evaluate_prefix(4).expect("explicit prefix"),
+        &cache
+            .evaluate_prefix(&part, 4)
+            .expect("cached explicit prefix"),
+        "explicit prefix",
+    );
+    part.rollback = Some(0);
+    assert_eq!(
+        part.evaluate().unwrap_err().to_string(),
+        cache.evaluate(&part).unwrap_err().to_string(),
+    );
+}
+
+#[test]
+fn strict_cache_reports_suffix_failure_but_prefix_returns_last_valid_body() {
+    let mut part = Part::from_json(FOUR).expect("part");
+    let mut cache = EvalCache::new();
+    cache.evaluate(&part).expect("fill cache");
+    use qubite_cad::part::FeatureKind;
+    let FeatureKind::Cylinder { radius, .. } = &mut part.features[3].kind else {
+        unreachable!();
+    };
+    *radius = -1.0;
+    assert_eq!(
+        part.evaluate().unwrap_err().to_string(),
+        cache.evaluate(&part).unwrap_err().to_string(),
+    );
+    assert_same_body(
+        &part.evaluate_prefix(4).expect("uncached partial"),
+        &cache.evaluate_prefix(&part, 4).expect("cached partial"),
+        "failed suffix",
+    );
+}
+
+#[test]
+fn suppressed_features_do_not_count_toward_reuse() {
+    let mut part = Part::from_json(FOUR).expect("part");
+    part.features[1].enabled = false;
+    let mut cache = EvalCache::new();
+    cache.evaluate(&part).expect("fill cache");
+    cache.evaluate(&part).expect("reuse cache");
+    assert_eq!(cache.stats().features_reused, 3);
+    assert_eq!(cache.stats().features_built, 0);
+}
+
+#[test]
+fn step_replacement_and_removal_invalidate_only_dependent_suffix() {
+    use qubite_cad::{Solid, cadrum::DVec3, io::export_step};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("qc-cache-step-{}", std::process::id()));
+    fs::create_dir(&dir).expect("unique temp dir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let path = dir.join("external.step");
+    let export = |side: f64| {
+        let cube = Solid::cube(DVec3::new(1.0, 1.0, -1.0), DVec3::new(side, side, 11.0));
+        export_step(&cube, &path).expect("STEP");
+    };
+    export(4.0);
+    let doc = |step_active: bool| {
+        let mut features = vec![
+            serde_json::json!({"id": 1, "type": "cylinder", "height": 10, "radius": 20, "mode": "add"}),
+            serde_json::json!({"id": 2, "type": "step", "mode": "cut", "enabled": step_active, "path": "external.step"}),
+        ];
+        if !step_active {
+            // Mirror still reads its disabled source as a tool.
+            features.push(serde_json::json!({"id": 3, "type": "mirror", "of": 1, "plane": "yz"}));
+        }
+        let mut p = Part::from_json(
+            &serde_json::json!({"schema_version": 2, "name": "step refresh", "units": "mm", "features": features})
+                .to_string(),
+        )
+        .expect("part");
+        p.base_dir = Some(dir.clone());
+        p
+    };
+    let direct = doc(true);
+    let mirror = doc(false);
+    let mut direct_cache = EvalCache::new();
+    let mut mirror_cache = EvalCache::new();
+    let direct_before = direct_cache.evaluate(&direct).expect("direct before");
+    let mirror_before = mirror_cache.evaluate(&mirror).expect("mirror before");
+    export(6.0);
+    for (part, cache, before) in [
+        (&direct, &mut direct_cache, direct_before),
+        (&mirror, &mut mirror_cache, mirror_before),
+    ] {
+        let after = cache.evaluate(part).expect("replacement");
+        assert_same_body(
+            &part.evaluate().expect("uncached replacement"),
+            &after,
+            "replacement",
+        );
+        assert!((before.volume() - after.volume()).abs() > 1.0);
+        assert_eq!(cache.stats().features_reused, 1);
+        assert_eq!(cache.stats().features_built, 1);
+    }
+    fs::remove_file(path).expect("remove STEP");
+    assert!(direct_cache.evaluate(&direct).is_err());
+    assert!(mirror_cache.evaluate(&mirror).is_err());
+    assert_same_body(
+        &direct.evaluate_prefix(1).expect("pure prefix"),
+        &direct_cache
+            .evaluate_prefix(&direct, 2)
+            .expect("last good body"),
+        "STEP disappeared",
+    );
+}

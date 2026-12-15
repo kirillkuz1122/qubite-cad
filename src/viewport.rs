@@ -453,6 +453,10 @@ pub struct OffscreenRenderer {
     color_view: wgpu::TextureView,
     msaa_view: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
+    // MAP_READ буфер один на весь срок жизни таргета. render синхронный:
+    // предыдущий кадр уже скопирован в Vec и отображение снято.
+    readback: wgpu::Buffer,
+    bytes_per_row: u32,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     background: wgpu::RenderPipeline,
@@ -483,6 +487,14 @@ impl OffscreenRenderer {
             return Err(CadError::InvalidParameter(format!(
                 "viewport size {width}x{height} превышает предел адаптера {}",
                 limits.max_texture_dimension_2d
+            )));
+        }
+        let bytes_per_row = padded_bytes_per_row(width);
+        let readback_size = u64::from(bytes_per_row) * u64::from(height);
+        if readback_size > limits.max_buffer_size {
+            return Err(CadError::InvalidParameter(format!(
+                "viewport size {width}x{height}: буфер чтения {readback_size} байт превышает предел адаптера {}",
+                limits.max_buffer_size
             )));
         }
         let adapter_label = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
@@ -547,6 +559,13 @@ impl OffscreenRenderer {
                 view_formats: &[],
             })
             .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-readback"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport-camera"),
@@ -686,6 +705,8 @@ impl OffscreenRenderer {
             color_view,
             msaa_view,
             depth_view,
+            readback,
+            bytes_per_row,
             uniform,
             bind_group,
             background,
@@ -759,14 +780,6 @@ impl OffscreenRenderer {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
-        let bytes_per_row = padded_bytes_per_row(self.width);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("viewport-readback"),
-            size: u64::from(bytes_per_row) * u64::from(self.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -791,14 +804,20 @@ impl OffscreenRenderer {
                             b: 0.05,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        // Сохраняем только обычный таргет; при MSAA итог
+                        // уже находится в resolve_target.
+                        store: if resolve_target.is_some() {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -824,10 +843,10 @@ impl OffscreenRenderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
+                buffer: &self.readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
+                    bytes_per_row: Some(self.bytes_per_row),
                     rows_per_image: Some(self.height),
                 },
             },
@@ -839,31 +858,42 @@ impl OffscreenRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = readback.slice(..);
+        let slice = self.readback.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.device
+        let ready = self
+            .device
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| CadError::Viewport(format!("wgpu poll: {err}")))?;
-        receiver
-            .recv()
-            .map_err(|_| CadError::Viewport("wgpu map_async: канал закрыт".to_string()))?
-            .map_err(|err| CadError::Viewport(format!("wgpu map_async: {err}")))?;
+            .map_err(|err| CadError::Viewport(format!("wgpu poll: {err}")))
+            .and_then(|_| {
+                receiver
+                    .recv()
+                    .map_err(|_| CadError::Viewport("wgpu map_async: канал закрыт".to_string()))?
+                    .map_err(|err| CadError::Viewport(format!("wgpu map_async: {err}")))
+            });
+        if let Err(err) = ready {
+            self.readback.unmap();
+            return Err(err);
+        }
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|err| CadError::Viewport(format!("wgpu get_mapped_range: {err}")))?;
+        let mapped = match slice.get_mapped_range() {
+            Ok(mapped) => mapped,
+            Err(err) => {
+                self.readback.unmap();
+                return Err(CadError::Viewport(format!("wgpu get_mapped_range: {err}")));
+            }
+        };
         let row_bytes = (self.width * BYTES_PER_PIXEL) as usize;
-        let stride = bytes_per_row as usize;
+        let stride = self.bytes_per_row as usize;
         let mut pixels = Vec::with_capacity(row_bytes * self.height as usize);
         for row in 0..self.height as usize {
             let start = row * stride;
             pixels.extend_from_slice(&mapped[start..start + row_bytes]);
         }
         drop(mapped);
-        readback.unmap();
+        self.readback.unmap();
 
         Ok(pixels)
     }

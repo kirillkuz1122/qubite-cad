@@ -280,3 +280,23 @@ fn save_png_creates_file() {
 
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn repeated_odd_width_frames_keep_exact_pixels_and_owned_results() {
+    // Width 321 forces row padding in GPU readback.
+    let Some(mut renderer) = renderer(321, 177) else {
+        return;
+    };
+    let solid = cube(10.0);
+    let mesh = MeshData::from_solid(&solid, 0.1).expect("mesh");
+    let mut camera = fitted_camera(&solid);
+    let first = renderer.render(&mesh, &camera).expect("first frame");
+    let original = first.clone();
+    assert_eq!(first.len(), 321 * 177 * 4);
+    let again = renderer.render(&mesh, &camera).expect("same frame");
+    assert_eq!(first, again, "readback reuse must not alter pixels");
+    camera.orbit(0.7, 0.4);
+    let moved = renderer.render(&mesh, &camera).expect("camera moved");
+    assert_ne!(again, moved, "readback must not return a stale frame");
+    assert_eq!(first, original, "returned frames must remain owned");
+}
