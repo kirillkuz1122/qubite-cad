@@ -36,6 +36,30 @@ const CYLINDER_JSON: &str = r#"{
     ]
 }"#;
 
+/// Коробка 80×40×20, где `size[1]` задан выражением `width/2` (`width = 80`).
+const PARAM_BOX_JSON: &str = r#"{
+    "schema_version": 2,
+    "name": "плита",
+    "units": "mm",
+    "parameters": { "width": 80 },
+    "features": [
+        { "id": 1, "type": "box", "size": [80, "width/2", 20], "at": [0, 0, 0], "mode": "add" }
+    ]
+}"#;
+
+/// Деталь с маркером отката после первой фичи (вторая фича — за маркером).
+const ROLLBACK_JSON: &str = r#"{
+    "schema_version": 2,
+    "name": "куб с хвостом",
+    "units": "mm",
+    "rollback": 1,
+    "next_feature_id": 3,
+    "features": [
+        { "id": 1, "type": "box", "size": [10, 10, 10], "at": [0, 0, 0], "mode": "add" },
+        { "id": 2, "type": "box", "size": [4, 4, 4], "at": [0, 0, 10], "mode": "add" }
+    ]
+}"#;
+
 /// Уникальная пустая директория под `CARGO_TARGET_TMPDIR`.
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -202,6 +226,106 @@ fn save_part_writes_valid_json() {
     }
     part.evaluate()
         .expect("сохранённая деталь должна строиться");
+}
+
+#[test]
+fn gui_numeric_edit_clears_expression_source_before_save() {
+    let dir = scratch_dir("expr-edit");
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Box { size, .. } => {
+            assert!((size[0] - 80.0).abs() < 1e-9, "{size:?}");
+            assert!((size[1] - 40.0).abs() < 1e-9, "{size:?}");
+        }
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+
+    app.set_feature_param(0, "size_y", 50.0)
+        .expect("правка size_y должна применяться");
+
+    let path = dir.join("edited.json");
+    app.save_part(&path).expect("сохранение детали");
+    let text = std::fs::read_to_string(&path).expect("сохранённый JSON читается");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("валидный JSON");
+    assert_eq!(
+        value["features"][0]["size"][1],
+        serde_json::json!(50.0),
+        "старое выражение не должно перетирать число: {text}"
+    );
+    assert!(
+        value["features"][0]["size"][1].is_number(),
+        "size[1] должен быть числом: {}",
+        value["features"][0]["size"][1]
+    );
+    let reloaded = Part::from_json(&text).expect("сохранённая деталь разбирается");
+    assert_eq!(
+        reloaded.feature_expression_source(1),
+        None,
+        "источник выражения очищен"
+    );
+    match &reloaded.features[0].kind {
+        FeatureKind::Box { size, .. } => assert!((size[1] - 50.0).abs() < 1e-9, "{size:?}"),
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+}
+
+#[test]
+fn gui_apply_feature_edit_clears_expression_source() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(PARAM_BOX_JSON)
+        .expect("деталь с выражением загружается");
+    app.select_feature(Some(0)).expect("выбор фичи");
+    app.apply_feature_edit()
+        .expect("поля редактора применяются");
+
+    let json = app.part().expect("деталь").to_json().expect("to_json");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("валидный JSON");
+    assert_eq!(
+        value["features"][0]["size"][1],
+        serde_json::json!(40.0),
+        "редактор сохраняет разрешённое число, а не выражение: {json}"
+    );
+    assert!(value["features"][0]["size"][1].is_number());
+}
+
+#[test]
+fn gui_set_feature_mode_rejects_invalid_first_feature() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(CUBE_JSON)
+        .expect("куб должен загружаться");
+    let before = app.part().expect("деталь").clone();
+    let volume_before = app.volume().expect("объём до правки");
+
+    let err = app
+        .set_feature_mode(0, Mode::Cut)
+        .expect_err("cut у первой фичи должен отвергаться");
+    println!("ожидаемая ошибка: {err}");
+    assert!(
+        matches!(app.status(), Status::Error(_)),
+        "статус: {:?}",
+        app.status()
+    );
+    assert_eq!(
+        app.part().expect("деталь"),
+        &before,
+        "деталь не должна меняться при ошибке режима"
+    );
+    assert!(
+        (app.volume().expect("объём после ошибки") - volume_before).abs() < 1e-9,
+        "объём не должен меняться"
+    );
+    match &app.part().expect("деталь").features[0].kind {
+        FeatureKind::Box { mode, .. } => assert_eq!(*mode, Mode::Add),
+        other => panic!("ожидался Box, получено {other:?}"),
+    }
+
+    assert!(
+        app.set_feature_mode(0, Mode::Intersect).is_err(),
+        "intersect у первой фичи тоже отвергается"
+    );
+    assert_eq!(app.part().expect("деталь"), &before);
 }
 
 #[test]
@@ -947,6 +1071,81 @@ fn gui_add_bolt_hole_pushes_undo_and_rebuilds() {
         "неизвестный крепёж не добавляется"
     );
     assert_eq!(app.part().expect("деталь").features.len(), 1);
+}
+
+#[test]
+fn gui_add_bolt_hole_after_rollback_activates_feature() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(ROLLBACK_JSON)
+        .expect("деталь с маркером отката загружается");
+    assert_eq!(app.part().expect("деталь").rollback, Some(1));
+    assert!((app.volume().expect("объём построенного префикса") - 1000.0).abs() < 1e-6);
+
+    app.add_bolt_hole("M3", true, None, [0.0, 0.0])
+        .expect("отверстие вставляется перед маркером отката");
+
+    let part = app.part().expect("деталь");
+    assert_eq!(part.features.len(), 3, "фича добавилась в историю");
+    assert_eq!(part.rollback, Some(2), "маркер сдвинулся за новой фичей");
+    assert!(
+        matches!(part.features[1].kind, FeatureKind::Hole { .. }),
+        "новая фича стоит на месте маркера: {:?}",
+        part.features[1].kind
+    );
+    assert_eq!(
+        part.features[1].name.as_deref(),
+        Some("Отверстие M3"),
+        "подпись новой фичи"
+    );
+    assert_eq!(part.features[2].id, 2, "старая фича сдвинулась за маркер");
+
+    let expected = 1000.0 - std::f64::consts::PI * 1.6_f64.powi(2) * 10.0;
+    let volume = app.volume().expect("объём после отверстия");
+    assert!(
+        (volume - expected).abs() < expected * 1e-6,
+        "объём {volume}, ожидалось {expected}"
+    );
+    assert_eq!(app.selected_feature(), Some(1), "выбрана новая фича");
+    assert!(app.can_undo(), "снимок для undo создан");
+}
+
+#[test]
+fn gui_finish_sketch_after_rollback_activates_extrude() {
+    let mut app = QcApp::new(None);
+    app.load_part_str(ROLLBACK_JSON)
+        .expect("деталь с маркером отката загружается");
+
+    app.start_sketch();
+    {
+        let editor = app.sketch_editor_mut().expect("редактор эскиза");
+        editor.set_tool(SketchTool::Circle);
+        editor.click_at([0.0, 0.0]).expect("центр");
+        editor.click_at([2.0, 0.0]).expect("r=2");
+        editor.height = 5.0;
+        editor.mode = Mode::Cut;
+    }
+    app.finish_sketch().expect("вырез вставляется в историю");
+
+    let part = app.part().expect("деталь");
+    assert_eq!(part.features.len(), 3);
+    assert_eq!(part.rollback, Some(2), "маркер сдвинулся за выдавливанием");
+    assert!(
+        matches!(
+            part.features[1].kind,
+            FeatureKind::Extrude {
+                mode: Mode::Cut,
+                ..
+            }
+        ),
+        "новая фича активна: {:?}",
+        part.features[1].kind
+    );
+    let expected = 1000.0 - std::f64::consts::PI * 4.0 * 5.0;
+    let volume = app.volume().expect("объём после выреза");
+    assert!(
+        (volume - expected).abs() < expected * 1e-6,
+        "объём {volume}, ожидалось {expected}"
+    );
 }
 
 #[test]
