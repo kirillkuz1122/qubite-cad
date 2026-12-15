@@ -16,14 +16,13 @@ impl QcApp {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.0);
+                    appearance::dotted_mark(ui);
                     ui.heading(egui::RichText::new("Qubite CAD").size(34.0));
                     ui.add_space(12.0);
                     ui.heading("Создайте первую деталь");
                     ui.label("Нарисуйте контур, задайте толщину и сохраните модель.");
                     ui.add_space(12.0);
-                    if ui
-                        .add_sized([240.0, 38.0], egui::Button::new("Начать с эскиза"))
-                        .clicked()
+                    if appearance::primary(ui, "Начать с эскиза", [240.0, 44.0], true).clicked()
                     {
                         action = PanelAction::StartFirstPart;
                     }
