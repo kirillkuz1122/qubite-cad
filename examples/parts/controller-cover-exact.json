@@ -1,0 +1,83 @@
+{
+  "schema_version": 2,
+  "name": "Крышка контроллера с вырезом дисплея",
+  "units": "mm",
+  "parameters": {
+    "case_w": 80,
+    "case_h": 48,
+    "corner_r": 5,
+    "screen_w": 48,
+    "screen_h": 25,
+    "mount_x": 32,
+    "mount_r": 2.5,
+    "wall": 3
+  },
+  "features": [
+    {
+      "id": 1,
+      "type": "extrude",
+      "height": "wall",
+      "profile": {
+        "type": "sketch_v1",
+        "sketch": {
+          "points": [
+            {"id": 1, "xy": ["-case_w/2+corner_r", "-case_h/2"]},
+            {"id": 2, "xy": ["case_w/2-corner_r", "-case_h/2"]},
+            {"id": 3, "xy": ["case_w/2-corner_r+corner_r/sqrt(2)", "-case_h/2+corner_r-corner_r/sqrt(2)"]},
+            {"id": 4, "xy": ["case_w/2", "-case_h/2+corner_r"]},
+            {"id": 5, "xy": ["case_w/2", "case_h/2-corner_r"]},
+            {"id": 6, "xy": ["case_w/2-corner_r+corner_r/sqrt(2)", "case_h/2-corner_r+corner_r/sqrt(2)"]},
+            {"id": 7, "xy": ["case_w/2-corner_r", "case_h/2"]},
+            {"id": 8, "xy": ["-case_w/2+corner_r", "case_h/2"]},
+            {"id": 9, "xy": ["-case_w/2+corner_r-corner_r/sqrt(2)", "case_h/2-corner_r+corner_r/sqrt(2)"]},
+            {"id": 10, "xy": ["-case_w/2", "case_h/2-corner_r"]},
+            {"id": 11, "xy": ["-case_w/2", "-case_h/2+corner_r"]},
+            {"id": 12, "xy": ["-case_w/2+corner_r-corner_r/sqrt(2)", "-case_h/2+corner_r-corner_r/sqrt(2)"]},
+            {"id": 13, "xy": ["-screen_w/2", "-screen_h/2"]},
+            {"id": 14, "xy": ["screen_w/2", "-screen_h/2"]},
+            {"id": 15, "xy": ["screen_w/2", "screen_h/2"]},
+            {"id": 16, "xy": ["-screen_w/2", "screen_h/2"]},
+            {"id": 17, "xy": ["-mount_x", 0]},
+            {"id": 18, "xy": ["mount_x", 0]}
+          ],
+          "outer": {
+            "id": 1,
+            "curves": [
+              {"type": "line", "id": 1, "start": 1, "end": 2},
+              {"type": "arc", "id": 2, "start": 2, "through": 3, "end": 4},
+              {"type": "line", "id": 3, "start": 4, "end": 5},
+              {"type": "arc", "id": 4, "start": 5, "through": 6, "end": 7},
+              {"type": "line", "id": 5, "start": 7, "end": 8},
+              {"type": "arc", "id": 6, "start": 8, "through": 9, "end": 10},
+              {"type": "line", "id": 7, "start": 10, "end": 11},
+              {"type": "arc", "id": 8, "start": 11, "through": 12, "end": 1}
+            ]
+          },
+          "holes": [
+            {
+              "id": 2,
+              "curves": [
+                {"type": "line", "id": 9, "start": 13, "end": 14},
+                {"type": "line", "id": 10, "start": 14, "end": 15},
+                {"type": "line", "id": 11, "start": 15, "end": 16},
+                {"type": "line", "id": 12, "start": 16, "end": 13}
+              ]
+            },
+            {
+              "id": 3,
+              "curves": [
+                {"type": "circle", "id": 13, "center": 17, "radius": "mount_r"}
+              ]
+            },
+            {
+              "id": 4,
+              "curves": [
+                {"type": "circle", "id": 14, "center": 18, "radius": "mount_r"}
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
