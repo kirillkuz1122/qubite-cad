@@ -1,5 +1,7 @@
 //! Transport-neutral placement editing. This does not rebuild or solve geometry.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -111,6 +113,7 @@ enum Change {
     Insert {
         parent: ComponentId,
         instance: Instance,
+        embedded: Option<Arc<super::Component>>,
     },
     Pose {
         parent: ComponentId,
@@ -159,6 +162,42 @@ impl AssemblySession {
         Ok(results)
     }
 
+    /// Atomically create an embedded definition and its first root placement.
+    /// Undo removes both; redo restores both IDs without rewinding counters.
+    pub fn embed_part(
+        &mut self,
+        part: crate::part::Part,
+        pose: Pose,
+    ) -> Result<InstanceId, DocumentError> {
+        if part
+            .features
+            .iter()
+            .any(|f| matches!(f.kind, crate::part::FeatureKind::Step { .. }))
+        {
+            return Err(DocumentError::invalid(
+                "embedded part",
+                "linked STEP features are not supported",
+            ));
+        }
+        let mut candidate = self.clone();
+        let name = part.name.clone();
+        let parent = candidate.document.root();
+        let component = candidate.document.add_part(&name, part)?;
+        let id = candidate
+            .document
+            .add_instance(parent, component, name, pose)?;
+        candidate.document.occurrences()?;
+        let instance = candidate.instance(parent, id)?.clone();
+        let embedded = Arc::new(candidate.document.component(component)?.clone());
+        candidate.record(Change::Insert {
+            parent,
+            instance,
+            embedded: Some(embedded),
+        });
+        *self = candidate;
+        Ok(id)
+    }
+
     fn apply(&mut self, edit: AssemblyEdit) -> Result<AssemblyEditResult, DocumentError> {
         let (change, result) = match edit {
             AssemblyEdit::Insert {
@@ -171,7 +210,11 @@ impl AssemblySession {
                 self.document.occurrences()?;
                 let instance = self.instance(parent, id)?.clone();
                 (
-                    Change::Insert { parent, instance },
+                    Change::Insert {
+                        parent,
+                        instance,
+                        embedded: None,
+                    },
                     AssemblyEditResult::Insert { instance: id },
                 )
             }
@@ -196,13 +239,17 @@ impl AssemblySession {
             AssemblyEdit::Undo {} => return self.undo(),
             AssemblyEdit::Redo {} => return self.redo(),
         };
+        self.record(change);
+        Ok(result)
+    }
+
+    fn record(&mut self, change: Change) {
         self.redo.clear();
         // Keep a finite history even for a long-lived native client.
         if self.undo.len() == MAX_ASSEMBLY_EDITS {
             self.undo.remove(0);
         }
         self.undo.push(change);
-        Ok(result)
     }
 
     fn instance(&self, parent: ComponentId, id: InstanceId) -> Result<&Instance, DocumentError> {
@@ -221,8 +268,15 @@ impl AssemblySession {
             .pop()
             .ok_or_else(|| DocumentError::invalid("history", "nothing to undo in this session"))?;
         let instance = match &change {
-            Change::Insert { parent, instance } => {
+            Change::Insert {
+                parent,
+                instance,
+                embedded,
+            } => {
                 self.document.remove_instance(*parent, instance.id)?;
+                if let Some(component) = embedded {
+                    self.document.remove_component(component.id)?;
+                }
                 instance.id
             }
             Change::Pose {
@@ -246,7 +300,14 @@ impl AssemblySession {
             .pop()
             .ok_or_else(|| DocumentError::invalid("history", "nothing to redo in this session"))?;
         let instance = match &change {
-            Change::Insert { parent, instance } => {
+            Change::Insert {
+                parent,
+                instance,
+                embedded,
+            } => {
+                if let Some(component) = embedded {
+                    self.document.project.components.push((**component).clone());
+                }
                 // LIFO redo restores an earlier validated insertion in its original
                 // position. The persistent allocator is never rewound.
                 let ComponentKind::Assembly { instances } =

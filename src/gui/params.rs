@@ -57,6 +57,7 @@ pub(crate) enum PanelAction {
     DeleteSelected,
     RequestDeleteSelected,
     NewEmpty,
+    NewAssembly,
     OpenPalette,
     BeginOperation(StudioOperation),
     PreviewOperation,

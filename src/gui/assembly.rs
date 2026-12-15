@@ -7,6 +7,8 @@ use crate::document::{
 
 use super::*;
 
+mod embedding;
+use embedding::EmbedDraft;
 mod insertion;
 use insertion::InsertPlacement;
 
@@ -20,6 +22,7 @@ pub(super) struct AssemblyWorkspace {
     selected: Option<Vec<InstanceId>>,
     xyz: [String; 3],
     insertion: Option<InsertPlacement>,
+    embedding: Option<EmbedDraft>,
     pub(super) bounds: Option<Bounds>,
 }
 
@@ -162,6 +165,15 @@ impl QcApp {
         path: &Path,
         doc: Document,
     ) -> Result<(), CadError> {
+        self.install_assembly(Some(path), doc)
+    }
+
+    pub(super) fn new_assembly_document(&mut self) -> Result<(), CadError> {
+        let doc = Document::new_assembly("Новая сборка").map_err(document_error)?;
+        self.install_assembly(None, doc)
+    }
+
+    fn install_assembly(&mut self, path: Option<&Path>, doc: Document) -> Result<(), CadError> {
         let candidate = (|| {
             let session = AssemblySession::new(doc).map_err(document_error)?;
             let (leaves, mesh, bounds) = leaf_geometry(&session)?;
@@ -172,6 +184,7 @@ impl QcApp {
                     selected: None,
                     xyz: Default::default(),
                     insertion: None,
+                    embedding: None,
                     bounds,
                 },
                 mesh,
@@ -189,9 +202,13 @@ impl QcApp {
         self.assembly = Some(assembly);
         self.palette_open = false;
         self.mesh = Some(mesh);
-        self.path_input = path.display().to_string();
-        self.part_path = Some(path.to_path_buf());
-        self.remember_recent(path);
+        if let Some(path) = path {
+            self.path_input = path.display().to_string();
+            self.part_path = Some(path.to_path_buf());
+            self.remember_recent(path);
+        } else {
+            self.unsaved = true;
+        }
         self.status = Status::Ok(format!("Сборка: {count} размещённых деталей"));
         Ok(())
     }
@@ -204,10 +221,25 @@ impl QcApp {
         let results = candidate
             .apply_batch(vec![edit])
             .map_err(|e| CadError::InvalidParameter(e.to_string()))?;
+        let selected = match &results[..] {
+            [AssemblyEditResult::Insert { instance }] => Some(*instance),
+            _ => None,
+        };
+        self.commit_assembly_session(candidate, selected)
+    }
+
+    fn commit_assembly_session(
+        &mut self,
+        candidate: AssemblySession,
+        selected: Option<InstanceId>,
+    ) -> Result<(), CadError> {
         let (leaves, mesh, bounds) = leaf_geometry(&candidate)?;
+        let Some(workspace) = &mut self.assembly else {
+            return Ok(());
+        };
         let added_geometry = leaves.len() > workspace.leaves.len();
-        if let [AssemblyEditResult::Insert { instance }] = &results[..] {
-            workspace.selected = Some(vec![*instance]);
+        if let Some(instance) = selected {
+            workspace.selected = Some(vec![instance]);
         }
         workspace.session = candidate;
         workspace.leaves = leaves;
@@ -252,6 +284,11 @@ impl QcApp {
         let mut action = PanelAction::None;
         let mut edit = None;
         let mut open_insert = false;
+        let mut open_embed = false;
+        let embedding_open = self
+            .assembly
+            .as_ref()
+            .is_some_and(|workspace| workspace.embedding.is_some());
         let insertion_open = self
             .assembly
             .as_ref()
@@ -259,6 +296,9 @@ impl QcApp {
         egui::Panel::top("qc-assembly-toolbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Сборка");
+                if ui.button("Новая сборка").clicked() {
+                    action = PanelAction::NewAssembly;
+                }
                 if ui.button("Открыть файл…").clicked() {
                     action = PanelAction::OpenDialog;
                 }
@@ -271,12 +311,19 @@ impl QcApp {
                 ui.separator();
                 let can_insert = self.dialog == Dialog::None
                     && !insertion_open
+                    && !embedding_open
                     && self
                         .assembly
                         .as_ref()
                         .is_some_and(AssemblyWorkspace::can_insert_part);
                 open_insert = ui
                     .add_enabled(can_insert, egui::Button::new("Вставить деталь…"))
+                    .clicked();
+                open_embed = ui
+                    .add_enabled(
+                        self.dialog == Dialog::None && !insertion_open && !embedding_open,
+                        egui::Button::new("Встроить деталь…"),
+                    )
                     .clicked();
                 ui.separator();
                 if ui.button("Отменить размещение").clicked() {
@@ -374,6 +421,14 @@ impl QcApp {
                 action = view;
             }
         });
+        if open_embed && let Some(workspace) = &mut self.assembly {
+            workspace.embedding = Some(EmbedDraft::default());
+        }
+        if embedding_open || open_embed {
+            self.embed_ui(ui.ctx());
+            self.flush_close(ui.ctx());
+            return;
+        }
         if open_insert && let Some(workspace) = &mut self.assembly {
             workspace.insertion = Some(InsertPlacement::default());
         }
@@ -779,6 +834,129 @@ mod tests {
         assert_eq!(instances[2].component, instances[3].component);
         assert_eq!(instances[3].component, ComponentId(3));
         assert_ne!(instances[2].id, instances[3].id);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn native_creates_assembly_and_embeds_a_standalone_part() {
+        let marker = format!(
+            "qc-create-assembly-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(marker);
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("mount.part.json");
+        let bad = dir.join("linked.part.json");
+        let saved = dir.join("new.qcad.json");
+        let input = r#"{"schema_version":2,"name":"Embedded bracket","units":"mm","parameters":{"width":24},"features":[{"id":7,"type":"box","size":["width",12,5]}]}"#;
+        std::fs::write(&source, input).unwrap();
+        std::fs::write(&bad, r#"{"schema_version":2,"name":"Linked","features":[{"type":"step","id":9,"enabled":false,"path":"never-read.step"},{"type":"box","id":10,"size":[1,2,3]}]}"#).unwrap();
+
+        let mut app = QcApp::new(None);
+        app.new_part().unwrap();
+        let mut ui = Ui {
+            app,
+            ctx: egui::Context::default(),
+            frame: FullOutput::default(),
+        };
+        ui.idle();
+        for decision in ["Отмена", "Не сохранять"] {
+            ui.click("Файл");
+            ui.click("Новая сборка");
+            assert!(ui.app.pending_unsaved().is_some());
+            ui.click(decision);
+            if decision == "Отмена" {
+                assert!(ui.app.part.is_some());
+            }
+        }
+        let empty = ui.app.assembly.as_ref().unwrap();
+        assert_eq!(empty.document().components().len(), 1);
+        assert!(empty.leaves.is_empty() && ui.app.part_path.is_none());
+        assert!(ui.app.has_unsaved_changes());
+        let empty_eye = ui.app.camera.eye;
+
+        ui.click("Встроить деталь…");
+        ui.click("Отмена");
+        assert_eq!(
+            ui.app
+                .assembly
+                .as_ref()
+                .unwrap()
+                .document()
+                .components()
+                .len(),
+            1
+        );
+        ui.click("Встроить деталь…");
+        ui.replace_text("Путь к part.json", bad.to_str().unwrap());
+        ui.click("Встроить в сборку");
+        let empty = ui.app.assembly.as_ref().unwrap();
+        assert!(empty.embedding.is_some());
+        assert_eq!(empty.document().components().len(), 1);
+        assert!(empty.leaves.is_empty());
+        ui.click("Отмена");
+
+        ui.click("Встроить деталь…");
+        ui.replace_text("Путь к part.json", source.to_str().unwrap());
+        ui.click("Встроить в сборку");
+        let assembly = ui.app.assembly.as_ref().unwrap();
+        assert!(assembly.embedding.is_none());
+        assert_eq!(assembly.document().components().len(), 2);
+        let leaf = assembly.selected_leaf().unwrap();
+        assert_eq!(leaf.path, [InstanceId(1)]);
+        assert_eq!(leaf.local, Pose::IDENTITY);
+        let (lo, hi) = leaf.bounds;
+        assert!(((hi[0] - lo[0]) - 24.).abs() < 1e-4);
+        assert!(((hi[1] - lo[1]) - 12.).abs() < 1e-4);
+        assert!(((hi[2] - lo[2]) - 5.).abs() < 1e-4);
+        assert!(ui.app.mesh.as_ref().is_some_and(|mesh| !mesh.is_empty()));
+        assert_ne!(
+            ui.app.camera.eye, empty_eye,
+            "first solid refits the empty viewport"
+        );
+        for axis in 0..3 {
+            assert!((ui.app.camera.target[axis] - (lo[axis] + hi[axis]) * 0.5).abs() < 1e-4);
+        }
+        ui.click("Отменить размещение");
+        let empty = ui.app.assembly.as_ref().unwrap();
+        assert!(empty.leaves.is_empty());
+        assert_eq!(empty.document().components().len(), 1);
+        ui.click("Повторить размещение");
+        assert_eq!(
+            ui.app
+                .assembly
+                .as_ref()
+                .unwrap()
+                .selected_leaf()
+                .unwrap()
+                .path,
+            [InstanceId(1)]
+        );
+        ui.click("Сохранить новую копию…");
+        ui.replace_text("assembly-copy.qcad.json", saved.to_str().unwrap());
+        ui.click("Сохранить");
+        assert!(saved.is_file(), "{:?}", ui.app.status);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), input);
+        let canonical = std::fs::read_to_string(&saved).unwrap();
+        assert!(!canonical.contains(source.to_str().unwrap()));
+        std::fs::remove_file(source).unwrap();
+
+        let reopened = QcApp::new(Some(saved.clone()));
+        let placed = reopened.assembly.as_ref().unwrap();
+        assert_eq!(placed.leaves[0].bounds, (lo, hi));
+        assert_eq!(placed.leaves[0].path, [InstanceId(1)]);
+        let doc = Document::from_file(&saved).unwrap();
+        let bodies = doc.build_bodies().unwrap();
+        assert!((bodies[0].solid.volume() - 1440.).abs() < 1e-6);
+        let embedded = doc.component(ComponentId(2)).unwrap();
+        let ComponentKind::Part { part, .. } = &embedded.body else {
+            panic!("expected embedded definition")
+        };
+        assert_eq!(part.features[0].id, 7);
+        assert!(part.feature_expression_source(7).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
