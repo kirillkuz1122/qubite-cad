@@ -27,33 +27,90 @@ fn parent(path: &Path) -> Result<PathBuf, DocumentError> {
     fs::canonicalize(dir).map_err(|e| io(dir, e))
 }
 
+fn read_document_text(path: &Path) -> Result<String, DocumentError> {
+    let file = File::open(path).map_err(|e| io(path, e))?;
+    if file.metadata().map_err(|e| io(path, e))?.len() > MAX_DOCUMENT_BYTES as u64 {
+        return Err(DocumentError::Limit("document bytes", MAX_DOCUMENT_BYTES));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DOCUMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io(path, e))?;
+    check_size(bytes.len())?;
+    String::from_utf8(bytes).map_err(|e| {
+        io(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        )
+    })
+}
+
 impl Document {
     /// Load a Qubite document or wrap an existing standalone part without writing it.
     /// No referenced STEP asset or B-rep is opened here.
     pub fn from_file(path: &Path) -> Result<Self, DocumentError> {
-        let file = File::open(path).map_err(|e| io(path, e))?;
-        if file.metadata().map_err(|e| io(path, e))?.len() > MAX_DOCUMENT_BYTES as u64 {
-            return Err(DocumentError::Limit("document bytes", MAX_DOCUMENT_BYTES));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_DOCUMENT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| io(path, e))?;
-        check_size(bytes.len())?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| {
-            io(
-                path,
-                std::io::Error::new(std::io::ErrorKind::InvalidData, e),
-            )
-        })?;
-        let mut doc = Self::from_json(text)?;
+        let text = read_document_text(path)?;
+        let mut doc = Self::from_json(&text)?;
         doc.base_dir = Some(parent(path)?);
         Ok(doc)
+    }
+
+    /// Read a canonical project only, returning the exact source text for an
+    /// optimistic save guard. It never implicitly wraps legacy part JSON.
+    pub fn open_project(path: &Path) -> Result<(Self, String), DocumentError> {
+        let text = read_document_text(path)?;
+        let mut doc = Self::parse(&text, false)?;
+        if let [component] = doc.components()
+            && let ComponentKind::Part { part, .. } = &component.body
+        {
+            // The legacy Part reader tolerates unknown fields. That is not
+            // safe for a round-trippable project whose next Save rewrites it.
+            let raw: Value = serde_json::from_str(&text)?;
+            let raw_part = &raw["components"][0]["body"]["part"];
+            let stable = part
+                .to_value()
+                .map_err(|error| DocumentError::part(component.id, error))?;
+            if !preserves_part_fields(raw_part, &stable) {
+                return Err(DocumentError::invalid(
+                    "part document",
+                    "contains data this editor cannot round-trip without rewriting or dropping it",
+                ));
+            }
+        }
+        doc.base_dir = Some(parent(path)?);
+        Ok((doc, text))
+    }
+
+    /// Clone the editable root definition without baking any formulas or global
+    /// bindings. Multi-definition projects and bound components are deliberately
+    /// outside this file-exchange lane.
+    pub fn editable_root_part(&self) -> Result<Part, DocumentError> {
+        let component = self.component(self.root())?;
+        let ComponentKind::Part {
+            part,
+            parameter_bindings,
+        } = &component.body
+        else {
+            return Err(DocumentError::NotPart(component.id));
+        };
+        if self.components().len() != 1 || !parameter_bindings.is_empty() {
+            return Err(DocumentError::invalid(
+                "part document",
+                "editing requires one root part with no document parameter bindings",
+            ));
+        }
+        let mut result = (**part).clone();
+        result.base_dir = self.base_dir.clone();
+        Ok(result)
     }
 
     /// Parse a document or legacy part JSON. String imports resolve STEP paths
     /// against the process directory until written or anchored by a file import.
     pub fn from_json(text: &str) -> Result<Self, DocumentError> {
+        Self::parse(text, true)
+    }
+
+    fn parse(text: &str, allow_legacy: bool) -> Result<Self, DocumentError> {
         check_size(text.len())?;
         let header: Value = serde_json::from_str(text)?;
         if let Some(format) = header.get("format") {
@@ -78,14 +135,17 @@ impl Document {
             };
             doc.validate()?;
             Ok(doc)
-        } else if header.get("features").is_some() {
+        } else if allow_legacy && header.get("features").is_some() {
             drop(header);
             let part = Part::from_json(text).map_err(|e| DocumentError::part(ComponentId(1), e))?;
             Self::import_part(part)
         } else {
-            Err(DocumentError::Format(
-                "missing document format or standalone features".into(),
-            ))
+            let message = if allow_legacy {
+                "missing document format or standalone features"
+            } else {
+                "expected a canonical qubite-cad-document wrapper"
+            };
+            Err(DocumentError::Format(message.into()))
         }
     }
 
@@ -162,9 +222,8 @@ impl Document {
         Ok(text)
     }
 
-    /// Atomically create a new project file (never overwrite). Relative STEP
-    /// references remain pointed at their original files, not a copied asset.
-    pub fn save_new(&self, path: &Path) -> Result<(), DocumentError> {
+    /// Build a copy whose relative asset paths resolve from the output directory.
+    pub(crate) fn rebased_for_file(&self, path: &Path) -> Result<Self, DocumentError> {
         let target_base = parent(path)?;
         let mut output = self.clone();
         for c in &mut output.project.components {
@@ -182,7 +241,13 @@ impl Document {
             }
         }
         output.base_dir = Some(target_base);
-        let json = output.to_json()?;
+        Ok(output)
+    }
+
+    /// Atomically create a new project file (never overwrite). Relative STEP
+    /// references remain pointed at their original files, not a copied asset.
+    pub fn save_new(&self, path: &Path) -> Result<(), DocumentError> {
+        let json = self.rebased_for_file(path)?.to_json()?;
         let mut pending = TempFile::create(path).map_err(|e| io(path, e))?;
         let file = pending.file_mut();
         file.write_all(json.as_bytes()).map_err(|e| io(path, e))?;
@@ -192,6 +257,31 @@ impl Document {
         // TempFile drops the staging name whether or not publication works.
         fs::hard_link(pending.path(), path).map_err(|e| io(path, e))?;
         Ok(())
+    }
+}
+
+fn preserves_part_fields(source: &Value, normalized: &Value) -> bool {
+    match (source, normalized) {
+        (Value::Object(a), Value::Object(b)) => a.iter().all(|(key, value)| {
+            b.get(key).map_or_else(
+                || match key.as_str() {
+                    // The writer omits these known empty/default fields.
+                    "parameters" => value.as_object().is_some_and(|p| p.is_empty()),
+                    "holes" => value.as_array().is_some_and(|p| p.is_empty()),
+                    "enabled" => value == &Value::Bool(true),
+                    "name" | "folder" | "plane" | "material" | "rollback" | "scale" => {
+                        value.is_null()
+                    }
+                    _ => false,
+                },
+                |normalized| preserves_part_fields(value, normalized),
+            )
+        }),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| preserves_part_fields(a, b))
+        }
+        (Value::Number(a), Value::Number(b)) => a == b || a.as_f64() == b.as_f64(),
+        _ => source == normalized,
     }
 }
 

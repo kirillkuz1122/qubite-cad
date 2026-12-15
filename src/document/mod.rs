@@ -9,7 +9,7 @@ mod runtime;
 mod storage;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -24,6 +24,13 @@ pub use authoring::{
 };
 pub use pose::Pose;
 pub use runtime::{BuiltOccurrence, Occurrence};
+
+/// Canonical project-file suffix (case insensitive).
+pub fn is_project_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".qcad.json"))
+}
 
 pub const FORMAT: &str = "qubite-cad-document";
 pub const VERSION: u32 = 1;
