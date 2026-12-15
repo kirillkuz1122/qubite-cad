@@ -1,0 +1,91 @@
+/* Qubite CAD's approved dense workbench. Include once in the host route. */
+.cad-host{
+  --cad-bg:var(--q-bg,#100f0d);--cad-canvas:var(--q-bg-2,#0a0908);
+  --cad-panel:var(--q-panel,#1b1916);--cad-row:var(--q-panel-2,#24211d);
+  --cad-ink:var(--q-ink,#f3ede3);--cad-mute:var(--q-mute,#a59c90);
+  --cad-line:var(--q-line-2,#38332d);--cad-grid:var(--q-line,rgba(243,237,227,.10));
+  --cad-sky:var(--q-sky-ink,#71cfff);--cad-orange:var(--q-orange,#ff9852);
+  --cad-error:var(--q-red-ink,#f08b85);--cad-accent-ink:var(--q-on-accent,#100f0d);
+  min-width:0;color:var(--cad-ink);color-scheme:dark;font:13px/1.35 Inter,system-ui,sans-serif;
+}
+[data-theme=light] .cad-host{
+  --cad-bg:var(--q-bg,#f3eee5);--cad-canvas:var(--q-bg-2,#e9e2d6);
+  --cad-panel:var(--q-panel,#fffcf6);--cad-row:var(--q-panel-2,#ebe4d8);
+  --cad-ink:var(--q-ink,#1f1a17);--cad-mute:var(--q-mute,#5d5650);
+  --cad-line:var(--q-line-2,#c7bfb4);--cad-grid:var(--q-line,rgba(31,26,23,.12));
+  --cad-sky:var(--q-sky-ink,#12648f);--cad-orange:var(--q-orange,#f7883e);
+  --cad-error:var(--q-red-ink,#b0352f);--cad-accent-ink:var(--q-on-accent,#1f1a17);
+  color-scheme:light;
+}
+.cad-workbench,.cad-workbench *{box-sizing:border-box}
+.cad-workbench{position:relative;background:var(--cad-bg);border:1px solid var(--cad-line);min-width:0}
+.cad-workbench [hidden]{display:none!important}
+.cad-workbench button,.cad-workbench input{font:inherit;color:var(--cad-ink)}
+.cad-workbench button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:28px;min-height:29px;padding:4px 8px;border:1px solid var(--cad-line);background:var(--cad-row);border-radius:6px;cursor:pointer}
+.cad-workbench button:disabled{opacity:.42;cursor:default}
+.cad-workbench button:hover:not(:disabled){background:var(--cad-panel)}
+.cad-workbench button:focus-visible,.cad-workbench input:focus-visible,.cad-workbench canvas:focus-visible,.cad-inspector:focus-visible{outline:2px solid var(--cad-sky);outline-offset:-2px}
+.cad-workbench button[aria-pressed=true]{color:var(--cad-sky);border-color:var(--cad-sky)}
+.cad-workbench img{display:block;flex:none}
+[data-theme=light] .cad-workbench img{filter:brightness(.36)}
+.cad-workbench .compact span{display:none}
+.cad-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:48px;padding:8px 12px;background:var(--cad-panel)}
+.cad-brand{font-weight:550;white-space:nowrap}
+.cad-document{display:flex;align-items:center;gap:6px;min-width:0;border:1px solid var(--cad-line);border-radius:6px;padding:5px 8px}
+.cad-document span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cad-top-actions{display:flex;align-items:center;gap:5px;flex:none}
+.cad-modes{display:flex;justify-content:space-between;align-items:center;height:35px;padding:4px 8px;gap:8px;background:var(--cad-bg)}
+.cad-modes strong{color:var(--cad-sky);background:var(--cad-row);border:1px solid var(--cad-sky);border-radius:5px;padding:4px 12px;font-weight:550}
+.cad-workbench small,.cad-modes>span,.cad-status,.cad-view-label{font:11px/1.4 'Fira Code',ui-monospace,monospace;color:var(--cad-mute)}
+.cad-ribbon{display:flex;gap:5px;min-height:96px;align-items:stretch;padding:8px;background:var(--cad-panel);border-block:1px solid var(--cad-line)}
+.cad-group{display:flex;flex-direction:column;justify-content:center;gap:4px;align-items:stretch;padding:0 10px 0 3px;border-right:1px solid var(--cad-line)}
+.cad-group button{min-height:53px;align-items:center;flex-direction:column;white-space:nowrap;background:transparent;border-color:transparent}
+.cad-group small{font-size:10px}
+.cad-panes{display:grid;grid-template-columns: minmax(155px,16.3%) minmax(0,1fr) minmax(185px,18%);min-height:450px;height:clamp(450px,68vh,750px)}
+.cad-tree,.cad-inspector{min-width:0;overflow:auto;background:var(--cad-panel);padding:10px}
+.cad-tree{border-right:1px solid var(--cad-line)}
+.cad-inspector{border-left:1px solid var(--cad-line)}
+.cad-tree strong,.cad-inspector h2{display:block;margin:6px 0 12px;overflow-wrap:anywhere}
+.cad-inspector h2{font-size:16px;line-height:1.2}
+.cad-tree ul,.cad-workbench ol{list-style:none;padding:0;margin:0}
+.cad-tree-items>div{display:flex;align-items:center;gap:6px;padding:4px 1px}
+.cad-tree-items button{width:100%;margin-top:5px;justify-content:flex-start;text-align:left;overflow-wrap:anywhere}
+.cad-tree-items .cad-origin{color:var(--cad-mute)}
+.cad-stage{position:relative;background:var(--cad-canvas);min-width:0;color:var(--cad-mute);overflow:hidden;
+ background-image:linear-gradient(to right,var(--cad-grid) 1px,transparent 1px),linear-gradient(to bottom,var(--cad-grid) 1px,transparent 1px);background-size:28px 28px}
+.cad-stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.cad-stage canvas[data-rendered]{touch-action:none;cursor:grab}
+.cad-stage>p{position:absolute;left:8px;right:8px;top:43%;text-align:center;pointer-events:none}
+.cad-view-label,.cad-view-tools{position:absolute;display:flex;align-items:center;gap:4px;background:var(--cad-panel);border:1px solid var(--cad-line);border-radius:6px}
+.cad-view-label{left:10px;top:10px;padding:5px}
+.cad-view-tools{left:50%;bottom:10px;transform:translateX(-50%);padding:3px}
+.cad-view-tools button{border-color:transparent;background:transparent}
+.cad-inspector dl{margin:0 0 8px}
+.cad-inspector dl>div{display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;background:var(--cad-row);border-radius:5px;padding:6px}
+.cad-inspector dd{margin:0;text-align:right;font-family:'Fira Code',ui-monospace,monospace}
+.cad-inspector form{padding:8px 0 0;border-top:1px solid var(--cad-line)}
+.cad-inspector label,.cad-palette label{display:block;margin-bottom:8px}
+.cad-inspector input,.cad-palette input{display:block;width:100%;min-height:34px;margin-top:3px;background:var(--cad-row);border:1px solid var(--cad-line);border-radius:6px;padding:5px 7px}
+.cad-workbench button.cad-accent{color:var(--cad-accent-ink);background:var(--cad-orange);font-weight:650}
+.cad-workbench button.cad-accent:hover:not(:disabled){filter:brightness(1.08);background:var(--cad-orange)}
+.cad-timeline{min-height:60px;border-top:1px solid var(--cad-line);padding:6px 9px;background:var(--cad-panel)}
+.cad-timeline ol{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.cad-timeline li{max-width:100%;overflow-wrap:anywhere}
+.cad-status{display:flex;justify-content:space-between;gap:10px;min-height:28px;padding:5px 9px;overflow-wrap:anywhere;border-top:1px solid var(--cad-line)}
+.cad-status .error{color:var(--cad-error)}
+.cad-palette{position:absolute;z-index:2;top:45px;right:8px;max-width:calc(100% - 16px);min-width:min(240px,calc(100% - 16px));padding:12px;background:var(--cad-panel);border:1px solid var(--cad-line);border-radius:8px}
+.cad-palette button{margin:4px 0}
+@media(max-width:740px){
+ .cad-bar,.cad-top-actions{flex-wrap:wrap}.cad-top-actions{flex:none}
+ .cad-panes{display:flex;flex-direction:column;height:auto}
+ .cad-stage{order:-1;min-height:300px}
+ .cad-tree,.cad-inspector{border-inline:0;border-top:1px solid var(--cad-line)}
+ .cad-ribbon{flex-wrap:wrap}
+ .cad-view-label{font-size:10px}
+ .cad-workbench button{min-height:44px;min-width:44px}
+}
+@media(max-width:740px) and (pointer:coarse){
+ /* The host's EdgeBack catcher needs the real parent DOM at x=24–48px.
+    Leave that strip untouched; do not make a synthetic custom Back gesture. */
+ .cad-back-edge{padding-left:49px}
+}

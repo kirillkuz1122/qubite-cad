@@ -1,0 +1,14 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="17" height="17" viewBox="0 0 17 17" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Lucide / orbit" clip-path="url(#clip0_0_26)">
+<path id="Vector" d="M14.4082 4.59283C15.1724 5.74788 15.5812 7.1016 15.584 8.48655C15.5869 9.87149 15.1837 11.2269 14.4243 12.3851C13.6649 13.5433 12.5827 14.4534 11.3114 15.003C10.0402 15.5525 8.63569 15.7174 7.27175 15.4771" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#71CFFF"/>
+<path id="Vector_2" d="M2.59179 12.4072C1.82764 11.2518 1.419 9.89777 1.41646 8.51258C1.41392 7.12738 1.81758 5.77184 2.57749 4.6137C3.3374 3.45555 4.42021 2.54563 5.69192 1.99654C6.96364 1.44744 8.36844 1.28327 9.7325 1.52433" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#71CFFF"/>
+<path id="Vector_3" d="M10.625 8.5C10.625 9.67361 9.67361 10.625 8.5 10.625C7.32639 10.625 6.375 9.67361 6.375 8.5C6.375 7.32639 7.32639 6.375 8.5 6.375C9.67361 6.375 10.625 7.32639 10.625 8.5Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#71CFFF"/>
+<path id="Vector_4" d="M14.875 3.54167C14.875 4.32407 14.2407 4.95833 13.4583 4.95833C12.6759 4.95833 12.0417 4.32407 12.0417 3.54167C12.0417 2.75926 12.6759 2.125 13.4583 2.125C14.2407 2.125 14.875 2.75926 14.875 3.54167Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#71CFFF"/>
+<path id="Vector_5" d="M4.95833 13.4583C4.95833 14.2407 4.32407 14.875 3.54167 14.875C2.75926 14.875 2.125 14.2407 2.125 13.4583C2.125 12.6759 2.75926 12.0417 3.54167 12.0417C4.32407 12.0417 4.95833 12.6759 4.95833 13.4583Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#71CFFF"/>
+</g>
+<defs>
+<clipPath id="clip0_0_26">
+<rect width="17" height="17" fill="white"/>
+</clipPath>
+</defs>
+</svg>
