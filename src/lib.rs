@@ -17,6 +17,7 @@
 
 pub mod atomic;
 pub mod boolean;
+pub mod cache;
 pub mod check;
 pub mod error;
 pub mod expr;
@@ -40,6 +41,7 @@ pub mod threemf;
 #[cfg(feature = "viewport")]
 pub mod viewport;
 
+pub use cache::{CacheStats, EvalCache};
 /// Реэкспорт геометрического ядра: [`cadrum::Solid`] — тип тела, с которым
 /// работают все публичные функции крейта.
 pub use cadrum::{self, Solid};

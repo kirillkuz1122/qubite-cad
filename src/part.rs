@@ -2315,7 +2315,7 @@ fn format_error_at(position: usize, feature: &Feature, err: &CadError) -> String
 ///
 /// Если `solid` пуст и фича — примитив не режима `add` или операция над
 /// телом, возвращается `InvalidParameter` (деталь не из чего строить).
-fn apply_kind(
+pub(crate) fn apply_kind(
     solid: Option<&Solid>,
     features: &[Feature],
     index: usize,
