@@ -3946,7 +3946,11 @@ fn apply_text(solid: Option<&Solid>, kind: &FeatureKind) -> Result<Solid, CadErr
             build_text_standalone(text, *height, *depth, *at)
         }
         Some(body) => {
-            let rects = text_layout(text, *height, *depth, *at, 0.0)?;
+            // Микро-перекрытие нужно и здесь: соседние клетки глифа часто
+            // касаются только углом, и без перекрытия булева операция оставляет
+            // неманифолдное ребро (в месте касания сходятся 4 грани).
+            const OVERLAP: f64 = 1.0e-4;
+            let rects = text_layout(text, *height, *depth, *at, OVERLAP)?;
             let boxes: Vec<Solid> = rects
                 .iter()
                 .map(|rect| rect.extrusion(*at, *depth))

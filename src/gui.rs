@@ -65,7 +65,7 @@ const ZOOM_SPEED: f32 = 0.0015;
 const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Допуск тесселяции по умолчанию, мм (нижняя граница для мелких деталей).
-const DEFAULT_TESSELLATION: f64 = 0.05;
+const DEFAULT_TESSELLATION: f64 = 0.02;
 
 /// Предел глубины стека отмены (число снимков).
 pub const UNDO_LIMIT: usize = 64;

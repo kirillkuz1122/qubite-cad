@@ -43,8 +43,9 @@ pub mod template;
 pub mod timeline;
 pub mod validate;
 
-/// Допуск тесселяции STL по умолчанию, мм.
-const DEFAULT_STL_TOLERANCE: f64 = 0.05;
+/// Допуск тесселяции STL по умолчанию, мм. 0.02 мм вместе с угловым допуском
+/// 0.15 рад даёт сходимость объёма < 0.5% на криволинейных деталях (coil).
+const DEFAULT_STL_TOLERANCE: f64 = 0.02;
 
 /// Ошибка модели или JSON.
 const EXIT_MODEL: u8 = 2;

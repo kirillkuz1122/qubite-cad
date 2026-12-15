@@ -92,12 +92,12 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc params eval <part.json> [KEY] [--json]` | вычисленные значения параметров (все или один) |
 | `qc feature <add\|edit\|remove\|move\|enable\|disable\|rename\|duplicate> <part.json> ...` | правка истории по `--index` (1-based) или `--id`; для add/edit — `--param`, `--name`, `--mode`, `--feature-json` |
 | `qc rollback <part.json> <N>` / `qc rollback <part.json> --end` | построить первые N фич / снять маркер конца истории |
-| `qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N] [--dfm] [--overhang-angle 45] [--min-wall 0.8] [--strict]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники; с `--dfm` — нависания, ориентация, оценка тонких стенок |
+| `qc check-print <part.json> [--json] [--tolerance 0.02] [--bed 250x210x210] [--max-triangles N] [--dfm] [--overhang-angle 45] [--min-wall 0.8] [--strict]` | проверить сетку перед печатью: манифолд, габариты, объём, треугольники; с `--dfm` — нависания, ориентация, оценка тонких стенок |
 | `qc slice <PART.json> [--out out.gcode] [--printer P.json] [--process P.json] [--filament F.json] [--orca PATH] [--timeout 300] [--skip-preflight]` | preflight (сетка/стол/профили) и нарезка детали в G-code через установленный OrcaSlicer CLI |
 | `qc print <part.json> [-o DIR] [--material ID] [--name ИМЯ] [--through N] [--no-slice] [--json] [--strict]` | печатный пакет одной командой: preflight → 3MF → нарезка → gcode-info → `report.json` (см. §2.2.1) |
 | `qc gcode-info <FILE.gcode> [--json] [--density 1.24] [--price 1500]` | сводка по G-code: слои, время, пластик, масса и цена |
 | `qc template list\|info NAME\|expand NAME [--param K=V] [--variant NAME\|K=V] [-o DIR]\|check [--dir DIR]` | каталог шаблонов печати и раскрытие шаблона в `part.json` |
-| `qc plate <part.json>... -o <out.3mf> [--spacing 5] [--bed 250x210x210] [--copies N] [--tolerance 0.05] [--place-on-bed]` | несколько разных деталей в один 3MF на столе (exit 5, если не влезает) |
+| `qc plate <part.json>... -o <out.3mf> [--spacing 5] [--bed 250x210x210] [--copies N] [--tolerance 0.02] [--place-on-bed]` | несколько разных деталей в один 3MF на столе (exit 5, если не влезает) |
 | `qc batch <PATH...> [--json] [--csv] [--through N] [--strict] [--report FILE.md]` | пакетная сборка файлов/каталога деталей: таблица, JSON-массив или CSV; масса и справочная цена по материалу каждой детали; exit 5 при ошибках |
 | `qc csv <base.json> <params.csv> [-o DIR] [--name-col COL] [--json]` | CSV-матрица параметров → N `part.json` в каталог (по умолчанию `out`); материал базовой детали наследуется |
 | `qc measure <part.json> [--material ID] [--density Г/СМ3] [--through N] [--json]` | объём, площадь поверхности, центр масс, масса и габариты |
@@ -251,13 +251,22 @@ qc print examples/parts/cube.json --strict   # ошибка 5, если слай
 
 ### 2.2.2 Проверка перед печатью: `qc check-print` и DFM
 
-`qc check-print <part.json> [--json] [--tolerance 0.05] [--bed 250x210x210] [--max-triangles N]`
+`qc check-print <part.json> [--json] [--tolerance 0.02] [--bed 250x210x210] [--max-triangles N]`
 строит тело, тесселирует его тем же допуском, что экспорт, и проверяет сетку без записи файлов:
 `check_mesh` (замкнутость, манифолд, вырожденные треугольники, ориентация наружу, сходимость
 объёма с B-rep), габариты против `--bed` (по умолчанию `250x210x210`), `min_z` (деталь под
 столом — предупреждение) и число треугольников (`--max-triangles`, по умолчанию 2 000 000).
 Вердикт `ok` / `warning` / `fail`; `fail` (манифолд/стол/пустая сетка) — код возврата `5`,
 ошибка модели — `2`. Без `--dfm` вывод и JSON прежние.
+
+**Точность и манифолд.** Тесселяция идёт с линейным допуском `--tolerance` (по умолчанию
+`0.02` мм) и угловым допуском `0.15` рад — так объём криволинейных деталей (пружина `coil`,
+`flange_rounded`) сходится с B-rep лучше 0.5 %, а число треугольников остаётся умеренным
+(`coil` — около 65 тыс.). После тесселяции сетка нормализуется (`normalize_mesh`): вершины
+свариваются по координатам (квантование `1e-6` от габарита), вырожденные треугольники и
+дубликаты (в том числе с противоположным обходом) удаляются, обход согласуется по общим
+рёбрам и разворачивается наружу. Тот же путь используют экспорт STL/3MF и preflight, поэтому
+`qc check-print` проверяет ровно ту сетку, которая уходит в файл.
 
 Флаг `--dfm` добавляет анализ технологичности (DFM):
 
@@ -793,13 +802,15 @@ qc export examples/parts/cube.json -f stl -o out/cube.stl
 **2. Фланец → STL с мелкой тесселяцией.** Тесселяция влияет только на STL/3MF, STEP всегда точный.
 
 ```bash
-qc build examples/parts/flange.json -o out/flange.stp --stl out/flange.stl --stl-tolerance 0.05
+qc build examples/parts/flange.json -o out/flange.stp --stl out/flange.stl --stl-tolerance 0.02
 ```
 
 Ожидается: `V=44861.943 мм³`, габарит `[-40,-40,0] … [40,40,10]`, непустой бинарный STL.
-`--stl-tolerance` — максимальное отклонение хорды от поверхности в мм (по умолчанию `0.05`).
-При уменьшении допуска вдвое число треугольников растёт примерно как корень из допуска (≈ в 1.4 раза).
-На STEP ни этот флаг, ни выбор STL не влияют.
+`--stl-tolerance` — максимальное отклонение хорды от поверхности в мм (по умолчанию `0.02`);
+угловой допуск тесселяции фиксирован (`0.15` рад), а сетка перед записью нормализуется
+(сварка вершин, удаление вырожденных и дубликатов, согласование обхода) — STL и 3MF всегда
+замкнутые и манифолдные. При уменьшении допуска вдвое число треугольников растёт примерно как
+корень из допуска (≈ в 1.4 раза). На STEP ни этот флаг, ни выбор STL не влияют.
 
 **3. Проверка всех примеров одной командой (CI).** `qc validate` всегда строит тело; `--geometry` оставлен для совместимости.
 
