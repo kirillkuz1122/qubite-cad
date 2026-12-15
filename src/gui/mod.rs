@@ -60,6 +60,7 @@ use params::*;
 mod storage;
 pub use storage::*;
 mod appearance;
+mod bracket;
 mod navigation;
 mod onboarding;
 mod render;
@@ -667,6 +668,7 @@ pub struct QcApp {
     sketch: Option<SketchSession>,
     /// Показывать завершающую подсказку для первой детали.
     first_part_done: bool,
+    bracket_form: bracket::BracketForm,
     /// Открыта ли палитра команд (клавиша S).
     palette_open: bool,
     /// Текст фильтра в палитре команд.
@@ -783,6 +785,7 @@ impl QcApp {
             check_report: String::new(),
             sketch: None,
             first_part_done: false,
+            bracket_form: bracket::BracketForm::default(),
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -2261,7 +2264,7 @@ impl QcApp {
                 .filter(|path| !path.as_os_str().is_empty())
                 .collect()
         });
-        if self.sketch.is_none() && !dropped.is_empty() {
+        if self.sketch.is_none() && self.dialog != Dialog::Bracket && !dropped.is_empty() {
             self.handle_dropped_paths(&dropped);
         }
 
@@ -2321,6 +2324,20 @@ impl QcApp {
                     action = toolbar_action;
                 }
             });
+
+        if self.sketch.is_none()
+            && self.plate_mesh.is_none()
+            && self.part.as_ref().is_some_and(bracket::is_bracket)
+        {
+            egui::Panel::top("qc-bracket-next")
+                .frame(appearance::chrome_frame(ui))
+                .show(ui, |ui| {
+                    let next_action = self.bracket_next_steps(ui);
+                    if next_action != PanelAction::None {
+                        action = next_action;
+                    }
+                });
+        }
 
         if self.first_part_done
             && self.sketch.is_none()
@@ -2876,6 +2893,7 @@ impl QcApp {
 
         match dialog {
             Dialog::None => {}
+            Dialog::Bracket => return self.bracket_dialog(ctx),
             Dialog::Open => {
                 window("Открыть part.json").show(ctx, |ui| {
                     ui.set_min_width(420.0);
@@ -4125,6 +4143,8 @@ impl QcApp {
             }
             PanelAction::StartSketch => self.start_sketch(),
             PanelAction::StartFirstPart => self.start_first_part(),
+            PanelAction::BracketDialog => self.show_bracket_form(),
+            PanelAction::ApplyBracket => self.confirm_bracket_form(),
             PanelAction::SketchDone => self.finish_sketch_action(),
             PanelAction::SketchCancel => self.cancel_sketch(),
             PanelAction::RestoreAutosave => self.restore_pending_autosave(),
