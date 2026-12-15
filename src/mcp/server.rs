@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde_json::{Value, json};
 
-use super::model::{DocStore, E_INTERNAL, ToolError};
+use super::model::{DocStore, E_INTERNAL, E_LIMIT, ToolError};
 use super::protocol::{
     INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, PROTOCOL_VERSION, SERVER_NAME,
     error, success,
@@ -20,6 +20,8 @@ use super::tools;
 
 /// Максимум одного сообщения, байт.
 pub const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Каждому успешно применённому ключу гарантируем повтор до конца сессии.
+const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
 
 /// Состояние сервера: sandbox и открытые документы.
 pub struct Server {
@@ -45,22 +47,33 @@ impl Server {
         }
     }
 
-    /// Сохранённый ответ идемпотентного вызова (scope + part_id + ключ).
-    pub fn idempotent_get(&self, scope: &str, part_id: &str, key: &str) -> Option<Value> {
-        self.idempotency
-            .get(&format!("{scope}:{part_id}:{key}"))
-            .cloned()
+    /// Запрос выполняется последовательно. На промахе проверяем ёмкость
+    /// *до* правки: нельзя успешно применить команду без возможности повтора.
+    pub fn idempotent_get(
+        &self,
+        scope: &str,
+        part_id: &str,
+        key: &str,
+    ) -> Result<Option<Value>, ToolError> {
+        if let Some(cached) = self.idempotency.get(&format!("{scope}:{part_id}:{key}")) {
+            return Ok(Some(cached.clone()));
+        }
+        if self.idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
+            return Err(ToolError::new(
+                E_LIMIT,
+                format!(
+                    "достигнут лимит {MAX_IDEMPOTENCY_ENTRIES} ключей идемпотентности за сессию"
+                ),
+            )
+            .with_path("/idempotency_key")
+            .with_hint("сохраните документы и начните новую сессию")
+            .with_retryable(false));
+        }
+        Ok(None)
     }
 
-    /// Запоминает результат успешного идемпотентного вызова.
-    ///
-    /// Хранилище живёт в памяти сессии и ограничено, чтобы длинная сессия
-    /// не росла без предела; сверх лимита результат просто не запоминается.
+    /// Запоминает результат успешного вызова после проверки idempotent_get.
     pub fn idempotent_put(&mut self, scope: &str, part_id: &str, key: &str, result: &Value) {
-        const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
-        if self.idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
-            return;
-        }
         self.idempotency
             .insert(format!("{scope}:{part_id}:{key}"), result.clone());
     }
@@ -338,4 +351,33 @@ fn write_response(writer: &mut impl Write, value: Value) -> std::io::Result<()> 
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+#[test]
+fn idempotency_limit_preserves_replays_and_rejects_mutation() {
+    let sandbox = Sandbox::new(std::path::Path::new(".")).unwrap();
+    let mut server = Server::new(sandbox, 1);
+    let doc = tools::call_tool(&mut server, "new_part", &json!({})).unwrap();
+    let id = doc.structured["part_id"].as_str().unwrap();
+    let add = json!({
+        "part_id": id, "idempotency_key": "saved",
+        "feature": { "type": "box", "size": [10, 10, 10] }, "check": false
+    });
+    let first = tools::call_tool(&mut server, "add_feature", &add).unwrap();
+    for i in 1..MAX_IDEMPOTENCY_ENTRIES {
+        server.idempotent_put("apply_edits", id, &i.to_string(), &Value::Null);
+    }
+    let replay = tools::call_tool(&mut server, "add_feature", &add).unwrap();
+    assert_eq!(replay.structured, first.structured);
+    let mut fresh = add;
+    fresh["idempotency_key"] = json!("fresh");
+    let batch = json!({
+        "part_id": id, "idempotency_key": "fresh",
+        "edits": [{"op": "set_parameters", "parameters": {"width": 20}}]
+    });
+    for (name, payload) in [("add_feature", fresh), ("apply_edits", batch)] {
+        let error = tools::call_tool(&mut server, name, &payload).err().unwrap();
+        assert_eq!(error.code, E_LIMIT);
+        assert_eq!(server.store.get(id).unwrap().revision, 1);
+    }
 }

@@ -1547,6 +1547,15 @@ impl Part {
     /// - [`CadError::Io`] — файл не читается;
     /// - остальные ошибки — как у [`Part::from_json`].
     pub fn from_file(path: &Path) -> Result<Part, CadError> {
+        Self::from_file_with_source(path).map(|(part, _)| part)
+    }
+
+    /// Та же деталь и точный текст, из которого она прочитана. Хеш отчёта
+    /// и проверка внешних правок в GUI должны опираться на один снимок.
+    ///
+    /// # Errors
+    /// Как у [`Self::from_file`].
+    pub fn from_file_with_source(path: &Path) -> Result<(Part, String), CadError> {
         let text = std::fs::read_to_string(path).map_err(|source| CadError::Io {
             path: path.to_path_buf(),
             source,
@@ -1567,7 +1576,36 @@ impl Part {
                 .join(parent)
         };
         part.base_dir = Some(base_dir);
-        Ok(part)
+        Ok((part, text))
+    }
+
+    /// Не даёт записи результата испортить исходный JSON или зависимость
+    /// STEP, включая временно подавленные фичи и фичи за маркером отката.
+    ///
+    /// # Errors
+    /// [`CadError::InvalidParameter`], если найдено совпадение путей.
+    pub fn check_output_path(&self, source: Option<&Path>, output: &Path) -> Result<(), CadError> {
+        if source.is_some_and(|path| crate::atomic::same_path(path, output)) {
+            return Err(CadError::InvalidParameter(format!(
+                "выходной файл {} совпадает с исходной деталью",
+                output.display()
+            )));
+        }
+        for feature in &self.features {
+            if let FeatureKind::Step { path, .. } = &feature.kind
+                && crate::atomic::same_path(
+                    &resolve_step_path(path, self.base_dir.as_deref()),
+                    output,
+                )
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "выходной файл {} совпадает с исходным STEP фичи #{}",
+                    output.display(),
+                    feature.id
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Пересчитывает относительные пути STEP под новый каталог `part.json`.
@@ -1583,6 +1621,13 @@ impl Part {
             .map(absolute_dir)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
+        if old_base == new_base {
+            self.base_dir = Some(new_base);
+            return;
+        }
+        // Не сворачиваем «..» до раскрытия симлинков каталогов.
+        let from = std::fs::canonicalize(&new_base).unwrap_or_else(|_| new_base.clone());
+        let old_base = std::fs::canonicalize(&old_base).unwrap_or(old_base);
         for feature in &mut self.features {
             if let FeatureKind::Step { path, .. } = &mut feature.kind {
                 let current = Path::new(path.as_str());
@@ -1590,8 +1635,14 @@ impl Part {
                     continue;
                 }
                 let target = old_base.join(current);
-                if let Some(relative) = relative_path(&new_base, &target) {
-                    *path = relative.to_string_lossy().into_owned();
+                let relative = relative_path(&from, &target).unwrap_or(target);
+                *path = relative.to_string_lossy().into_owned();
+                // Пересчёт параметров заново разбирает исходный объект фичи.
+                // Даже при выражении только в scale/at там хранится и путь.
+                if let Some(source) = self.expression_sources.get_mut(&feature.id)
+                    && let Some(field) = source.get_mut("path")
+                {
+                    *field = Value::String(path.clone());
                 }
             }
         }
@@ -1691,11 +1742,10 @@ impl Part {
         if self.expression_sources.is_empty() {
             return Ok(());
         }
+        // Идём по фичам один раз, а не ищем каждую среди всей истории.
         let mut updates: Vec<(usize, FeatureKind)> = Vec::new();
-        let mut stale: Vec<u32> = Vec::new();
-        for (id, source) in &self.expression_sources {
-            let Some(position) = self.features.iter().position(|feature| feature.id == *id) else {
-                stale.push(*id);
+        for (position, feature) in self.features.iter().enumerate() {
+            let Some(source) = self.expression_sources.get(&feature.id) else {
                 continue;
             };
             let base = format!("features[{position}]");
@@ -1707,8 +1757,12 @@ impl Part {
                 .map_err(|err| CadError::InvalidParameter(format!("{base}: {err}")))?;
             updates.push((position, feature.kind));
         }
-        for id in stale {
-            self.expression_sources.remove(&id);
+        if updates.len() != self.expression_sources.len() {
+            let ids: std::collections::HashSet<_> = updates
+                .iter()
+                .map(|(position, _)| self.features[*position].id)
+                .collect();
+            self.expression_sources.retain(|id, _| ids.contains(id));
         }
         for (position, kind) in updates {
             self.features[position].kind = kind;
@@ -4300,6 +4354,9 @@ fn resolve_step_path(path: &str, base_dir: Option<&Path>) -> PathBuf {
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok());
     match base {
+        // У нового документа (MCP new_part) каталог появится при первом
+        // сохранении. ОС пока не разрешит «новый/../модель.step».
+        Some(base) if !base.exists() => normalize_lexical(&base.join(path)),
         Some(base) => base.join(path),
         None => path.to_path_buf(),
     }
@@ -4337,7 +4394,7 @@ fn build_step(
             ))
         }
     })?;
-    let solids = Solid::read_step(&mut file, cadrum::Step::default()).map_err(|err| {
+    let solids = crate::io::read_step(&mut file).map_err(|err| {
         CadError::StepImport(format!(
             "не удалось разобрать STEP {}: {err}",
             resolved.display()

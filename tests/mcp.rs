@@ -2241,6 +2241,127 @@ fn mcp_apply_edits_idempotency_key() {
 }
 
 #[test]
+fn mcp_save_does_not_promote_cached_prefix_to_complete_geometry() {
+    let root = scratch_dir("prefix-save");
+    let mut client = Client::spawn(&root);
+    let created = client.call("new_part", json!({"name": "base"}));
+    let id = &structured(&created)["part_id"];
+    for x in [0, 5] {
+        let result = client.call(
+            "add_feature",
+            json!({
+                "part_id": id, "feature": {"type":"box", "size":[10,10,10], "at":[x,0,0]}
+            }),
+        );
+        assert_eq!(result["isError"], false, "{result}");
+    }
+    let prefix = client.call("evaluate", json!({"part_id":id, "through":0}));
+    assert_eq!(structured(&prefix)["active_features"], 1);
+    let info = client.call("info", json!({"part_id":id}));
+    assert_eq!(structured(&info)["evaluated"], false);
+    assert!(structured(&info).get("geometry").is_none());
+
+    let saved = client.call("save_part", json!({"part_id":id, "path":"body.json"}));
+    assert_eq!(saved["isError"], false, "{saved}");
+    let again = client.call("evaluate", json!({"part_id":id, "through":0}));
+    assert_eq!(structured(&again)["cached"], true);
+    let full = client.call("export_stl", json!({"part_id":id, "path":"full.stl"}));
+    assert_eq!(full["isError"], false, "{full}");
+    let volume = structured(&full)["geometry"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+    assert!((volume - 1500.0).abs() < 1e-4, "{full}");
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_overwrite_does_not_replace_an_open_part() {
+    let root = scratch_dir("protected-part");
+    let mut client = Client::spawn(&root);
+    let first = client.call("get_example", json!({"name":"cube","open":true}));
+    let id = &structured(&first)["part_id"];
+    let saved = client.call("save_part", json!({"part_id":id, "path":"body.json"}));
+    assert_eq!(saved["isError"], false, "{saved}");
+    let original = fs::read(root.join("body.json")).unwrap();
+    let second = client.call("get_example", json!({"name":"cube","open":true}));
+    let other = &structured(&second)["part_id"];
+    assert_ne!(id, other);
+    for (name, doc) in [
+        ("export_stl", id),
+        ("export_step", other),
+        ("save_part", other),
+    ] {
+        let result = client.call(
+            name,
+            json!({"part_id":doc, "path":"body.json", "overwrite":true}),
+        );
+        assert_eq!(
+            structured(&result)["error"]["code"],
+            "E_CONFLICT",
+            "{result}"
+        );
+        assert_eq!(fs::read(root.join("body.json")).unwrap(), original);
+    }
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_step_expression_preserves_path_after_parameter_change_and_save_as() {
+    let root = scratch_dir("step-params");
+    let mut client = Client::spawn(&root);
+    let cube = Solid::cube(DVec3::ZERO, DVec3::splat(10.0));
+    io::export_step(&cube, &root.join("source.step")).unwrap();
+    let document = client.call(
+        "new_part",
+        json!({"name":"import","path":"model/body.json"}),
+    );
+    let id = &structured(&document)["part_id"];
+    let setup = client.call("set_parameters", json!({"part_id":id,"parameters":{"x":1}}));
+    assert_eq!(setup["isError"], false, "{setup}");
+    let added = client.call(
+        "add_feature",
+        json!({
+            "part_id":id, "feature":{"type":"step","path":"source.step","at":["x",0,0],"mode":"add"}
+        }),
+    );
+    assert_eq!(added["isError"], false, "{added}");
+    let protected = client.call(
+        "export_step",
+        json!({"part_id":id,"path":"source.step","overwrite":true}),
+    );
+    assert_eq!(
+        structured(&protected)["error"]["code"],
+        "E_CONFLICT",
+        "{protected}"
+    );
+    for (index, output) in ["model/body.json", "copies/deep/body.json"]
+        .iter()
+        .enumerate()
+    {
+        let changed = client.call(
+            "set_parameters",
+            json!({"part_id":id, "parameters":{"x":10 + index}}),
+        );
+        assert_eq!(changed["isError"], false, "{changed}");
+        let saved = client.call("save_part", json!({"part_id":id, "path": output}));
+        assert_eq!(saved["isError"], false, "{saved}");
+        Part::from_file(&root.join(output))
+            .unwrap()
+            .evaluate()
+            .unwrap();
+    }
+    let changed = client.call(
+        "set_parameters",
+        json!({"part_id":id, "parameters":{"x":42}}),
+    );
+    assert_eq!(changed["isError"], false, "{changed}");
+    client.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn mcp_save_part_respects_cli_lock() {
     let root = scratch_dir("lock");
     let mut client = Client::spawn(&root);

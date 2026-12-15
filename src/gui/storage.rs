@@ -92,7 +92,7 @@ pub fn needs_autosave(last_change_time: f64, last_autosave_time: f64, interval: 
 /// [`CadError::Json`] — деталь не сериализуется; [`CadError::Io`] — ошибка
 /// создания каталога или записи файла.
 pub fn write_autosave(part: &Part, path: &Path) -> Result<(), CadError> {
-    let json = part.to_json()?;
+    part.check_output_path(None, path)?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -102,6 +102,9 @@ pub fn write_autosave(part: &Part, path: &Path) -> Result<(), CadError> {
             source,
         })?;
     }
+    let mut snapshot = part.clone();
+    snapshot.rebase_step_paths(path.parent().unwrap_or(Path::new(".")));
+    let json = snapshot.to_json()?;
     atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
@@ -316,6 +319,7 @@ pub enum UnsavedDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingAction {
     Open(PathBuf),
+    ImportStep(PathBuf),
     OpenExample(String),
     NewPart,
     Close,
@@ -325,6 +329,7 @@ impl PendingAction {
     fn verb(&self) -> &'static str {
         match self {
             Self::Open(_) | Self::OpenExample(_) => "открыть",
+            Self::ImportStep(_) => "импортировать",
             Self::NewPart => "создать",
             Self::Close => "выйти",
         }
@@ -336,6 +341,8 @@ impl PendingAction {
 pub(crate) struct PendingUnsaved {
     action: PendingAction,
     label: String,
+    save_target: String,
+    error: Option<String>,
 }
 
 /// Предложение восстановления из автосохранения (баннер сверху окна).
@@ -397,6 +404,21 @@ impl QcApp {
         self.load_part(path)
     }
 
+    /// Запрашивает импорт STEP, не сбрасывая несохранённую работу.
+    ///
+    /// # Errors
+    /// Ошибка чтения/построения STEP при немедленном импорте.
+    pub fn request_import_step(&mut self, path: &Path) -> Result<(), CadError> {
+        if self.has_unsaved_changes() {
+            self.set_pending_unsaved(
+                PendingAction::ImportStep(path.to_path_buf()),
+                format!("импорт STEP «{}»", path.display()),
+            );
+            return Ok(());
+        }
+        self.import_step_file(path)
+    }
+
     /// Запрос открыть встроенный пример с той же защитой несохранённого.
     ///
     /// # Errors
@@ -454,45 +476,50 @@ impl QcApp {
     }
 
     fn set_pending_unsaved(&mut self, action: PendingAction, label: String) {
-        self.pending_unsaved = Some(PendingUnsaved { action, label });
+        self.pending_unsaved = Some(PendingUnsaved {
+            action,
+            label,
+            save_target: self.save_path.clone(),
+            error: None,
+        });
     }
 
     /// Принимает решение в диалоге несохранённых изменений и выполняет
     /// отложенное действие (открытие/пример/новая деталь/закрытие).
     ///
-    /// При `Save` деталь сохраняется в текущий путь (или `save_path` для
-    /// несохранённой); ошибка сохранения оставляет диалог открытым.
+    /// При `Save` используется путь из диалога (по умолчанию текущий).
+    /// При ошибке диалог остаётся открытым и позволяет сохранить копию.
     ///
     /// # Errors
     /// Ошибка сохранения текущей детали или отложенного действия.
     pub fn confirm_unsaved(&mut self, decision: UnsavedDecision) -> Result<(), CadError> {
-        let Some(pending) = self.pending_unsaved.take() else {
+        let Some(mut pending) = self.pending_unsaved.take() else {
             return Ok(());
         };
         match decision {
             UnsavedDecision::Cancel => Ok(()),
             UnsavedDecision::Discard => self.execute_pending(pending.action),
             UnsavedDecision::Save => {
-                let target = self.part_path.clone().or_else(|| {
-                    let text = self.save_path.trim();
-                    (!text.is_empty()).then(|| PathBuf::from(text))
-                });
-                let Some(target) = target else {
+                let target = pending.save_target.trim();
+                if target.is_empty() {
+                    let err =
+                        CadError::InvalidParameter("путь сохранения part.json пуст".to_string());
+                    pending.error = Some(err.to_string());
                     self.pending_unsaved = Some(pending);
-                    return self.fail(CadError::InvalidParameter(
-                        "путь сохранения part.json пуст".to_string(),
-                    ));
-                };
+                    return self.fail(err);
+                }
+                let target = self
+                    .part_path
+                    .as_ref()
+                    .filter(|path| path.to_string_lossy() == target)
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(target));
                 match self.save_part(&target) {
-                    Ok(()) => {
-                        self.path_input = target.display().to_string();
-                        self.save_path = target.display().to_string();
-                        self.execute_pending(pending.action)
-                    }
+                    Ok(()) => self.execute_pending(pending.action),
                     Err(err) => {
+                        pending.error = Some(err.to_string());
                         self.pending_unsaved = Some(pending);
-                        self.status = Status::Error(err.to_string());
-                        Err(err)
+                        self.fail(err)
                     }
                 }
             }
@@ -502,6 +529,7 @@ impl QcApp {
     fn execute_pending(&mut self, action: PendingAction) -> Result<(), CadError> {
         match action {
             PendingAction::Open(path) => self.load_part(&path),
+            PendingAction::ImportStep(path) => self.import_step_file(&path),
             PendingAction::OpenExample(name) => {
                 let Some(path) = example_path(&name) else {
                     return self.fail(CadError::InvalidParameter(format!(
@@ -631,7 +659,7 @@ impl QcApp {
 
     /// Модальное окно подтверждения несохранённых изменений.
     pub(crate) fn unsaved_dialog_ui(&mut self, ctx: &egui::Context) -> Option<UnsavedDecision> {
-        let pending = self.pending_unsaved.as_ref()?;
+        let pending = self.pending_unsaved.as_mut()?;
         let label = pending.label.clone();
         let verb = pending.action.verb();
         let part_name = self
@@ -648,6 +676,20 @@ impl QcApp {
                 ui.set_min_width(440.0);
                 ui.label(format!("Деталь «{part_name}» изменена."));
                 ui.label(format!("Сохранить изменения перед действием «{label}»?"));
+                ui.label("Файл для сохранения (можно выбрать новое имя):");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut pending.save_target)
+                            .desired_width(440.0)
+                            .hint_text("part.json"),
+                    )
+                    .changed()
+                {
+                    pending.error = None;
+                }
+                if let Some(error) = &pending.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(format!("Сохранить и {verb}")).clicked() {
@@ -671,7 +713,11 @@ impl QcApp {
 impl QcApp {
     /// Проверяет, не пора ли записать автосохранение текущей детали.
     pub(crate) fn poll_autosave(&mut self) {
-        if self.part.is_none() || self.change_seq == self.autosaved_seq {
+        // Не затираем найденную резервную копию, пока открыт баннер.
+        if self.pending_restore.is_some()
+            || self.part.is_none()
+            || self.change_seq == self.autosaved_seq
+        {
             return;
         }
         let now = self.now_secs();
@@ -714,6 +760,7 @@ impl QcApp {
             }
         };
         if let Err(err) = self.load_part_with(part) {
+            self.pending_restore = Some(banner);
             self.status = Status::Error(err.to_string());
             return;
         }
@@ -722,6 +769,7 @@ impl QcApp {
             self.part_path = Some(target.clone());
         } else {
             self.part_path = None;
+            self.saved_source = None;
         }
         self.mark_changed();
         let note = banner

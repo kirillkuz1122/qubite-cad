@@ -1077,6 +1077,11 @@ pub fn slice_path(
     output: &Path,
     request: &SliceRequest,
 ) -> Result<SliceResult, SlicerError> {
+    if crate::atomic::same_path(input, output) {
+        return Err(SlicerError::BadInput(
+            "G-code не должен заменять исходный файл".to_string(),
+        ));
+    }
     let config = load_config();
     let workdir = WorkDir::new()?;
     let extension = input
@@ -1088,6 +1093,8 @@ pub fn slice_path(
         "json" => {
             let part = Part::from_file(input)
                 .map_err(|err| SlicerError::BadInput(format!("{}: {err}", input.display())))?;
+            part.check_output_path(None, output)
+                .map_err(|err| SlicerError::BadInput(err.to_string()))?;
             let solid = part
                 .evaluate()
                 .map_err(|err| SlicerError::BadInput(format!("{}: {err}", input.display())))?;
@@ -1125,6 +1132,8 @@ pub fn slice_part(
     output: &Path,
     request: &SliceRequest,
 ) -> Result<SliceResult, SlicerError> {
+    part.check_output_path(None, output)
+        .map_err(|err| SlicerError::BadInput(err.to_string()))?;
     let config = load_config();
     let workdir = WorkDir::new()?;
     let solid = part

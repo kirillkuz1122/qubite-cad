@@ -56,6 +56,7 @@ pub fn run(cli: &Cli, args: &PlateArgs) -> Result<ExitCode, CadError> {
     let mut items: Vec<(String, Solid)> = Vec::with_capacity(args.parts.len());
     for path in &args.parts {
         let part = read_part(path)?;
+        part.check_output_path(Some(path), &args.out)?;
         let solid = part.evaluate()?;
         let mut name = part.name.clone();
         let mut suffix = 2;

@@ -149,6 +149,19 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
         .map(|(index, column)| (index, column.clone()))
         .collect();
 
+    // Ошибка структуры относится ко всему документу, а не к одной строке.
+    // Проверяем её до создания каталога и записи даже первого варианта.
+    for record in records.iter().skip(1) {
+        if record.fields.len() != header.len() {
+            return Err(CadError::InvalidParameter(format!(
+                "CSV, строка {}: колонок {}, а в заголовке {} (нет колонки)",
+                record.line,
+                record.fields.len(),
+                header.len()
+            )));
+        }
+    }
+
     fs::create_dir_all(&args.out).map_err(|source| CadError::Io {
         path: args.out.clone(),
         source,
@@ -158,14 +171,6 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
     let mut used_names = BTreeSet::new();
     for (offset, record) in records.iter().skip(1).enumerate() {
         let row = offset + 1;
-        if record.fields.len() != header.len() {
-            return Err(CadError::InvalidParameter(format!(
-                "CSV, строка {}: колонок {}, а в заголовке {} (нет колонки)",
-                record.line,
-                record.fields.len(),
-                header.len()
-            )));
-        }
         let field = |index: usize| record.fields[index].trim();
         let mut name = name_index
             .map(|index| field(index).to_string())
@@ -216,6 +221,18 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
         }
 
         let out_path = args.out.join(format!("{name}.json"));
+        if let Err(err) = base.check_output_path(Some(&args.base), &out_path) {
+            results.push(CsvRow::error(row, name, err.to_string()));
+            continue;
+        }
+        if atomic::same_path(&args.params, &out_path) {
+            results.push(CsvRow::error(
+                row,
+                name,
+                "выходной файл совпадает с исходным CSV".to_string(),
+            ));
+            continue;
+        }
         let mut part = base.clone();
         if let Err(error) = part.set_parameters(parameters) {
             results.push(CsvRow::error(row, name, error.to_string()));
@@ -229,46 +246,45 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
             }
         };
         part.rebase_step_paths(&args.out);
-        let json = match part.to_json() {
+        // Не публикуем вариант, если реальное построение не удалось:
+        // старый файл с таким именем должен остаться без изменений.
+        let solid = match part.evaluate() {
+            Ok(solid) => solid,
+            Err(error) => {
+                results.push(CsvRow::error(row, name, error.to_string()));
+                continue;
+            }
+        };
+        let mut json = match part.to_json() {
             Ok(json) => json,
             Err(error) => {
                 results.push(CsvRow::error(row, name, error.to_string()));
                 continue;
             }
         };
-        atomic::write_bytes(&out_path, format!("{json}\n").as_bytes()).map_err(|source| {
-            CadError::Io {
-                path: out_path.clone(),
-                source,
+        json.push('\n');
+        let _lock = match atomic::PartLock::acquire(&out_path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                results.push(CsvRow::error(row, name, error.to_string()));
+                continue;
             }
+        };
+        atomic::write_bytes(&out_path, json.as_bytes()).map_err(|source| CadError::Io {
+            path: out_path.clone(),
+            source,
         })?;
-
-        let evaluated = Part::from_file(&out_path).and_then(|written| written.evaluate());
-        match evaluated {
-            Ok(solid) => {
-                let volume = solid.volume();
-                results.push(CsvRow {
-                    row,
-                    name,
-                    material: Some(material.id.to_string()),
-                    out_path: Some(out_path),
-                    volume_mm3: Some(volume),
-                    mass_g: Some(volume / 1000.0 * material.density_g_cm3),
-                    status: "ok",
-                    error: None,
-                });
-            }
-            Err(error) => results.push(CsvRow {
-                row,
-                name,
-                material: Some(material.id.to_string()),
-                out_path: Some(out_path),
-                volume_mm3: None,
-                mass_g: None,
-                status: "error",
-                error: Some(error.to_string()),
-            }),
-        }
+        let volume = solid.volume();
+        results.push(CsvRow {
+            row,
+            name,
+            material: Some(material.id.to_string()),
+            out_path: Some(out_path),
+            volume_mm3: Some(volume),
+            mass_g: Some(volume / 1000.0 * material.density_g_cm3),
+            status: "ok",
+            error: None,
+        });
     }
 
     let errors = results.iter().filter(|row| row.status == "error").count();

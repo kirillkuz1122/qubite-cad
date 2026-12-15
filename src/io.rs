@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use cadrum::{Solid, Step, Tessellation};
 
@@ -41,6 +42,26 @@ impl TriMesh {
     }
 }
 
+// В OCCT 8.0.2 STEPControl использует глобальные настройки и реестры.
+// Одновременная инициализация трансляторов из разных потоков приводила
+// к падению процесса. Защищаем только вызовы STEP, а не построение тела,
+// тесселяцию, fsync или всю выдачу файлов в разных форматах.
+fn step_guard() -> MutexGuard<'static, ()> {
+    static STEP: Mutex<()> = Mutex::new(());
+    STEP.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Читает одно или несколько тел STEP с единицами по умолчанию (мм).
+/// Разделяет блокировку OCCT с [`export_step`] и импортом фич `step`.
+///
+/// # Errors
+/// Ошибка разбора или чтения потока STEP в `cadrum`.
+pub fn read_step(reader: &mut fs::File) -> Result<Vec<Solid>, cadrum::Error> {
+    let _guard = step_guard();
+    Solid::read_step(reader, Step::default())
+}
+
 /// Экспортирует тело в STEP (ISO-10303-21).
 ///
 /// Файл пишется через `Solid::write_step`, после чего **читается обратно**
@@ -59,8 +80,11 @@ pub fn export_step(solid: &Solid, path: &Path) -> Result<(), CadError> {
         path: path.to_path_buf(),
         source,
     })?;
-    Solid::write_step(std::slice::from_ref(solid), &mut temp, Step::default())
-        .map_err(|err| map_write_error(err, path))?;
+    {
+        let _guard = step_guard();
+        Solid::write_step(std::slice::from_ref(solid), &mut temp, Step::default())
+            .map_err(|err| map_write_error(err, path))?;
+    }
     temp.flush().map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
@@ -71,8 +95,7 @@ pub fn export_step(solid: &Solid, path: &Path) -> Result<(), CadError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let solids = Solid::read_step(&mut reader, Step::default())
-        .map_err(|err| CadError::StepValidation(err.to_string()))?;
+    let solids = read_step(&mut reader).map_err(|err| CadError::StepValidation(err.to_string()))?;
     if solids.is_empty() {
         return Err(CadError::StepValidation(
             "записанный STEP не содержит ни одного тела".to_string(),

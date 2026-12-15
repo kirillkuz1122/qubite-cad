@@ -103,6 +103,28 @@ pub fn run(cli: &Cli, args: &PrintArgs) -> Result<ExitCode, CadError> {
             return Ok(ExitCode::from(EXIT_PRINT_CHECK));
         }
     };
+    // Проверяем весь пакет до создания каталога, в том числе фиксированное
+    // имя отчёта: проект тоже может называться report.json.
+    if name.trim().is_empty() || Path::new(&name).file_name() != Some(name.as_ref()) {
+        report_print_error(
+            cli,
+            "имя пакета должно быть именем файла без пути",
+            EXIT_PRINT_CHECK,
+        );
+        return Ok(ExitCode::from(EXIT_PRINT_CHECK));
+    }
+    let three_mf_path = dir.join(format!("{name}.3mf"));
+    let report_path = dir.join("report.json");
+    let output = dir.join(format!("{name}.gcode"));
+    for path in [&three_mf_path, &report_path]
+        .into_iter()
+        .chain((!args.no_slice).then_some(&output))
+    {
+        if let Err(err) = part.check_output_path(Some(&args.part), path) {
+            report_print_error(cli, &err.to_string(), EXIT_PRINT_CHECK);
+            return Ok(ExitCode::from(EXIT_PRINT_CHECK));
+        }
+    }
     let solid = match evaluate_through(&part, args.through) {
         Ok(solid) => solid,
         Err(err) => {
@@ -154,7 +176,6 @@ pub fn run(cli: &Cli, args: &PrintArgs) -> Result<ExitCode, CadError> {
         path: dir.clone(),
         source,
     })?;
-    let three_mf_path = dir.join(format!("{name}.3mf"));
     let meta_refs: Vec<(&str, &str)> = meta_pairs
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -197,7 +218,6 @@ pub fn run(cli: &Cli, args: &PrintArgs) -> Result<ExitCode, CadError> {
                 Ok(detected) => {
                     slicer_path = Some(detected.path.display().to_string());
                     slicer_version = detected.version.clone();
-                    let output = dir.join(format!("{name}.gcode"));
                     let effective_part = match args.through {
                         Some(last) => {
                             let mut effective = part.clone();
@@ -291,7 +311,6 @@ pub fn run(cli: &Cli, args: &PrintArgs) -> Result<ExitCode, CadError> {
         "errors": errors,
         "warnings": warnings,
     });
-    let report_path = dir.join("report.json");
     let report_text = serde_json::to_string_pretty(&report)?;
     qubite_cad::atomic::write_bytes(&report_path, report_text.as_bytes()).map_err(|source| {
         CadError::Io {
