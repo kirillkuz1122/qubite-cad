@@ -712,3 +712,191 @@ fn workbench_failed_prefix_is_viewable_but_never_exported_or_sliced() {
     app.export_stl(&stl).unwrap();
     assert!(step.is_file() && stl.is_file());
 }
+
+impl WorkbenchTest {
+    fn click_sketch(&mut self, world: [f64; 2]) {
+        let target = self
+            .app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .to_screen(self.sketch_canvas(), world);
+        self.click(target);
+    }
+
+    fn set_numeric_text(&mut self, id: &str, value: &str) {
+        let input = self
+            .ctx
+            .read_response(egui::Id::unique(id))
+            .expect("visible numeric input");
+        self.click(input.rect.center());
+        self.key(Key::A, Modifiers::COMMAND);
+        self.pass(vec![Event::Text(value.into())]);
+        self.idle();
+    }
+
+    fn exact_sketch_workflow(&mut self, export: &Path, screenshots: bool) {
+        use crate::exact_sketch::Curve;
+
+        self.click_text("Создать эскиз");
+        assert!(self.app.is_sketch_mode());
+        assert!(self.contains("0, 0"));
+        self.click_text("XY");
+        self.click_text("XZ");
+        assert_eq!(
+            self.app.sketch.as_ref().unwrap().plane,
+            SketchPlanePreset::Xz
+        );
+
+        self.key(Key::R, Modifiers::NONE);
+        self.click_sketch([-27.0, -19.0]);
+        self.key(Key::P, Modifiers::NONE);
+        self.set_numeric_text("qc-sketch-numeric-first", "18,25");
+        self.set_numeric_text("qc-sketch-numeric-second", "8.5");
+        self.shot(screenshots.then_some(export), "01-typed-rectangle");
+        self.click_text("Создать по размеру");
+        let editor = self.app.sketch().unwrap();
+        assert_eq!(editor.counts(), (4, 0, 0));
+        assert!(matches!(editor.entities[0], SketchEntity::Line { p0, p1 }
+            if p0 == [-27.0, -19.0] && p1 == [-8.75, -19.0]));
+        assert!(matches!(editor.entities[1], SketchEntity::Line { p1, .. }
+            if p1 == [-8.75, -10.5]));
+
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.app.sketch().unwrap().entities.is_empty());
+        self.key(Key::L, Modifiers::NONE);
+        self.click_sketch([-20.0, 0.0]);
+        self.click_sketch([20.0, 0.0]);
+        self.key(Key::E, Modifiers::NONE);
+        assert!(self.app.operation.is_none());
+        assert!(
+            matches!(self.app.status(), Status::Error(message) if message.contains("не замкнут"))
+        );
+        self.key(Key::A, Modifiers::NONE);
+        self.click_sketch([20.0, 0.0]);
+        self.click_sketch([0.0, 20.0]);
+        self.click_sketch([-20.0, 0.0]);
+        self.key(Key::C, Modifiers::NONE);
+        self.click_sketch([0.0, 7.0]);
+        self.set_numeric_text("qc-sketch-numeric-first", "3.25");
+        self.click_text("Задать радиус");
+        assert_eq!(self.app.sketch().unwrap().counts(), (1, 1, 1));
+        assert!(self.contains("0, 0"));
+        assert!(
+            !matches!(self.app.status(), Status::Error(_)),
+            "prior open-loop error should clear"
+        );
+        self.key(Key::F, Modifiers::NONE);
+        self.shot(screenshots.then_some(export), "02-exact-arc-and-hole");
+
+        let camera_eye = self.app.camera.eye;
+        self.key(Key::E, Modifiers::NONE);
+        assert!(
+            self.app
+                .operation
+                .as_ref()
+                .and_then(OperationDraft::preview_mesh)
+                .is_some(),
+            "OCCT preview did not build: {:?}",
+            self.app.status()
+        );
+        assert!(
+            self.app.part().is_none(),
+            "preview cannot commit a document"
+        );
+        std::thread::sleep(Duration::from_millis(180));
+        self.idle();
+        self.shot(screenshots.then_some(export), "03-extrusion-xz-preview");
+
+        self.key(Key::Escape, Modifiers::NONE);
+        assert!(self.app.operation.is_none());
+        assert_eq!(self.app.camera.eye, camera_eye);
+        assert_eq!(self.app.sketch().unwrap().counts(), (1, 1, 1));
+        self.key(Key::E, Modifiers::NONE);
+        self.click_text("Применить");
+        assert!(!self.app.is_sketch_mode());
+        let expected_area = std::f64::consts::PI * (20.0_f64.powi(2) / 2.0 - 3.25_f64.powi(2));
+        let volume = self.app.volume().unwrap();
+        assert!((volume - expected_area * 5.0).abs() < 1e-6);
+        let FeatureKind::Extrude {
+            profile: Profile::SketchV1 { sketch },
+            ..
+        } = &self.app.part().unwrap().features[0].kind
+        else {
+            panic!("native extrusion must persist the actual sketch, not a polyline");
+        };
+        assert_eq!(sketch.plane.unwrap().normal, [0.0, -1.0, 0.0]);
+        assert_eq!(sketch.outer.curves.len(), 2);
+        assert!(
+            sketch
+                .outer
+                .curves
+                .iter()
+                .any(|curve| matches!(curve, Curve::Arc { .. }))
+        );
+        assert!(
+            matches!(sketch.holes[0].curves.as_slice(), [Curve::Circle { radius, .. }]
+            if (*radius - 3.25).abs() < 1e-12)
+        );
+
+        // Edit the actual workbench extrusion and preserve the original sketch.
+        assert!(self.contains("Плоскость эскиза"));
+        self.set_numeric_text("qc-feature-extrude-height", "6.5");
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - expected_area * 6.5).abs() < 1e-6);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!((self.app.volume().unwrap() - volume).abs() < 1e-8);
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert!((self.app.volume().unwrap() - expected_area * 6.5).abs() < 1e-6);
+        self.shot(screenshots.then_some(export), "04-editable-exact-feature");
+
+        self.key(Key::S, Modifiers::COMMAND);
+        let json = export.join("exact-sketch-part.json");
+        assert_eq!(self.app.dialog, Dialog::SaveAs);
+        self.app.save_as_path = json.display().to_string();
+        self.click_text("Сохранить");
+        let round_trip = Part::from_file(&json).unwrap();
+        let exported_volume = round_trip.evaluate().unwrap().volume();
+        assert!((exported_volume - expected_area * 6.5).abs() < 1e-6);
+
+        self.key(Key::S, Modifiers::NONE);
+        self.pass(vec![Event::Text("export.step".into())]);
+        self.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(self.app.dialog, Dialog::ExportStep);
+        self.click_text("Экспортировать");
+        let step = export.join("exact-sketch-part.step");
+        let solid = crate::io::read_step(&mut fs::File::open(step).unwrap()).unwrap();
+        assert_eq!(solid.len(), 1);
+        assert!((solid[0].volume() - exported_volume).abs() < 1e-6);
+        let [lo, hi] = solid[0].bounding_box();
+        assert!((hi.x - lo.x - 40.0).abs() < 1e-6);
+        assert!((lo.y + 6.5).abs() < 1e-6 && hi.y.abs() < 1e-6);
+        assert!((hi.z - lo.z - 20.0).abs() < 1e-6);
+
+        self.key(Key::S, Modifiers::NONE);
+        self.pass(vec![Event::Text("export.3mf".into())]);
+        self.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(self.app.dialog, Dialog::Export3mf);
+        self.click_text("Экспортировать");
+        let bytes = fs::read(export.join("exact-sketch-part.3mf")).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04") && bytes.len() > 512);
+    }
+}
+
+#[test]
+fn workbench_exact_arc_hole_and_typed_dimensions_from_native_input() {
+    let dir = GuardFixture::new();
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.app.set_recent_path(dir.path("recent.json"));
+    test.exact_sketch_workflow(&dir.0, false);
+}
+
+#[test]
+#[ignore = "explicit exact desktop sketch proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_exact_sketch_screenshots_and_exports() {
+    let dir = PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").expect("output path"));
+    fs::create_dir_all(&dir).unwrap();
+    let mut test = WorkbenchTest::new(1440, 900, Some(Proof::new()));
+    test.app.set_recent_path(dir.join("recent.json"));
+    test.exact_sketch_workflow(&dir, true);
+}

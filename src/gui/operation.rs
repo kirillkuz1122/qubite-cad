@@ -254,32 +254,23 @@ impl QcApp {
                 let session = self.sketch.as_ref().ok_or_else(|| {
                     CadError::InvalidParameter("Сначала создайте замкнутый контур в эскизе.".into())
                 })?;
-                let profile = session
-                    .editor
-                    .build_profile()
-                    .map_err(CadError::InvalidParameter)?
-                    .profile;
-                let origin = if matches!(profile, Profile::Circle { .. }) {
-                    session
-                        .editor
-                        .entities
-                        .iter()
-                        .find_map(|entity| {
-                            if let SketchEntity::Circle { center, .. } = entity {
-                                Some([center[0], center[1], 0.0])
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or([0.0; 3])
-                } else {
-                    [0.0; 3]
-                };
                 if operation == StudioOperation::Revolve {
-                    if !matches!(&profile, Profile::Polygon { points } if points.iter().all(|p| p[0] >= 0.0))
+                    let profile = session
+                        .editor
+                        .build_profile()
+                        .map_err(CadError::InvalidParameter)?
+                        .profile;
+                    if session.plane != SketchPlanePreset::Xy
+                        || !session.editor.pending.is_empty()
+                        || !session
+                            .editor
+                            .entities
+                            .iter()
+                            .all(|entity| matches!(entity, SketchEntity::Line { .. }))
+                        || !matches!(&profile, Profile::Polygon { points } if points.iter().all(|p| p[0] >= 0.0))
                     {
                         return Err(CadError::InvalidParameter(
-                            "Вращение требует один линейный замкнутый контур с X ≥ 0 (X — радиус, Y — высота).".into(),
+                            "Вращение пока требует замкнутые отрезки в XY при X ≥ 0 (X — радиус, Y — высота). Для точных дуг и отверстий выберите выдавливание.".into(),
                         ));
                     }
                     FeatureKind::Revolve {
@@ -290,11 +281,13 @@ impl QcApp {
                     }
                 } else {
                     FeatureKind::Extrude {
-                        profile,
+                        profile: session
+                            .exact_profile()
+                            .map_err(CadError::InvalidParameter)?,
                         height: session.editor.height,
                         symmetric: false,
                         on_plane: None,
-                        at: origin,
+                        at: [0.0; 3],
                         mode: session.editor.mode,
                     }
                 }
@@ -319,7 +312,9 @@ impl QcApp {
             Ok(kind) => Feature::with_kind(kind, 1),
             Err(err) => {
                 if let Some(session) = self.sketch.as_mut() {
-                    session.message = Some(err.to_string());
+                    let message = err.to_string();
+                    session.message = Some(message.clone());
+                    session.blocked_preview = Some(message);
                 }
                 self.status = Status::Error(err.to_string());
                 return;
