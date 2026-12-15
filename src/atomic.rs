@@ -135,6 +135,24 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     TempFile::create(path)?.write_bytes(path, bytes)
 }
 
+/// Публикует полный файл под `path`, только если этого пути ещё нет.
+/// Соседний временный файл перед публикацией полностью синхронизирован.
+/// Файловые системы без жёстких ссылок возвращают ошибку; существующий
+/// путь не заменяется даже при его создании другим процессом.
+///
+/// # Errors
+/// Ошибки записи/синхронизации, отсутствие поддержки жёстких ссылок
+/// или `AlreadyExists` при существующем целевом пути.
+pub fn write_bytes_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temp = TempFile::create(path)?;
+    temp.write_all(bytes)?;
+    if let Some(mut file) = temp.file.take() {
+        file.flush()?;
+        file.sync_all()?;
+    }
+    fs::hard_link(temp.path(), path)
+}
+
 // ==================== Блокировка part.json.lock ====================
 //
 // Формат совпадает с блокировкой CLI (`src/commands/mod.rs`): рядом с
@@ -384,6 +402,18 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["part.json".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_atomic_file_never_replaces_existing_content() {
+        let dir = scratch_dir("new");
+        let target = dir.join("part.json");
+        write_bytes_new(&target, b"first").expect("создать новый файл");
+        let error = write_bytes_new(&target, b"second").expect_err("существует");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).expect("прочитать"), b"first");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

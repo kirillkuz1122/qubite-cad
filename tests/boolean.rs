@@ -6,7 +6,7 @@
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
-use cadrum::{Solid, Step};
+use cadrum::Solid;
 use qubite_cad::boolean::{difference, intersection, union};
 use qubite_cad::error::CadError;
 use qubite_cad::io::export_step;
@@ -69,8 +69,8 @@ fn difference_box_minus_through_cylinder() {
     export_step(&res, &path).expect("STEP с отверстием должен записываться");
 
     let mut reader = std::fs::File::open(&path).unwrap();
-    let read_back = Solid::read_step(&mut reader, Step::default())
-        .expect("STEP с отверстием должен читаться обратно");
+    let read_back =
+        qubite_cad::io::read_step(&mut reader).expect("STEP с отверстием должен читаться обратно");
     assert_eq!(read_back.len(), 1, "ожидалось одно тело после чтения");
     assert_volume(&read_back[0], expected, 1e-6);
 }

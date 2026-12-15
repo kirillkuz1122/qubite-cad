@@ -1,0 +1,14 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="21" height="21" viewBox="0 0 21 21" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Lucide / ruler" clip-path="url(#clip0_0_159)">
+<path id="Vector" d="M18.6375 13.3875C18.8333 13.5826 18.9886 13.8144 19.0946 14.0697C19.2006 14.3249 19.2552 14.5986 19.2552 14.875C19.2552 15.1514 19.2006 15.4251 19.0946 15.6803C18.9886 15.9356 18.8333 16.1674 18.6375 16.3625L16.3625 18.6375C16.1674 18.8333 15.9356 18.9886 15.6803 19.0946C15.4251 19.2006 15.1514 19.2552 14.875 19.2552C14.5986 19.2552 14.3249 19.2006 14.0697 19.0946C13.8144 18.9886 13.5826 18.8333 13.3875 18.6375L2.3625 7.6125C1.96924 7.21733 1.74846 6.68251 1.74846 6.125C1.74846 5.56749 1.96924 5.03267 2.3625 4.6375L4.6375 2.3625C5.03267 1.96924 5.56749 1.74846 6.125 1.74846C6.68251 1.74846 7.21733 1.96924 7.6125 2.3625L18.6375 13.3875Z" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_2" d="M12.6875 10.9375L14.4375 9.1875" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_3" d="M10.0625 8.3125L11.8125 6.5625" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_4" d="M7.4375 5.6875L9.1875 3.9375" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+<path id="Vector_5" d="M15.3125 13.5625L17.0625 11.8125" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" stroke="#F3EDE3"/>
+</g>
+<defs>
+<clipPath id="clip0_0_159">
+<rect width="21" height="21" fill="white"/>
+</clipPath>
+</defs>
+</svg>

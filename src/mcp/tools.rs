@@ -1282,8 +1282,9 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
     doc.dirty = false;
     doc.revision += 1;
     let revision = doc.revision;
-    if doc.cached.is_some() {
-        let count = doc.active_count();
+    // Сохранилась новая ревизия файла, но не изменился диапазон
+    // построения. Кэш явного `evaluate(through: N)` не становится полным.
+    if let Some((_, count)) = doc.cached_key {
         doc.cached_key = Some((revision, count));
     }
     Ok(json!({
@@ -2279,8 +2280,12 @@ fn tool_info(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, Too
     map.insert("active_through".to_string(), json!(doc.active_through()));
     map.insert("dirty".to_string(), json!(doc.dirty));
     map.insert("revision".to_string(), json!(doc.revision));
-    map.insert("evaluated".to_string(), json!(doc.cached.is_some()));
-    if let Some(solid) = doc.solid() {
+    let active = doc.cached_key == Some((doc.revision, doc.active_count()));
+    map.insert(
+        "evaluated".to_string(),
+        json!(active && doc.cached.is_some()),
+    );
+    if let Some(solid) = doc.solid().filter(|_| active) {
         map.insert("geometry".to_string(), geometry_value(solid));
     }
     if let Some(last_error) = &doc.last_error {

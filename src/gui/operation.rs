@@ -1,0 +1,622 @@
+//! Native commands that stage an actual OCCT result before committing history.
+//! The existing Part schema stays canonical; previews never become saved data.
+
+use super::*;
+use studio_icons::Icon;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StudioOperation {
+    Box,
+    Cylinder,
+    Sphere,
+    Cone,
+    Extrude,
+    Revolve,
+    Hole,
+    Fillet,
+    Chamfer,
+    Shell,
+    LinearPattern,
+    CircularPattern,
+    Mirror,
+}
+
+impl StudioOperation {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Box => "Параллелепипед",
+            Self::Cylinder => "Цилиндр",
+            Self::Sphere => "Сфера",
+            Self::Cone => "Конус",
+            Self::Extrude => "Выдавить",
+            Self::Revolve => "Вращение",
+            Self::Hole => "Отверстие",
+            Self::Fillet => "Скруглить",
+            Self::Chamfer => "Фаска",
+            Self::Shell => "Оболочка",
+            Self::LinearPattern => "Линейный массив",
+            Self::CircularPattern => "Круговой массив",
+            Self::Mirror => "Зеркало",
+        }
+    }
+
+    pub(super) fn keywords(self) -> &'static str {
+        match self {
+            Self::Box => "box cube куб заготовка габариты",
+            Self::Cylinder => "cylinder круг цилиндр",
+            Self::Sphere => "sphere шар сфера",
+            Self::Cone => "cone конус",
+            Self::Extrude => "extrude push выдавить вытянуть контур",
+            Self::Revolve => "revolve ось вращение тело вращения",
+            Self::Hole => "hole drill отверстие сквозное",
+            Self::Fillet => "fillet round skr скругление радиус все рёбра",
+            Self::Chamfer => "chamfer bevel faska фаска все рёбра",
+            Self::Shell => "shell стенка оболочка толщина",
+            Self::LinearPattern => "linear pattern array копия массив линейный",
+            Self::CircularPattern => "circular pattern circle copies polar массив круговой",
+            Self::Mirror => "mirror symmetry отражение симметрия",
+        }
+    }
+
+    pub(super) fn icon(self) -> Icon {
+        match self {
+            Self::Box => Icon::Box,
+            Self::Cylinder => Icon::Layers,
+            Self::Sphere | Self::CircularPattern => Icon::Circle,
+            Self::Cone | Self::Chamfer => Icon::Triangle,
+            Self::Extrude => Icon::ArrowUpFromLine,
+            Self::Revolve => Icon::Rotate3D,
+            Self::Hole => Icon::CircleDot,
+            Self::Fillet => Icon::Radius,
+            Self::Shell => Icon::SquareDashed,
+            Self::LinearPattern => Icon::Grid2X2,
+            Self::Mirror => Icon::UnfoldHorizontal,
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::Box => "Три размера и положение заготовки.",
+            Self::Cylinder => "Радиус, высота и положение основания. Направление +Z.",
+            Self::Sphere => "Радиус и положение центра.",
+            Self::Cone => "Радиус основания, высота и положение. Направление +Z.",
+            Self::Extrude => "Замкнутый контур, плоскость и расстояние. E в эскизе.",
+            Self::Revolve => {
+                "Линейный замкнутый контур в координатах радиус–высота, вращение вокруг Z. X эскиза не должен быть меньше нуля."
+            }
+            Self::Hole => "Отверстие вдоль −Z. Пустая глубина означает насквозь.",
+            Self::Fillet => "Один радиус для всех рёбер тела в этой версии.",
+            Self::Chamfer => "Одинаковый отступ на всех рёбрах тела.",
+            Self::Shell => "Стенка внутрь. Можно убрать верхнюю грань +Z.",
+            Self::LinearPattern => "Повтор выбранной операции со сдвигом.",
+            Self::CircularPattern => "Повтор выбранной операции вокруг оси X, Y или Z.",
+            Self::Mirror => "Отразить выбранную операцию от координатной плоскости.",
+        }
+    }
+
+    pub(super) fn needs_pattern_source(self) -> bool {
+        matches!(
+            self,
+            Self::LinearPattern | Self::CircularPattern | Self::Mirror
+        )
+    }
+
+    pub(super) fn needs_solid(self) -> bool {
+        matches!(
+            self,
+            Self::Hole | Self::Fillet | Self::Chamfer | Self::Shell
+        ) || self.needs_pattern_source()
+    }
+
+    pub(super) fn needs_profile(self) -> bool {
+        matches!(self, Self::Extrude | Self::Revolve)
+    }
+}
+
+/// A draft is independent of the selected history step and does not change it.
+pub(super) struct OperationDraft {
+    pub(super) operation: StudioOperation,
+    base: Feature,
+    editor: FeatureEditor,
+    origin: u64,
+    restore_camera: Option<Camera>,
+    preview: Option<OperationPreview>,
+    error: Option<String>,
+}
+
+struct OperationPreview {
+    part: Part,
+    index: usize,
+    report: EvalReport,
+    stats: ModelStats,
+    mesh: MeshData,
+}
+
+impl OperationDraft {
+    pub(super) fn preview_mesh(&self) -> Option<&MeshData> {
+        self.preview.as_ref().map(|p| &p.mesh)
+    }
+}
+
+impl QcApp {
+    pub(super) fn studio_pattern_sources(&self) -> Vec<(usize, String)> {
+        self.part
+            .as_ref()
+            .map(|part| {
+                part.features
+                    .iter()
+                    .take(part.built_count())
+                    .enumerate()
+                    .filter(|(index, feature)| {
+                        feature.kind.mode().is_some()
+                            && feature.enabled
+                            && matches!(self.statuses.get(*index), Some(FeatureStatus::Ok))
+                    })
+                    .map(|(index, feature)| {
+                        (
+                            index,
+                            format!("{:02}  {}", index + 1, feature.display_name()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn studio_base_kind(&self, operation: StudioOperation) -> Result<FeatureKind, CadError> {
+        let default_at = [0.0; 3];
+        let mode = Mode::Add;
+        let z_top = self.stats.map_or(0.0, |stats| f64::from(stats.bbox.1[2]));
+        let center = self.stats.map_or(default_at, |stats| {
+            std::array::from_fn(|i| (f64::from(stats.bbox.0[i]) + f64::from(stats.bbox.1[i])) / 2.0)
+        });
+        let start = [center[0], center[1], z_top];
+        let pattern_source = if operation.needs_pattern_source() {
+            let sources = self.studio_pattern_sources();
+            Some(
+                sources
+                    .iter()
+                    .find(|(index, _)| Some(*index) == self.editor.selected)
+                    .or_else(|| sources.last())
+                    .map(|(index, _)| *index)
+                    .ok_or_else(|| CadError::InvalidParameter(
+                        "Выберите в истории действующую операцию создания, отверстие либо другой поддерживаемый инструмент.".into(),
+                    ))?,
+            )
+        } else {
+            None
+        };
+        Ok(match operation {
+            StudioOperation::Box => FeatureKind::Box {
+                size: [40.0, 30.0, 6.0],
+                at: default_at,
+                mode,
+            },
+            StudioOperation::Cylinder => FeatureKind::Cylinder {
+                radius: 8.0,
+                height: 10.0,
+                segments: 32,
+                at: start,
+                mode,
+            },
+            StudioOperation::Sphere => FeatureKind::Sphere {
+                radius: 8.0,
+                segments: 32,
+                at: start,
+                mode,
+            },
+            StudioOperation::Cone => FeatureKind::Cone {
+                radius: 8.0,
+                height: 10.0,
+                segments: 32,
+                at: start,
+                mode,
+            },
+            StudioOperation::Hole => {
+                let at = if let Some([x, y, _]) = self.studio.picked_point {
+                    [f64::from(x), f64::from(y), z_top]
+                } else {
+                    start
+                };
+                FeatureKind::Hole {
+                    radius: 2.0,
+                    depth: None,
+                    at,
+                    mode: Mode::Cut,
+                }
+            }
+            StudioOperation::Fillet => FeatureKind::FilletAll { radius: 1.0 },
+            StudioOperation::Chamfer => FeatureKind::ChamferAll { distance: 1.0 },
+            StudioOperation::Shell => FeatureKind::Shell {
+                thickness: 1.0,
+                open_top: true,
+            },
+            StudioOperation::LinearPattern => FeatureKind::LinearPattern {
+                of: pattern_source.unwrap_or_default(),
+                dx: 8.0,
+                dy: 0.0,
+                dz: 0.0,
+                count: 2,
+            },
+            StudioOperation::CircularPattern => FeatureKind::CircularPattern {
+                of: pattern_source.unwrap_or_default(),
+                axis: crate::part::Axis::Z,
+                at: center,
+                count: 4,
+                angle_deg: 360.0,
+            },
+            StudioOperation::Mirror => FeatureKind::Mirror {
+                of: pattern_source.unwrap_or_default(),
+                plane: "yz".into(),
+                offset: 0.0,
+            },
+            StudioOperation::Extrude | StudioOperation::Revolve => {
+                let session = self.sketch.as_ref().ok_or_else(|| {
+                    CadError::InvalidParameter("Сначала создайте замкнутый контур в эскизе.".into())
+                })?;
+                let profile = session
+                    .editor
+                    .build_profile()
+                    .map_err(CadError::InvalidParameter)?
+                    .profile;
+                let origin = if matches!(profile, Profile::Circle { .. }) {
+                    session
+                        .editor
+                        .entities
+                        .iter()
+                        .find_map(|entity| {
+                            if let SketchEntity::Circle { center, .. } = entity {
+                                Some([center[0], center[1], 0.0])
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or([0.0; 3])
+                } else {
+                    [0.0; 3]
+                };
+                if operation == StudioOperation::Revolve {
+                    if !matches!(&profile, Profile::Polygon { points } if points.iter().all(|p| p[0] >= 0.0))
+                    {
+                        return Err(CadError::InvalidParameter(
+                            "Вращение требует один линейный замкнутый контур с X ≥ 0 (X — радиус, Y — высота).".into(),
+                        ));
+                    }
+                    FeatureKind::Revolve {
+                        profile,
+                        angle_deg: 360.0,
+                        at: [0.0; 3],
+                        mode: session.editor.mode,
+                    }
+                } else {
+                    FeatureKind::Extrude {
+                        profile,
+                        height: session.editor.height,
+                        symmetric: false,
+                        on_plane: None,
+                        at: origin,
+                        mode: session.editor.mode,
+                    }
+                }
+            }
+        })
+    }
+
+    pub(super) fn start_studio_operation(&mut self, operation: StudioOperation) {
+        if self.operation.is_some() {
+            return;
+        }
+        if operation.needs_profile() && self.sketch.is_none() {
+            self.start_sketch();
+            self.studio.next_sketch_operation = operation;
+            return;
+        }
+        if operation.needs_solid() && self.solid().is_none() {
+            self.status = Status::Error("Сначала создайте или откройте тело.".into());
+            return;
+        }
+        let base = match self.studio_base_kind(operation) {
+            Ok(kind) => Feature::with_kind(kind, 1),
+            Err(err) => {
+                if let Some(session) = self.sketch.as_mut() {
+                    session.message = Some(err.to_string());
+                }
+                self.status = Status::Error(err.to_string());
+                return;
+            }
+        };
+        let mut editor = FeatureEditor::new();
+        editor.select(Some(0), Some(&base), None);
+        self.operation = Some(OperationDraft {
+            operation,
+            base,
+            editor,
+            origin: self.change_seq,
+            restore_camera: self.stats.is_none().then_some(self.camera),
+            preview: None,
+            error: None,
+        });
+        self.studio.inspector_visible = true;
+        self.preview_studio_operation();
+    }
+
+    fn build_studio_preview(
+        &mut self,
+        draft: &OperationDraft,
+    ) -> Result<OperationPreview, CadError> {
+        if draft.origin != self.change_seq {
+            return Err(CadError::InvalidParameter(
+                "Документ изменился. Отмените этот предпросмотр и повторите команду.".into(),
+            ));
+        }
+        let mut part = self
+            .part
+            .clone()
+            .unwrap_or_else(|| crate::template::build_part("Деталь", vec![]));
+        let env = part.resolved_parameters()?;
+        let (parsed, source) = draft.editor.parse(&draft.base, &env)?;
+        validate_kind(&parsed.kind)?;
+        let at = part.built_count();
+        let id = history::stage(
+            &mut part,
+            HistoryCommand::Add {
+                kind: parsed.kind,
+                at,
+            },
+        )?
+        .ok_or_else(|| CadError::InvalidParameter("Нет новой операции в истории.".into()))?;
+        let index = part.position_of(id).ok_or_else(|| {
+            CadError::InvalidParameter("Новая операция не найдена в истории.".into())
+        })?;
+        part.features[index].name = Some(draft.operation.label().to_string());
+        if let Some(source) = source {
+            part.set_feature_expression_source(id, source);
+        }
+        let report = self.eval_cache.evaluate_report(&part);
+        if let Some(failed) = report.failed_at {
+            let error = match report.statuses.get(failed) {
+                Some(FeatureStatus::Error { message }) => message.clone(),
+                _ => format!("Сбой на шаге {}.", failed + 1),
+            };
+            return Err(CadError::InvalidParameter(error));
+        }
+        let solid = report
+            .solid
+            .as_ref()
+            .ok_or_else(|| CadError::InvalidParameter("Результат не содержит тела.".into()))?;
+        let stats = ModelStats::from_solid(solid);
+        let mesh = MeshData::from_solid(solid, stats.tolerance)?;
+        Ok(OperationPreview {
+            part,
+            index,
+            report,
+            stats,
+            mesh,
+        })
+    }
+
+    pub(super) fn preview_studio_operation(&mut self) {
+        let Some(mut draft) = self.operation.take() else {
+            return;
+        };
+        match self.build_studio_preview(&draft) {
+            Ok(preview) => {
+                if self.stats.is_none() && draft.preview.is_none() {
+                    self.camera.fit(preview.stats.bbox);
+                }
+                draft.preview = Some(preview);
+                draft.error = None;
+            }
+            Err(err) => {
+                draft.preview = None;
+                draft.error = Some(err.to_string());
+            }
+        }
+        self.operation = Some(draft);
+        self.dirty = true;
+    }
+
+    pub(super) fn apply_studio_operation(&mut self) {
+        if self
+            .operation
+            .as_ref()
+            .is_some_and(|draft| draft.preview.is_none())
+        {
+            self.preview_studio_operation();
+        }
+        let Some(mut draft) = self.operation.take() else {
+            return;
+        };
+        if draft.origin != self.change_seq {
+            draft.error = Some("Документ изменился. Отмените эту операцию и повторите её.".into());
+            draft.preview = None;
+        }
+        let Some(preview) = draft.preview.take() else {
+            self.operation = Some(draft);
+            return;
+        };
+        let snapshot = self.snapshot(draft.operation.label());
+        self.part = Some(preview.part);
+        self.apply_report_parts(preview.report, Some((preview.stats, preview.mesh)));
+        if let Some(snapshot) = snapshot {
+            self.undo_stack.push(snapshot);
+        }
+        self.sketch = None;
+        self.studio.picked_point = None;
+        self.studio.tab = workbench::StudioTab::Model;
+        let _ = self.select_feature(Some(preview.index));
+        self.refresh_commit_status();
+        self.mark_changed();
+    }
+
+    pub(super) fn cancel_studio_operation(&mut self) {
+        if let Some(draft) = self.operation.take() {
+            if let Some(camera) = draft.restore_camera {
+                self.camera = camera;
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn studio_operation_inspector(&mut self, ui: &mut egui::Ui) -> PanelAction {
+        let colors = self.studio.colors();
+        let sources = if self
+            .operation
+            .as_ref()
+            .is_some_and(|draft| draft.operation.needs_pattern_source())
+        {
+            self.studio_pattern_sources()
+        } else {
+            Vec::new()
+        };
+        let Some(draft) = self.operation.as_mut() else {
+            return PanelAction::None;
+        };
+        super::workbench::eyebrow(ui, "АКТИВНАЯ КОМАНДА", colors);
+        ui.heading(draft.operation.label());
+        ui.label(draft.operation.description());
+        ui.add_space(6.0);
+        ui.separator();
+
+        let previous = draft.editor.clone();
+        feature_fields_ui(
+            ui,
+            &mut draft.editor,
+            &draft.base,
+            Some(&sources),
+            self.part.is_some(),
+        );
+        if previous != draft.editor {
+            draft.preview = None;
+            draft.error = None;
+            self.dirty = true;
+        }
+        ui.add_space(6.0);
+        if let Some(message) = &draft.error {
+            ui.colored_label(colors.error, message.as_str());
+        } else if let Some(preview) = &draft.preview {
+            ui.colored_label(
+                colors.accent,
+                format!("Предпросмотр: {:.2} мм³", preview.stats.volume),
+            );
+        } else {
+            ui.weak("Поля изменены. Пересчитайте предпросмотр или нажмите «Применить».");
+        }
+        ui.add_space(5.0);
+        let mut action = PanelAction::None;
+        if ui.button("Предпросмотр").clicked() {
+            action = PanelAction::PreviewOperation;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Отмена").clicked() {
+                action = PanelAction::CancelOperation;
+            }
+            if super::workbench::accent_button(ui, "Применить", colors).clicked() {
+                action = PanelAction::ApplyOperation;
+            }
+        });
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn blank_sketch_preview_and_hole_commit_share_real_geometry() {
+        let mut app = QcApp::new(None);
+        app.start_sketch();
+        app.sketch_editor_mut()
+            .unwrap()
+            .add_rect([-24.0, -16.0], [24.0, 16.0])
+            .unwrap();
+        app.start_studio_operation(StudioOperation::Extrude);
+        assert!(
+            app.part().is_none(),
+            "preview must not create a persisted document"
+        );
+        let preview = app
+            .operation
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("real model preview");
+        assert_eq!(preview.stats.size_mm(), (48.0, 32.0, 5.0));
+        app.cancel_studio_operation();
+        assert!(app.is_sketch_mode(), "cancel returns to the edited sketch");
+        assert!(app.part().is_none());
+        assert_eq!(app.sketch().unwrap().entities.len(), 4);
+        app.start_studio_operation(StudioOperation::Extrude);
+        app.apply_studio_operation();
+        assert!(!app.is_sketch_mode());
+        assert_eq!(app.part().unwrap().features.len(), 1);
+        assert_eq!(app.bbox_mm(), Some((48.0, 32.0, 5.0)));
+        let original = app.volume().unwrap();
+        let change_seq = app.change_seq;
+        app.start_studio_operation(StudioOperation::Hole);
+        let preview = app
+            .operation
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("actual cut");
+        assert!((original - preview.stats.volume - 4.0 * PI * 5.0).abs() < 1e-6);
+        assert_eq!(app.change_seq, change_seq);
+        assert!((app.volume().unwrap() - original).abs() < 1e-6);
+        app.apply_studio_operation();
+        assert_eq!(app.change_seq, change_seq + 1);
+        assert_eq!(app.part().unwrap().features.len(), 2);
+        let cut = app.volume().unwrap();
+        assert!(app.undo());
+        assert!((app.volume().unwrap() - original).abs() < 1e-6);
+        assert!(app.redo());
+        assert!((app.volume().unwrap() - cut).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_operation_does_not_replace_model_or_dirty_history() {
+        let mut app = QcApp::new(None);
+        app.new_part().unwrap();
+        let before = app.part().unwrap().to_json().unwrap();
+        let change_seq = app.change_seq;
+        app.start_studio_operation(StudioOperation::Shell);
+        let draft = app.operation.as_mut().unwrap();
+        draft.base = Feature::with_kind(
+            FeatureKind::Shell {
+                thickness: -1.0,
+                open_top: true,
+            },
+            1,
+        );
+        draft.editor.select(Some(0), Some(&draft.base), None);
+        draft.preview = None;
+        app.apply_studio_operation();
+        let draft = app.operation.as_ref().unwrap();
+        assert!(draft.error.is_some());
+        assert!(draft.preview.is_none());
+        assert_eq!(app.part().unwrap().to_json().unwrap(), before);
+        assert_eq!(app.change_seq, change_seq);
+        assert_eq!(app.undo_count(), 0);
+    }
+
+    #[test]
+    fn single_offset_circle_preview_retains_center() {
+        let mut app = QcApp::new(None);
+        app.start_sketch();
+        app.sketch_editor_mut()
+            .unwrap()
+            .add_circle([14.0, -3.0], 4.0)
+            .unwrap();
+        app.start_studio_operation(StudioOperation::Extrude);
+        let preview = app.operation.as_ref().unwrap().preview.as_ref().unwrap();
+        let (lo, hi) = preview.stats.bbox;
+        assert!((lo[0] - 10.0).abs() < 1e-4);
+        assert!((hi[0] - 18.0).abs() < 1e-4);
+        assert!((lo[1] + 7.0).abs() < 1e-4);
+        assert!((hi[1] - 1.0).abs() < 1e-4);
+    }
+}

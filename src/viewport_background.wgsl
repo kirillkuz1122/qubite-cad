@@ -1,6 +1,5 @@
-// Isometric CAD-style background: vertical gradient + faint ground grid.
-// Drawn with depth writes off, alpha opaque.
-
+// Neutral CAD backdrop. Colors are linear in the sRGB render target.
+// Keep the grid behind the geometry and thin at both low and high DPI.
 struct Out {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -21,16 +20,15 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> Out {
 
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
-    let top = vec3<f32>(0.028, 0.040, 0.065);
-    let bot = vec3<f32>(0.170, 0.205, 0.265);
-    let base = mix(bot, top, clamp(in.uv.y, 0.0, 1.0));
+    let top = vec3<f32>(0.0030, 0.0027, 0.0024);
+    let bottom = vec3<f32>(0.0065, 0.0058, 0.0050);
+    let base = mix(bottom, top, clamp(in.uv.y, 0.0, 1.0));
 
-    // faint grid, ~16 cells across, ~1 px lines
-    let cells = 16.0;
-    let g = in.uv * cells;
-    let d = min(fract(g.x), 1.0 - fract(g.x)) + min(fract(g.y), 1.0 - fract(g.y));
-    let line = 1.0 - smoothstep(0.0, 0.06, d);
-    let c = base + vec3<f32>(0.09, 0.12, 0.16) * line;
+    let units_per_pixel = max(fwidth(in.uv), vec2<f32>(0.00001));
+    let g = in.uv / (units_per_pixel * 24.0);
+    let edge_pixels = min(fract(g), 1.0 - fract(g)) * 24.0;
+    let grid = 1.0 - smoothstep(0.25, 1.13, min(edge_pixels.x, edge_pixels.y));
+    let c = base + vec3<f32>(0.012, 0.010, 0.008) * grid;
 
     return vec4<f32>(c, 1.0);
 }
