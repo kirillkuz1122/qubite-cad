@@ -117,6 +117,7 @@ impl StudioOperation {
 pub(super) struct OperationDraft {
     pub(super) operation: StudioOperation,
     approximate_revolve: bool,
+    saved_sketch: Option<SavedSketchUpdate>,
     base: Feature,
     editor: FeatureEditor,
     origin: u64,
@@ -136,11 +137,13 @@ struct OperationPreview {
 
 impl OperationDraft {
     pub(super) fn requires_explicit_apply(&self) -> bool {
-        self.approximate_revolve
+        self.approximate_revolve || self.saved_sketch.is_some()
     }
 
     fn result_label(&self) -> &'static str {
-        if self.approximate_revolve {
+        if self.saved_sketch.is_some() {
+            "Правка эскиза"
+        } else if self.approximate_revolve {
             "Вращение (прибл.)"
         } else {
             self.operation.label()
@@ -305,7 +308,7 @@ impl QcApp {
     }
 
     pub(super) fn start_studio_operation(&mut self, operation: StudioOperation) {
-        if self.operation.is_some() {
+        if self.operation.is_some() || self.editing_saved_sketch() {
             return;
         }
         if operation.needs_profile() && self.sketch.is_none() {
@@ -345,6 +348,7 @@ impl QcApp {
         self.operation = Some(OperationDraft {
             operation,
             approximate_revolve,
+            saved_sketch: None,
             base,
             editor,
             origin: self.change_seq,
@@ -356,14 +360,59 @@ impl QcApp {
         self.preview_studio_operation();
     }
 
-    fn build_studio_preview(
-        &mut self,
-        draft: &OperationDraft,
-    ) -> Result<OperationPreview, CadError> {
-        if draft.origin != self.change_seq {
-            return Err(CadError::InvalidParameter(
-                "Документ изменился. Отмените этот предпросмотр и повторите команду.".into(),
-            ));
+    pub(super) fn preview_saved_sketch_edit(&mut self) {
+        if self.operation.is_some() {
+            return;
+        }
+        let Some((part, edit)) = self.part.as_ref().zip(
+            self.sketch
+                .as_ref()
+                .and_then(|session| session.saved_edit.as_ref()),
+        ) else {
+            return;
+        };
+        let update = match edit.stage(part) {
+            Ok(update) => update,
+            Err(err) => {
+                let message = err.to_string();
+                if let Some(session) = self.sketch.as_mut() {
+                    session.message = Some(message.clone());
+                    session.blocked_preview = Some(message.clone());
+                }
+                self.status = Status::Error(message);
+                return;
+            }
+        };
+        let Some(base) = part
+            .position_of(update.feature_id())
+            .and_then(|index| part.features.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.invalidate_face_probe();
+        self.studio.body_selected = false;
+        self.studio.picked_point = None;
+        self.operation = Some(OperationDraft {
+            operation: StudioOperation::Extrude,
+            approximate_revolve: false,
+            saved_sketch: Some(update),
+            base,
+            editor: FeatureEditor::new(),
+            origin: self.change_seq,
+            restore_camera: Some(self.camera),
+            preview: None,
+            error: None,
+        });
+        self.preview_studio_operation();
+    }
+
+    fn preview_candidate(&self, draft: &OperationDraft) -> Result<(Part, usize), CadError> {
+        if let Some(update) = &draft.saved_sketch {
+            let part = self.part.as_ref().ok_or_else(|| {
+                CadError::InvalidParameter("Нет загруженной детали для правки.".into())
+            })?;
+            return update.candidate(part);
         }
         let mut part = self
             .part
@@ -388,6 +437,19 @@ impl QcApp {
         if let Some(source) = source {
             part.set_feature_expression_source(id, source);
         }
+        Ok((part, index))
+    }
+
+    fn build_studio_preview(
+        &mut self,
+        draft: &OperationDraft,
+    ) -> Result<OperationPreview, CadError> {
+        if draft.origin != self.change_seq {
+            return Err(CadError::InvalidParameter(
+                "Документ изменился. Отмените этот предпросмотр и повторите команду.".into(),
+            ));
+        }
+        let (part, index) = self.preview_candidate(draft)?;
         let report = self.eval_cache.evaluate_report(&part);
         if let Some(failed) = report.failed_at {
             let error = match report.statuses.get(failed) {
@@ -395,6 +457,13 @@ impl QcApp {
                 _ => format!("Сбой на шаге {}.", failed + 1),
             };
             return Err(CadError::InvalidParameter(error));
+        }
+        if draft.saved_sketch.is_some()
+            && !matches!(report.statuses.get(index), Some(FeatureStatus::Ok))
+        {
+            return Err(CadError::InvalidParameter(
+                "Изменённый эскиз не попал в построение.".into(),
+            ));
         }
         let solid = report
             .solid
@@ -481,6 +550,13 @@ impl QcApp {
             if let Some(camera) = draft.restore_camera {
                 self.camera = camera;
             }
+            if draft.saved_sketch.is_some() {
+                if let Some(session) = self.sketch.as_mut() {
+                    session.message = draft.error;
+                }
+                self.status =
+                    Status::Ok("Изменения не применены. Вы всё ещё редактируете эскиз.".into());
+            }
             self.dirty = true;
         }
     }
@@ -499,6 +575,33 @@ impl QcApp {
         let Some(draft) = self.operation.as_mut() else {
             return PanelAction::None;
         };
+        if draft.saved_sketch.is_some() {
+            super::workbench::eyebrow(ui, "ПРЕДПРОСМОТР  /  ИСТОРИЯ", colors);
+            ui.heading("Предпросмотр правки");
+            ui.weak(
+                "Перестроение той же операции и её зависимостей. Исходная деталь пока не меняется.",
+            );
+            ui.add_space(6.0);
+            if let Some(message) = &draft.error {
+                ui.colored_label(colors.error, message.as_str());
+            } else if let Some(preview) = &draft.preview {
+                ui.colored_label(
+                    colors.accent,
+                    format!("Объём детали: {:.2} мм³", preview.stats.volume),
+                );
+            }
+            let mut action = PanelAction::None;
+            ui.add_space(7.0);
+            if ui.button("Назад к эскизу").clicked() {
+                action = PanelAction::CancelOperation;
+            }
+            if draft.preview.is_some()
+                && super::workbench::accent_button(ui, "Применить к эскизу", colors).clicked()
+            {
+                action = PanelAction::ApplyOperation;
+            }
+            return action;
+        }
         super::workbench::eyebrow(ui, "АКТИВНАЯ КОМАНДА", colors);
         ui.heading(draft.result_label());
         ui.label(draft.operation.description());

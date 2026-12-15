@@ -3,8 +3,12 @@
 
 use super::*;
 
+#[path = "sketch_edit.rs"]
+mod edit;
 #[path = "sketch_precision.rs"]
 mod precision;
+use edit::SavedSketchEdit;
+pub(super) use edit::SavedSketchUpdate;
 #[path = "sketch_profile.rs"]
 mod profile;
 use precision::PrecisionInput;
@@ -933,6 +937,7 @@ fn arc_polyline(
 pub(crate) struct SketchSession {
     pub(super) editor: SketchEditor,
     pub(super) plane: SketchPlanePreset,
+    pub(super) saved_edit: Option<SavedSketchEdit>,
     precision: PrecisionInput,
     snapping: bool,
     /// Смещение начала координат от центра холста в пикселях.
@@ -954,6 +959,7 @@ impl SketchSession {
         Self {
             editor: SketchEditor::new(),
             plane: SketchPlanePreset::default(),
+            saved_edit: None,
             precision: PrecisionInput::default(),
             snapping: true,
             pan: egui::Vec2::ZERO,
@@ -964,7 +970,22 @@ impl SketchSession {
         }
     }
 
+    fn displayed_axes(&self) -> [&'static str; 2] {
+        self.saved_edit
+            .as_ref()
+            .map_or_else(|| self.plane.names(), |edit| edit.axes)
+    }
+
+    fn displayed_plane(&self) -> &'static str {
+        self.saved_edit
+            .as_ref()
+            .map_or_else(|| self.plane.label(), |edit| edit.plane_label)
+    }
+
     pub(super) fn exact_profile(&self) -> Result<Profile, String> {
+        if self.saved_edit.is_some() {
+            return Err("Для сохранённого профиля используйте предпросмотр правки.".into());
+        }
         self.editor
             .build_exact_profile_on(self.plane)
             .map(|result| result.profile)
@@ -1086,7 +1107,16 @@ impl QcApp {
 
     /// Изменяемый редактор эскиза — для тестов и внешнего кода.
     pub fn sketch_editor_mut(&mut self) -> Option<&mut SketchEditor> {
-        self.sketch.as_mut().map(|session| &mut session.editor)
+        self.sketch
+            .as_mut()
+            .filter(|session| session.saved_edit.is_none())
+            .map(|session| &mut session.editor)
+    }
+
+    pub(super) fn editing_saved_sketch(&self) -> bool {
+        self.sketch
+            .as_ref()
+            .is_some_and(|session| session.saved_edit.is_some())
     }
 
     /// Входит в режим 2D-эскиза. Если детали нет, эскиз начинается с пустого
@@ -1105,11 +1135,13 @@ impl QcApp {
 
     /// Выходит из режима эскиза без создания фичи.
     pub fn cancel_sketch(&mut self) {
-        if self.sketch.take().is_none() {
+        let Some(session) = self.sketch.take() else {
             return;
-        }
+        };
         if self.part.is_none() {
             self.status = Status::Empty;
+        } else if session.saved_edit.is_some() {
+            self.status = Status::Ok("Правка эскиза отменена. Деталь не изменена.".into());
         } else {
             self.status = Status::Ok("Эскиз отменён".to_string());
         }
@@ -1228,6 +1260,14 @@ impl QcApp {
         let Some(session) = self.sketch.as_mut() else {
             return action;
         };
+        if let Some(edit) = session.saved_edit.as_mut() {
+            let (action, changed) = edit.inspector(ui, c, session.message.as_deref());
+            if changed {
+                session.editor.entities = edit.projected_entities();
+                session.message = None;
+            }
+            return action;
+        }
         workbench::eyebrow(ui, "ЭСКИЗ  /  КОНТУР", c);
         ui.heading("Текущий эскиз");
         ui.horizontal(|ui| {
@@ -1345,8 +1385,18 @@ impl QcApp {
             session.fit(rect);
         }
 
+        if keys_active && session.saved_edit.is_some() && !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|input| input.key_pressed(egui::Key::F)) {
+                session.fit(rect);
+            } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                action = PanelAction::SketchCancel;
+            } else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                action = PanelAction::PreviewSavedSketch;
+            }
+        }
+
         // Клавиатура: инструменты, Esc/Delete/Ctrl+Z, F — вписать, Enter — готово.
-        if keys_active && !ui.ctx().egui_wants_keyboard_input() {
+        if keys_active && session.saved_edit.is_none() && !ui.ctx().egui_wants_keyboard_input() {
             let (pressed, ctrl) = ui.ctx().input(|input| {
                 let keys: Vec<egui::Key> = [
                     egui::Key::L,
@@ -1439,18 +1489,22 @@ impl QcApp {
             && let Some(pos) = response.interact_pointer_pos()
         {
             let world = session.to_world(rect, pos);
-            match session.editor.tool {
-                SketchTool::Select => {
-                    session.editor.pick(world, session.px_per_mm as f64);
-                    session.message = None;
-                }
-                _ => {
-                    let point = session
-                        .snap_at(world, bypass_snap)
-                        .map_or(world, |snap| snap.pos);
-                    match session.editor.click_at(point) {
-                        Ok(()) => session.message = None,
-                        Err(message) => session.message = Some(message),
+            if let Some(edit) = session.saved_edit.as_mut() {
+                edit.pick_anchor(world, SNAP_TOLERANCE_PX / f64::from(session.px_per_mm));
+            } else {
+                match session.editor.tool {
+                    SketchTool::Select => {
+                        session.editor.pick(world, session.px_per_mm as f64);
+                        session.message = None;
+                    }
+                    _ => {
+                        let point = session
+                            .snap_at(world, bypass_snap)
+                            .map_or(world, |snap| snap.pos);
+                        match session.editor.click_at(point) {
+                            Ok(()) => session.message = None,
+                            Err(message) => session.message = Some(message),
+                        }
                     }
                 }
             }
@@ -1478,6 +1532,21 @@ impl QcApp {
             draw_sketch_axes(&painter, rect, &session, c);
         }
         draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, c);
+        if let Some((point, label)) = session
+            .saved_edit
+            .as_ref()
+            .and_then(SavedSketchEdit::highlighted_anchor)
+        {
+            let point = session.to_screen(rect, point);
+            painter.circle_stroke(point, 6.0, egui::Stroke::new(1.5, c.primary));
+            painter.text(
+                point + egui::vec2(8.0, -6.0),
+                egui::Align2::LEFT_BOTTOM,
+                label,
+                egui::FontId::monospace(12.0),
+                c.primary,
+            );
+        }
         draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap, c);
 
         self.sketch = Some(session);
@@ -1560,7 +1629,7 @@ fn draw_sketch_axes(
     c: workbench::StudioColors,
 ) {
     let origin = session.to_screen(rect, [0.0; 2]);
-    let [u, v] = session.plane.names();
+    let [u, v] = session.displayed_axes();
     let axis_color = |name| match name {
         "X" => egui::Color32::from_rgb(225, 123, 108),
         "Y" => egui::Color32::from_rgb(119, 190, 132),
@@ -1832,18 +1901,26 @@ fn draw_sketch_overlay(
     hover_snap: Option<SnapResult>,
     c: workbench::StudioColors,
 ) {
-    let [u, v] = session.plane.names();
+    let [u, v] = session.displayed_axes();
     let step = grid_step(session.px_per_mm);
     let status = format!(
         "ЭСКИЗ  ·  {}  ·  {}  ·  шаг вида {step} мм",
-        session.plane.label(),
-        session.editor.tool.label(),
+        session.displayed_plane(),
+        if session.saved_edit.is_some() {
+            "ПРАВКА"
+        } else {
+            session.editor.tool.label()
+        },
     );
-    let mut detail = session
-        .editor
-        .tool
-        .step(session.editor.pending.len())
-        .to_string();
+    let mut detail = if session.saved_edit.is_some() {
+        "Черновик сохранённого контура · ЛКМ выбирает точку".into()
+    } else {
+        session
+            .editor
+            .tool
+            .step(session.editor.pending.len())
+            .to_string()
+    };
     if let Some([x, y]) = hover_snap.map(|snap| snap.pos).or(cursor_world) {
         detail.push_str(&format!("  ·  {u} {x:.2}  {v} {y:.2} мм"));
     }
@@ -1873,7 +1950,9 @@ fn draw_sketch_overlay(
             c.error,
         );
     }
-    let hints = if rect.width() >= 500.0 {
+    let hints = if session.saved_edit.is_some() {
+        "F вписать  ·  Enter предпросмотр правки  ·  Esc отменить"
+    } else if rect.width() >= 500.0 {
         "ЛКМ точка  ·  СКМ/ПКМ пан  ·  колесо зум  ·  F вписать  ·  P точный ввод  ·  Enter предпросмотр"
     } else {
         "F вписать  ·  P точный ввод  ·  Enter предпросмотр"
