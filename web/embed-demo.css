@@ -1,0 +1,3 @@
+.demo-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#mount-point{height:clamp(440px,68vh,880px);margin-top:12px;border:1px solid var(--q-line-2);background:var(--q-panel)}
+#mount-point:empty{height:0;border:0}
