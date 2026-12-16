@@ -8,6 +8,7 @@ use crate::exact_sketch::{
     constraints::{Axis, AxisLock, ConstraintState},
     relations::{Relation, RelationEdit, RelationId},
 };
+use crate::history::SketchEditIntent;
 
 #[path = "sketch_dimensions/angular.rs"]
 mod angular;
@@ -21,7 +22,7 @@ mod interaction;
 #[derive(Debug)]
 pub(super) struct DimensionDraft {
     pub(super) sketch: ExactSketch,
-    pub(super) edits: Vec<RelationEdit>,
+    pub(super) edits: Vec<SketchEditIntent>,
     state: ConstraintState,
     center: [f64; 2],
     // Canvas order is creation order on a new sketch; contour order on reopen.
@@ -47,7 +48,7 @@ struct ArcDraft {
 impl DimensionDraft {
     fn new(
         sketch: ExactSketch,
-        edits: Vec<RelationEdit>,
+        edits: Vec<SketchEditIntent>,
         saved: Option<&SavedSketchEdit>,
         offsets: BTreeMap<RelationId, Placement>,
     ) -> Result<Self, String> {
@@ -175,6 +176,41 @@ impl DimensionDraft {
                         radius,
                     },
                 }
+            })
+            .collect()
+    }
+
+    /// Resolve each drawn straight segment into two point-vector slots once.
+    /// Keep the user's drawing direction for canonical rebuilds of new sketches.
+    pub(super) fn vertex_drag_lines(&self, entities: &[SketchEntity]) -> Option<Vec<[usize; 2]>> {
+        if entities.len() != self.ids.len() {
+            return None;
+        }
+        let slots: BTreeMap<_, _> = self
+            .sketch
+            .points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (point.id, index))
+            .collect();
+        self.ids
+            .iter()
+            .zip(entities)
+            .map(|(id, entity)| {
+                let (Curve::Line { start, end, .. }, SketchEntity::Line { p0, p1 }) =
+                    (self.curves.get(id)?, entity)
+                else {
+                    return None;
+                };
+                let mut pair = [*slots.get(start)?, *slots.get(end)?];
+                if point_distance(*p0, self.sketch.points[pair[1]].xy)
+                    < point_distance(*p0, self.sketch.points[pair[0]].xy)
+                {
+                    pair.swap(0, 1);
+                }
+                (point_distance(*p0, self.sketch.points[pair[0]].xy) <= SKETCH_JOIN_TOL
+                    && point_distance(*p1, self.sketch.points[pair[1]].xy) <= SKETCH_JOIN_TOL)
+                    .then_some(pair)
             })
             .collect()
     }
@@ -513,7 +549,7 @@ pub(super) struct DimensionTool {
 }
 
 impl SketchEditor {
-    pub(in crate::gui) fn has_dimension_edits(&self) -> bool {
+    pub(in crate::gui) fn has_canvas_edits(&self) -> bool {
         self.dimensions
             .as_ref()
             .is_some_and(|draft| !draft.edits.is_empty())
@@ -578,7 +614,7 @@ impl SketchSession {
         }
     }
 
-    fn formula_locks(&self) -> Vec<AxisLock> {
+    pub(super) fn formula_locks(&self) -> Vec<AxisLock> {
         self.saved_edit
             .as_ref()
             .map_or_else(Vec::new, SavedSketchEdit::formula_locks)
@@ -633,12 +669,14 @@ impl SketchSession {
         let offsets = previous
             .map(|draft| draft.offsets.clone())
             .unwrap_or_default();
+        let edits = edits.into_iter().map(SketchEditIntent::Relation).collect();
         let draft = DimensionDraft::new(sketch, edits, self.saved_edit.as_ref(), offsets)?;
         self.dimensions.preview = Some(Shared::new(draft));
         Ok(())
     }
 
     pub(in crate::gui) fn choose_tool(&mut self, tool: SketchTool) {
+        self.vertex_drag.cancel();
         if tool == SketchTool::Dimension
             && let Err(message) = self.prepare_dimensions()
         {
@@ -657,10 +695,13 @@ impl SketchSession {
 
     pub(super) fn dimension_inspector_active(&self) -> bool {
         self.editor.tool == SketchTool::Dimension
-            || (self.saved_edit.is_some() && self.editor.has_dimension_edits())
+            || (self.saved_edit.is_some() && self.editor.has_canvas_edits())
     }
 
     pub(in crate::gui) fn check_dimension_input(&self) -> Result<(), String> {
+        if self.vertex_drag.captured() {
+            return Err("Завершите перенос вершины или нажмите Esc.".into());
+        }
         if matches!(
             self.dimensions.phase,
             Phase::FirstPoint(_) | Phase::AngleSecond(_) | Phase::Place(_) | Phase::Input(_)
@@ -671,6 +712,10 @@ impl SketchSession {
     }
 
     pub(in crate::gui) fn sketch_history(&mut self, redo: bool) {
+        if self.vertex_drag.captured() {
+            self.vertex_drag.cancel();
+            return;
+        }
         if self
             .saved_edit
             .as_ref()
@@ -693,6 +738,76 @@ impl SketchSession {
         }
     }
 
+    pub(super) fn vertex_drag_over_label(&self, rect: egui::Rect, pos: egui::Pos2) -> bool {
+        matches!(self.dimensions.phase, Phase::Input(_))
+            || (matches!(self.dimensions.phase, Phase::Pick) && self.label_at(rect, pos).is_some())
+    }
+
+    pub(super) fn vertex_drag_base(&self) -> Result<Shared<DimensionDraft>, String> {
+        if let Some(draft) = self.editor.dimensions.as_ref() {
+            if draft.ids.len() != self.editor.entities.len() {
+                return Err(
+                    "Контур изменился. Завершите редактирование и попробуйте снова.".into(),
+                );
+            }
+            return Ok(Shared::clone(draft));
+        }
+        let sketch = if let Some(saved) = &self.saved_edit {
+            saved.base.clone()
+        } else {
+            let Profile::SketchV1 { sketch } = self
+                .editor
+                .build_exact_profile_on(self.plane)
+                .map_err(|_| "Для переноса вершины сначала замкните контур из отрезков.")?
+                .profile
+            else {
+                unreachable!("exact profile is always SketchV1")
+            };
+            *sketch
+        };
+        Ok(Shared::new(DimensionDraft::new(
+            sketch,
+            Vec::new(),
+            self.saved_edit.as_ref(),
+            BTreeMap::new(),
+        )?))
+    }
+
+    pub(super) fn accept_vertex_drag(
+        &mut self,
+        current: &DimensionDraft,
+        sketch: ExactSketch,
+        entities: Vec<SketchEntity>,
+        movement: crate::exact_sketch::constraints::AnchorMove,
+    ) -> Result<(), String> {
+        let mut edits = Vec::new();
+        if self.saved_edit.is_some() {
+            edits.clone_from(&current.edits);
+            edits.push(SketchEditIntent::MoveAnchor(movement));
+            if edits.len() > crate::exact_sketch::constraints::MAX_CONSTRAINTS {
+                return Err("Примените текущую правку, затем откройте эскиз снова.".into());
+            }
+        }
+        let retain_model = self.saved_edit.is_some() || sketch.relations.is_some();
+        let next = DimensionDraft::new(
+            sketch,
+            edits,
+            self.saved_edit.as_ref(),
+            current.offsets.clone(),
+        )?;
+        if self.saved_edit.is_none() {
+            let mut rebuilt = profile::exact_sketch_from_entities(&entities, self.plane.plane())?;
+            next.attach(&mut rebuilt)?;
+        }
+        self.editor.push_history();
+        self.editor.entities = entities;
+        self.editor.dimensions = retain_model.then(|| Shared::new(next));
+        self.editor.selected = None;
+        self.editor.update_anchor();
+        self.message = None;
+        Ok(())
+    }
+
     fn solve_dimension(
         &mut self,
         edit: RelationEdit,
@@ -709,7 +824,7 @@ impl SketchSession {
         let mut edits = Vec::new();
         if self.saved_edit.is_some() {
             edits.clone_from(&current.edits);
-            edits.push(edit);
+            edits.push(SketchEditIntent::Relation(edit));
             if edits.len() > crate::exact_sketch::constraints::MAX_CONSTRAINTS {
                 return Err("Подтвердите текущую правку, затем откройте эскиз снова.".into());
             }

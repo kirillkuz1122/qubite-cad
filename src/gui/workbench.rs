@@ -375,8 +375,25 @@ impl QcApp {
                             .as_ref()
                             .and_then(|session| session.saved_edit.as_ref())
                             .map_or((false, false, false, false), |edit| edit.alignment_state());
+                        let can_preview = can_preview
+                            || self.sketch().is_some_and(SketchEditor::has_canvas_edits);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
+                                if ribbon_button(
+                                    ui,
+                                    sketch_tool_icon(SketchTool::Select),
+                                    "Выбор",
+                                    "V · выделить элемент или перетащить свободную вершину",
+                                    self.sketch()
+                                        .is_some_and(|editor| editor.tool == SketchTool::Select),
+                                    true,
+                                    c,
+                                )
+                                .clicked()
+                                    && let Some(session) = &mut self.sketch
+                                {
+                                    session.choose_tool(SketchTool::Select);
+                                }
                                 if ribbon_button(
                                     ui,
                                     Icon::Ruler,
@@ -393,9 +410,7 @@ impl QcApp {
                                     session.choose_tool(SketchTool::Dimension);
                                 }
                                 let has_lines = has_lines
-                                    && !self
-                                        .sketch()
-                                        .is_some_and(SketchEditor::has_dimension_edits);
+                                    && !self.sketch().is_some_and(SketchEditor::has_canvas_edits);
                                 if has_lines
                                     && ribbon_button(
                                         ui,

@@ -294,7 +294,7 @@ impl SketchSession {
             }
         });
         let ready =
-            self.check_dimension_input().is_ok() && (!saved || self.editor.has_dimension_edits());
+            self.check_dimension_input().is_ok() && (!saved || self.editor.has_canvas_edits());
         if ready
             && workbench::accent_button(
                 ui,

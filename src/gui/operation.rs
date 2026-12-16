@@ -449,6 +449,27 @@ impl QcApp {
             ));
         }
         let (part, index) = self.preview_candidate(draft)?;
+        if part.rollback.is_some()
+            && draft
+                .saved_sketch
+                .as_ref()
+                .is_some_and(SavedSketchUpdate::moves_vertex)
+        {
+            // Keep the user's display marker but do not let it hide a
+            // downstream feature that the moved outline would break.
+            let mut full = part.clone();
+            full.rollback = None;
+            let report = self.eval_cache.evaluate_report(&full);
+            if let Some(failed) = report.failed_at {
+                let reason = match report.statuses.get(failed) {
+                    Some(FeatureStatus::Error { message }) => message.clone(),
+                    _ => format!("Сбой на шаге {}.", failed + 1),
+                };
+                return Err(CadError::InvalidParameter(format!(
+                    "Перемещение нарушает полную историю: {reason}"
+                )));
+            }
+        }
         let report = self.eval_cache.evaluate_report(&part);
         if let Some(failed) = report.failed_at {
             let error = match report.statuses.get(failed) {

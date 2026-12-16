@@ -5,6 +5,7 @@
 use crate::exact_sketch::constraints::{Axis, AxisLock};
 use crate::exact_sketch::relations::{Relation, RelationEdit, RelationId};
 use crate::exact_sketch::{Curve, CurveId, ExactSketch, MAX_COORD_MM, PointId};
+use crate::history::SketchEditIntent;
 
 use super::*;
 
@@ -189,7 +190,7 @@ pub(in crate::gui) struct SavedSketchUpdate {
 enum ChangeIntent {
     Numbers,
     Relation(RelationEdit),
-    Dimensions(Vec<RelationEdit>),
+    Canvas(Vec<SketchEditIntent>),
 }
 
 fn location_of(part: &Part, id: u32) -> Result<usize, CadError> {
@@ -207,9 +208,15 @@ impl SavedSketchUpdate {
         self.feature_id
     }
 
+    pub(in crate::gui) fn moves_vertex(&self) -> bool {
+        matches!(&self.intent, ChangeIntent::Canvas(edits)
+            if edits.iter().any(|edit| matches!(edit, SketchEditIntent::MoveAnchor(_))))
+    }
+
     pub(in crate::gui) fn preview_title(&self) -> &'static str {
         match self.intent {
-            ChangeIntent::Dimensions(_) => "Предпросмотр размеров",
+            ChangeIntent::Canvas(_) if self.moves_vertex() => "Предпросмотр перемещения вершины",
+            ChangeIntent::Canvas(_) => "Предпросмотр размеров",
             ChangeIntent::Relation(RelationEdit::Remove(_)) => "Предпросмотр удаления связи",
             ChangeIntent::Relation(_) => "Предпросмотр сохранения связи",
             ChangeIntent::Numbers => "Предпросмотр правки",
@@ -218,7 +225,8 @@ impl SavedSketchUpdate {
 
     pub(in crate::gui) fn apply_label(&self) -> &'static str {
         match self.intent {
-            ChangeIntent::Dimensions(_) => "Применить размеры",
+            ChangeIntent::Canvas(_) if self.moves_vertex() => "Применить правку эскиза",
+            ChangeIntent::Canvas(_) => "Применить размеры",
             ChangeIntent::Relation(RelationEdit::Remove(_)) => "Удалить связь",
             ChangeIntent::Relation(_) => "Сохранить связь",
             ChangeIntent::Numbers => "Применить к эскизу",
@@ -229,8 +237,23 @@ impl SavedSketchUpdate {
         let index = location_of(part, self.feature_id)?;
         let mut candidate = part.clone();
         match &self.intent {
-            ChangeIntent::Dimensions(edits) => {
-                history::stage_relation_edits(&mut candidate, index, self.kind.clone(), edits)?;
+            ChangeIntent::Canvas(edits) if self.moves_vertex() => {
+                history::stage_sketch_edits(&mut candidate, index, self.kind.clone(), edits)?;
+            }
+            ChangeIntent::Canvas(edits) => {
+                let relations = edits
+                    .iter()
+                    .filter_map(|intent| match *intent {
+                        SketchEditIntent::Relation(edit) => Some(edit),
+                        SketchEditIntent::MoveAnchor(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                history::stage_relation_edits(
+                    &mut candidate,
+                    index,
+                    self.kind.clone(),
+                    &relations,
+                )?;
             }
             ChangeIntent::Relation(edit) => {
                 history::stage_relation_edit(&mut candidate, index, self.kind.clone(), *edit)?;
@@ -620,8 +643,8 @@ impl SavedSketchEdit {
             return Ok(SavedSketchUpdate {
                 feature_id: self.feature_id,
                 kind,
-                intent: ChangeIntent::Dimensions(dimensions.edits.clone()),
-                // The multi-edit history transaction replays the solver and
+                intent: ChangeIntent::Canvas(dimensions.edits.clone()),
+                // The ordered history transaction replays geometry edits and
                 // preserves canonical formula sources itself.
                 source: None,
             });

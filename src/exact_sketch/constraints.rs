@@ -13,7 +13,10 @@ use super::{
 };
 use crate::error::CadError;
 
+mod anchor_move;
 pub(super) mod nonlinear;
+
+pub use anchor_move::{AnchorMove, AnchorMoveError, LinearAnchorDrag};
 
 /// Upper bound for one solve; additionally bounded nonlinear rows must be independent.
 pub const MAX_CONSTRAINTS: usize = 2048;
@@ -124,6 +127,8 @@ struct PointState {
     // with a given component ID share one translation variable, before
     // checking the nonlinear row space.
     free_component: [Option<usize>; 2],
+    // The durable signed spans give offsets from the component root.
+    chart_offset: [f64; 2],
 }
 
 impl ConstraintState {
@@ -619,6 +624,7 @@ fn solve_system(
             PointState {
                 xy: point.xy,
                 free_component,
+                chart_offset: std::array::from_fn(|axis| values[axis].offsets[index]),
             },
         );
         if free_component
@@ -723,6 +729,7 @@ struct AxisSystem {
 
 struct Projection {
     coordinates: Vec<f64>,
+    offsets: Vec<f64>,
     components: Vec<usize>,
     locked: Vec<bool>,
     free: usize,
@@ -865,6 +872,7 @@ impl AxisSystem {
         }
         Ok(Projection {
             coordinates,
+            offsets: group.iter().map(|&g| position[g]).collect(),
             components,
             locked,
             free,

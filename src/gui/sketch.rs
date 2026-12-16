@@ -6,7 +6,10 @@ use super::*;
 #[path = "sketch_dimensions.rs"]
 mod dimensions;
 use dimensions::{DimensionDraft, DimensionTool};
+#[path = "sketch_vertex_drag.rs"]
+mod vertex_drag;
 use std::sync::Arc as Shared;
+use vertex_drag::{VertexDrag, VertexDragInput};
 
 #[path = "sketch_edit.rs"]
 mod edit;
@@ -40,7 +43,7 @@ impl SketchTool {
     /// Подпись для панели инструментов.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Select => "Выделить",
+            Self::Select => "Выбор",
             Self::Dimension => "Размер",
             Self::Line => "Линия",
             Self::Rect => "Прямоугольник",
@@ -65,7 +68,7 @@ impl SketchTool {
 impl SketchTool {
     fn step(self, pending: usize) -> &'static str {
         match (self, pending) {
-            (Self::Select, _) => "Укажите элемент",
+            (Self::Select, _) => "Выберите элемент или перетащите свободную вершину",
             (Self::Dimension, _) => "Выберите отрезок или окружность",
             (Self::Line, 0) => "1/2 · Начало отрезка",
             (Self::Line, _) => "2/2 · Конец отрезка",
@@ -996,6 +999,7 @@ pub(crate) struct SketchSession {
     pub(super) saved_edit: Option<SavedSketchEdit>,
     precision: PrecisionInput,
     dimensions: DimensionTool,
+    vertex_drag: VertexDrag,
     snapping: bool,
     /// Смещение начала координат от центра холста в пикселях.
     pan: egui::Vec2,
@@ -1019,6 +1023,7 @@ impl SketchSession {
             saved_edit: None,
             precision: PrecisionInput::default(),
             dimensions: DimensionTool::default(),
+            vertex_drag: VertexDrag::default(),
             snapping: true,
             pan: egui::Vec2::ZERO,
             px_per_mm: 4.0,
@@ -1324,7 +1329,7 @@ impl QcApp {
         if let Some(session) = self.sketch.as_mut()
             && let Some(edit) = session.saved_edit.as_mut()
         {
-            if session.editor.has_dimension_edits() {
+            if session.editor.has_canvas_edits() {
                 return;
             }
             session.dimensions = DimensionTool::default();
@@ -1468,12 +1473,14 @@ impl QcApp {
         let Some(mut session) = self.sketch.take() else {
             return PanelAction::None;
         };
-        let keys_active = self.dialog == Dialog::None && !self.palette_open;
+        let keys_active =
+            self.dialog == Dialog::None && !self.palette_open && self.pending_unsaved.is_none();
         let c = self.studio.colors();
         let mut action = PanelAction::None;
         let available = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
+            session.vertex_drag.cancel();
             self.sketch = Some(session);
             return PanelAction::None;
         }
@@ -1481,11 +1488,17 @@ impl QcApp {
             session.fit(rect);
         }
 
+        let drag_input = session.vertex_drag_input(ui, rect, &response, keys_active);
         let tool_keys = keys_active
+            && drag_input != VertexDragInput::Owned
             && !session.dimension_keys(ui.ctx(), rect)
             && !ui.ctx().egui_wants_keyboard_input();
         if tool_keys && session.saved_edit.is_some() {
-            if ui.input(|input| input.key_pressed(egui::Key::F)) {
+            if ui.input(|input| {
+                input.modifiers == egui::Modifiers::NONE && input.key_pressed(egui::Key::V)
+            }) {
+                session.choose_tool(SketchTool::Select);
+            } else if ui.input(|input| input.key_pressed(egui::Key::F)) {
                 session.fit(rect);
             } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 if let Some(edit) = session
@@ -1566,7 +1579,11 @@ impl QcApp {
         }
 
         // Зум колесом вокруг курсора.
-        if keys_active && response.hovered() {
+        if keys_active
+            && !session.vertex_drag.moving()
+            && (response.hovered()
+                || (response.contains_pointer() && ui.input(|i| i.multi_touch().is_some())))
+        {
             let (scroll, zoom) =
                 ui.input(|state| (state.smooth_scroll_delta.y, state.zoom_delta()));
             let cursor = response.hover_pos().unwrap_or(rect.center());
@@ -1584,6 +1601,7 @@ impl QcApp {
         let bypass_snap = ui.input(|input| input.modifiers.alt);
         // Клик ЛКМ: выбор сущности или постановка точки с привязкой.
         if keys_active
+            && drag_input == VertexDragInput::Unclaimed
             && response.clicked_by(egui::PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()
         {
@@ -1646,6 +1664,7 @@ impl QcApp {
         }
         draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, c);
         if let Some(edit) = &session.saved_edit
+            && !session.vertex_drag.moving()
             && !session.dimension_inspector_active()
         {
             if edit.alignment_open() {
@@ -1664,7 +1683,19 @@ impl QcApp {
                 );
             }
         }
-        session.draw_dimensions(&painter, rect, hover_pos, c);
+        if let Some((point, hint)) = session.vertex_drag.hint(session.displayed_axes()) {
+            let at = session.to_screen(rect, point);
+            painter.circle_stroke(at, 7.0, egui::Stroke::new(2.0, c.primary));
+            painter.text(
+                at + egui::vec2(9.0, -8.0),
+                egui::Align2::LEFT_BOTTOM,
+                hint,
+                egui::FontId::proportional(13.0),
+                c.primary,
+            );
+        } else {
+            session.draw_dimensions(&painter, rect, hover_pos, c);
+        }
         draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap, c);
         session.dimension_field(ui, rect, keys_active, c);
 
@@ -1819,7 +1850,11 @@ fn draw_sketch_entities(
     let point_color = c.text;
 
     let locked = session.locked_curves();
-    for (index, entity) in session.editor.entities.iter().enumerate() {
+    let entities = session
+        .vertex_drag
+        .ghost()
+        .unwrap_or(&session.editor.entities);
+    for (index, entity) in entities.iter().enumerate() {
         let selected = session.editor.selected == Some(index);
         let color = if selected {
             selected_color
@@ -1864,7 +1899,7 @@ fn draw_sketch_entities(
     }
 
     // Характерные точки: концы линий/дуг и центры окружностей.
-    for entity in &session.editor.entities {
+    for entity in entities {
         let points: Vec<[f64; 2]> = match entity {
             SketchEntity::Line { p0, p1 } => vec![*p0, *p1],
             SketchEntity::Circle { center, .. } => vec![*center],
