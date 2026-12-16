@@ -680,6 +680,13 @@ impl SketchSession {
                 let detail = err.to_string();
                 if detail.contains("touch or cross") || detail.contains("must be strictly inside") {
                     "Паз должен целиком лежать внутри контура, не касаясь края.".to_string()
+                } else if detail.contains("slot rotation must stay clear")
+                    || detail.contains("a free slot needs clearance")
+                {
+                    "Паз не может повернуться, не задев контур. Попробуйте меньший поворот."
+                        .to_string()
+                } else if detail.contains("ambiguous half-turn") {
+                    "Поверните паз на пол-оборота за несколько меньших движений.".to_string()
                 } else if detail.contains("slot extent is outside") {
                     "Паз выходит за допустимый диапазон координат эскиза.".to_string()
                 } else {
@@ -746,11 +753,13 @@ impl SketchSession {
 
     pub(super) fn locked_curves(&self) -> impl Fn(usize) -> bool + '_ {
         let model = self.visible_model();
-        let slot = model.and_then(|draft| draft.sketch.straight_slot().map(|(_, slot)| slot));
+        let legacy_slot = model
+            .and_then(|draft| draft.sketch.straight_slot().map(|(_, slot)| slot))
+            .filter(|slot| slot.orientation.is_none());
         move |index: usize| {
             model.is_some_and(|draft| {
                 draft.ids.get(index).is_some_and(|id| {
-                    !slot.is_some_and(|owner| owner.owns_curve(*id))
+                    !legacy_slot.is_some_and(|owner| owner.owns_curve(*id))
                         && draft.state.locked_curves.contains(id)
                 })
             })

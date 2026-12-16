@@ -58,10 +58,23 @@ impl SketchSession {
         if model.ids.len() != self.editor.entities.len() || !self.editor.pending.is_empty() {
             return None;
         }
-        if model.sketch.straight_slot().is_some() {
-            return Some(match model.state.degrees_of_freedom {
-                0 => "Внешний контур определён".to_string(),
-                n => format!("Внешний контур · степеней свободы: {n}"),
+        if let Some((_, slot)) = model.sketch.straight_slot() {
+            let outer = model.state.degrees_of_freedom - usize::from(model.state.slot_angle_free);
+            if slot.orientation.is_none() {
+                return Some(match outer {
+                    0 => "Внешний контур определён".to_string(),
+                    n => format!("Внешний контур · степеней свободы: {n}"),
+                });
+            }
+            return Some(if model.state.slot_angle_free {
+                format!(
+                    "Степеней свободы: {} · Угол паза свободен",
+                    model.state.degrees_of_freedom
+                )
+            } else if outer == 0 {
+                "Эскиз полностью определён".into()
+            } else {
+                format!("Внешний контур · степеней свободы: {outer} · Угол паза задан")
             });
         }
         Some(match model.state.degrees_of_freedom {

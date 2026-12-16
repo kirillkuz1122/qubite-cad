@@ -40,7 +40,7 @@ pub enum SketchTool {
     Circle,
     /// Дуга по трём точкам: начало, промежуточная, конец.
     Arc,
-    /// Горизонтальный паз по центрам двух полуокружностей.
+    /// Прямой паз по центрам двух полуокружностей.
     Slot,
 }
 
@@ -1498,6 +1498,7 @@ impl QcApp {
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
             session.vertex_drag.cancel();
+            session.cancel_slot_drag();
             self.sketch = Some(session);
             return PanelAction::None;
         }
@@ -1505,7 +1506,11 @@ impl QcApp {
             session.fit(rect);
         }
 
-        let drag_input = session.vertex_drag_input(ui, rect, &response, keys_active);
+        let drag_input = if session.slot_drag_input(ui, rect, &response, keys_active) {
+            VertexDragInput::Owned
+        } else {
+            session.vertex_drag_input(ui, rect, &response, keys_active)
+        };
         let tool_keys = keys_active
             && drag_input != VertexDragInput::Owned
             && !session.slot_keys(ui.ctx())
@@ -1599,6 +1604,7 @@ impl QcApp {
         // Зум колесом вокруг курсора.
         if keys_active
             && !session.vertex_drag.moving()
+            && !session.slot_drag_captured()
             && (response.hovered()
                 || (response.contains_pointer() && ui.input(|i| i.multi_touch().is_some())))
         {

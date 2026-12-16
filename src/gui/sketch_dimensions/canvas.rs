@@ -506,9 +506,15 @@ impl SketchSession {
         let Some(model) = self.visible_model() else {
             return;
         };
-        let slot = model.sketch.straight_slot().map(|(_, slot)| slot);
+        // The legacy horizontal tool still uses its original indicators.
+        // For an oriented slot, status already excludes every moving curve.
+        let legacy_slot = model
+            .sketch
+            .straight_slot()
+            .map(|(_, slot)| slot)
+            .filter(|slot| slot.orientation.is_none());
         for &id in &model.state.locked_curves {
-            if slot.is_some_and(|owner| owner.owns_curve(id)) {
+            if legacy_slot.is_some_and(|owner| owner.owns_curve(id)) {
                 continue;
             }
             if let Curve::Line { start, end, .. } = model.curves[&id] {

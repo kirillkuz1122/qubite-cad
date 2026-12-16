@@ -4,7 +4,8 @@ use std::path::Path;
 use cadrum::DVec2;
 use qubite_cad::document::Document;
 use qubite_cad::exact_sketch::{
-    CurveId as C, ExactCurve, ExactSketch, PointId as P, SlotDimension, StraightSlot,
+    CurveId as C, ExactCurve, ExactSketch, PointId as P, SlotAngleEdit, SlotDimension,
+    StraightSlot,
     constraints::{Axis, AxisLock},
     relations::{RelationEdit as E, RelationId as R},
 };
@@ -437,4 +438,318 @@ fn scratch(tag: &str) -> std::path::PathBuf {
         .join(format!("straight-slot-{tag}-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn fixture_plate(coords: &[[f64; 2]]) -> Part {
+    let mut doc = plate_json();
+    let p = &mut doc["features"][0]["profile"]["sketch"];
+    p["points"] = json!(
+        coords
+            .iter()
+            .enumerate()
+            .map(|(i, xy)| json!({"id": 1 + i, "xy":xy}))
+            .collect::<Vec<_>>()
+    );
+    p["outer"]["curves"] = json!(
+        (0..coords.len())
+            .map(|i| json!({
+                "id":1+i,"type":"line","start":1+i,"end":1+(i+1)%coords.len()
+            }))
+            .collect::<Vec<_>>()
+    );
+    parse(&doc)
+}
+
+const START: [f64; 2] = [20., 20.];
+
+fn oriented(w: f64, s: f64, degrees: f64) -> E {
+    E::AddOrientedSlot {
+        first_center: START,
+        width_mm: w,
+        spacing_mm: s,
+        degrees,
+    }
+}
+
+fn pose(w: f64, s: f64, angle: SlotAngleEdit) -> E {
+    E::UpdateSlot {
+        id: R(1),
+        first_center: START,
+        width_mm: w,
+        spacing_mm: s,
+        angle,
+    }
+}
+
+#[test]
+fn free_pose_then_driving_angle_have_honest_dof_and_rebuild_exact_r7_caps() {
+    let input = fixture_plate(&[[0., 0.], [80., 0.], [80., 50.], [0., 50.]]);
+    let plate = preview(
+        &input,
+        0,
+        &[
+            E::AddFixed(P(1)),
+            E::AddFixed(P(2)),
+            E::AddFixed(P(3)),
+            E::AddFixed(P(4)),
+        ],
+    )
+    .unwrap();
+    let free = preview(&plate, 0, &[oriented(10., 30., 4.)]).unwrap();
+    let (_, original) = sketch(&free).straight_slot().unwrap();
+    assert_eq!(original.hole.0, 11);
+    assert_eq!(original.points, [P(5), P(6), P(7), P(8), P(9), P(10)]);
+    assert_eq!(original.curves, [C(5), C(6), C(7), C(8)]);
+    let state = sketch(&free).constraint_state(&[]).unwrap();
+    assert!(state.slot_angle_free);
+    assert_eq!(state.degrees_of_freedom, 1);
+    assert!(
+        original
+            .points
+            .iter()
+            .all(|id| !state.locked_points.contains(id))
+    );
+    assert!(
+        original
+            .curves
+            .iter()
+            .all(|id| !state.locked_curves.contains(id))
+    );
+    for owned in original.curves {
+        assert!(!state.can_dimension(owned, Axis::X));
+        assert!(!state.can_dimension_arc_radius(owned));
+    }
+    let owned_id = sketch(&free).straight_slot().unwrap().0;
+    assert_eq!(owned_id, R(5));
+    let change = |w, s, angle| E::UpdateSlot {
+        id: owned_id,
+        first_center: START,
+        width_mm: w,
+        spacing_mm: s,
+        angle,
+    };
+    let moved = preview(&free, 0, &[change(10., 30., SlotAngleEdit::Drag(17.))]).unwrap();
+    let (_, m) = sketch(&moved).straight_slot().unwrap();
+    assert!(m.angle_is_free());
+    assert_eq!((m.angle_degrees(), m.left_center), (17., START));
+    assert_ne!(original.right_center(), m.right_center());
+    assert_eq!(
+        sketch(&moved)
+            .constraint_state(&[])
+            .unwrap()
+            .degrees_of_freedom,
+        1
+    );
+    let driven = preview(&moved, 0, &[change(10., 30., SlotAngleEdit::Drive(30.))]).unwrap();
+    let state = sketch(&driven).constraint_state(&[]).unwrap();
+    assert_eq!(state.degrees_of_freedom, 0);
+    assert!(!state.slot_angle_free);
+    assert!(
+        original
+            .curves
+            .iter()
+            .all(|id| state.locked_curves.contains(id))
+    );
+    assert!(preview(&driven, 0, &[change(10., 30., SlotAngleEdit::Drag(29.))]).is_err());
+
+    let out = scratch("oriented-roundtrip");
+    let path = out.join("slot.qcad.json");
+    Document::import_part(driven.clone())
+        .unwrap()
+        .save_new(&path)
+        .unwrap();
+    let (opened, _) = Document::open_project(&path).unwrap();
+    let reopened = opened.editable_root_part().unwrap();
+    assert_eq!(reopened.to_value().unwrap(), driven.to_value().unwrap());
+    let widened = preview(&reopened, 0, &[change(14., 30., SlotAngleEdit::Keep)]).unwrap();
+    let (_, wider) = sketch(&widened).straight_slot().unwrap();
+    assert_eq!(
+        (wider.width_mm, wider.spacing_mm, wider.angle_degrees()),
+        (14., 30., 30.)
+    );
+    let finished = preview(&widened, 0, &[change(14., 40., SlotAngleEdit::Keep)]).unwrap();
+    let result = sketch(&finished);
+    let (_, last) = result.straight_slot().unwrap();
+    assert_eq!((last.left_center, last.angle_degrees()), (START, 30.));
+    assert_eq!(
+        (last.hole, last.points, last.curves),
+        (original.hole, original.points, original.curves)
+    );
+    assert_eq!(last.spacing_mm + last.width_mm, 54.);
+    assert_eq!(result.relations.as_ref().unwrap().next_relation_id, 6);
+    let translated = preview(
+        &finished,
+        0,
+        &[E::UpdateSlot {
+            id: owned_id,
+            first_center: [18., 20.],
+            width_mm: 14.,
+            spacing_mm: 40.,
+            angle: SlotAngleEdit::Keep,
+        }],
+    )
+    .unwrap();
+    let (_, t) = sketch(&translated).straight_slot().unwrap();
+    assert_eq!(
+        (t.left_center, t.spacing_mm, t.width_mm, t.angle_degrees()),
+        ([18., 20.], 40., 14., 30.)
+    );
+    assert_eq!(sketch(&translated).points[..4], result.points[..4]);
+    let release = preview(&finished, 0, &[change(14., 40., SlotAngleEdit::Free)]).unwrap();
+    assert_eq!(sketch(&release).points, result.points);
+    assert_eq!(
+        sketch(&release)
+            .constraint_state(&[])
+            .unwrap()
+            .degrees_of_freedom,
+        1
+    );
+
+    let exact = result.resolve().unwrap();
+    let along = DVec2::new((30_f64).to_radians().cos(), 0.5);
+    let [top, r, bottom, l] = exact.holes[0].curves.as_slice() else {
+        panic!()
+    };
+    for (edge, sign) in [(top, 1.), (bottom, -1.)] {
+        let ExactCurve::Line { start, end } = edge.geometry else {
+            panic!()
+        };
+        near(start.distance(end), 40., 1e-12);
+        assert!((end - start).normalize().distance(along * sign) < 1e-12);
+    }
+    for (cap, expected_center, sign) in [(r, last.right_center(), 1.), (l, START, -1.)] {
+        let ExactCurve::Arc {
+            start,
+            end,
+            through,
+            center,
+            radius,
+            sweep_rad,
+        } = cap.geometry
+        else {
+            panic!()
+        };
+        assert!(center.distance(DVec2::from_array(expected_center)) < 1e-12);
+        near(radius, 7., 1e-12);
+        near(sweep_rad, -std::f64::consts::PI, 1e-12);
+        assert!((through - center).normalize().distance(along * sign) < 1e-12);
+        let tangent = |v: DVec2| (v - center).normalize().perp() * sweep_rad.signum();
+        assert!(tangent(start).distance(along * sign) < 1e-12);
+        assert!(tangent(end).distance(-along * sign) < 1e-12);
+    }
+    let before = finished.to_value().unwrap();
+    let opened_bytes = fs::read(&path).unwrap();
+    assert!(preview(&finished, 0, &[change(14., 45.9, SlotAngleEdit::Keep)]).is_ok());
+    assert!(
+        preview(&finished, 0, &[change(14., 46., SlotAngleEdit::Keep)]).is_err(),
+        "tangent to Y=50 is invalid"
+    );
+    assert_eq!(finished.to_value().unwrap(), before);
+    assert_eq!(fs::read(&path).unwrap(), opened_bytes);
+    let solid = finished.evaluate().unwrap();
+    near(solid.volume(), 16430.3097998705, 1e-7);
+    let path = out.join("slot.step");
+    export_step(&solid, &path).unwrap();
+    let data = fs::read_to_string(&path).unwrap();
+    let caps: Vec<_> = data
+        .lines()
+        .filter(|l| l.contains("CYLINDRICAL_SURFACE"))
+        .collect();
+    assert_eq!(caps.len(), 2, "{caps:?}");
+    assert!(caps.iter().all(|l| l.ends_with(",7.);")), "{caps:?}");
+    let solids = read_step(&mut File::open(&path).unwrap()).unwrap();
+    assert_eq!(solids.len(), 1);
+    near(solids[0].volume(), solid.volume(), 1e-7);
+    fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn a_free_drag_cannot_teleport_through_a_concave_outline() {
+    let outline = fixture_plate(&[
+        [0., 0.],
+        [80., 0.],
+        [80., 60.],
+        [45., 60.],
+        [45., 32.],
+        [35., 32.],
+        [35., 60.],
+        [0., 60.],
+    ]);
+    let free = preview(&outline, 0, &[oriented(4., 34., 0.)]).unwrap();
+    let saved = free.to_value().unwrap();
+    let endpoint = preview(&free, 0, &[pose(4., 34., SlotAngleEdit::Drive(90.))]).unwrap();
+    let [x, y] = slot_of(&endpoint).right_center();
+    near(x, 20., 1e-12);
+    near(y, 54., 1e-12);
+    assert!(preview(&free, 0, &[pose(4., 34., SlotAngleEdit::Drive(45.))]).is_err());
+    assert!(preview(&free, 0, &[pose(4., 34., SlotAngleEdit::Drag(90.))]).is_err());
+    assert!(preview(&free, 0, &[pose(5., 34., SlotAngleEdit::Drag(1.))]).is_err());
+    assert!(preview(&free, 0, &[pose(4., 34., SlotAngleEdit::Drag(-180.))]).is_err());
+    assert_eq!(free.to_value().unwrap(), saved);
+}
+
+#[test]
+fn legacy_horizontal_slot_omits_angle_and_can_release_without_moving() {
+    let legacy = placed();
+    let saved = legacy.to_value().unwrap();
+    let row = &saved["features"][0]["profile"]["sketch"]["relations"]["items"][0];
+    assert!(row.get("orientation").is_none() && row["slot"].get("orientation").is_none());
+    assert_eq!(slot_of(&legacy).orientation, None);
+    let free = preview(
+        &legacy,
+        0,
+        &[E::UpdateSlot {
+            id: R(1),
+            first_center: MID,
+            width_mm: 20.,
+            spacing_mm: 50.,
+            angle: SlotAngleEdit::Free,
+        }],
+    )
+    .unwrap();
+    assert_eq!(sketch(&free).points, sketch(&legacy).points);
+    assert_eq!(sketch(&free).holes, sketch(&legacy).holes);
+    assert!(slot_of(&free).angle_is_free());
+    assert_eq!(
+        sketch(&free)
+            .constraint_state(&[])
+            .unwrap()
+            .degrees_of_freedom,
+        9
+    );
+    let mut bad = free.to_value().unwrap();
+    let row = &mut bad["features"][0]["profile"]["sketch"]["relations"]["items"][0];
+    assert_eq!(
+        row["slot"]["orientation"],
+        json!({"mode":"free","degrees":0.})
+    );
+    row["slot"]["orientation"] = Value::Null;
+    assert!(Part::from_json(&bad.to_string()).is_err());
+    assert_eq!(parse(&saved).to_value().unwrap(), saved);
+}
+
+#[test]
+fn free_angle_requires_room_even_in_a_suppressed_saved_feature() {
+    let plate = fixture_plate(&[[0., 0.], [80., 0.], [80., 50.], [0., 50.]]);
+    let free = preview(&plate, 0, &[oriented(10., 30., 0.)]).unwrap();
+    let close = |angle| E::UpdateSlot {
+        id: R(1),
+        first_center: [20., 50. - 5. - 1.5e-6],
+        width_mm: 10.,
+        spacing_mm: 30.,
+        angle,
+    };
+    // A driven pose can use this clearance, below the explicit margin
+    // needed for a numerically certified free rotation.
+    let driven = preview(&free, 0, &[close(SlotAngleEdit::Drive(0.))]).unwrap();
+    assert!(driven.evaluate().is_ok());
+    assert!(preview(&driven, 0, &[close(SlotAngleEdit::Free)]).is_err());
+    let mut malformed = driven.to_value().unwrap();
+    malformed["features"][0]["enabled"] = json!(false);
+    let row = &mut malformed["features"][0]["profile"]["sketch"]["relations"]["items"][0];
+    row["slot"]["orientation"]["mode"] = json!("free");
+    let err = Part::from_json(&malformed.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("free slot needs clearance"), "{err}");
 }

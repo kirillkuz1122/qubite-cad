@@ -22,7 +22,9 @@ use crate::error::CadError;
 pub use self::angles::{MAX_ANGLE_DEGREES, MIN_ANGLE_DEGREES, StraightCorner};
 pub use self::arcs::ArcSide;
 use self::geometry::{intersections, point_inside};
-pub use self::slots::{MIN_SLOT_MM, SlotDimension, StraightSlot};
+#[cfg(feature = "gui")]
+pub(crate) use self::slots::slot_outline;
+pub use self::slots::{MIN_SLOT_MM, SlotAngleEdit, SlotDimension, SlotOrientation, StraightSlot};
 pub use self::tangent::LineArcJoin;
 
 pub const MAX_POINTS: usize = 512;

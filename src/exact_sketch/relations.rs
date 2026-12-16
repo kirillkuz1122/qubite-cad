@@ -590,6 +590,10 @@ impl ExactSketch {
                             "slot width, center spacing or placement disagrees with the saved anchors".into(),
                         ));
                     }
+                    if slot.angle_is_free() {
+                        slot.verify_free_clearance(&self.outer, |p| xy(p).ok().map(|(_, at)| at))
+                            .map_err(|e| issue(e.to_string()))?;
+                    }
                 }
                 Constraint::Radius { circle, mm } => {
                     let Some(Curve::Circle { center, radius, .. }) = curves.get(&circle) else {

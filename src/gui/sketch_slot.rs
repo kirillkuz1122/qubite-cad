@@ -1,28 +1,43 @@
-//! Native horizontal slot. Pointer placement is a ghost until the exact
-//! sketch accepts one typed edit; the four boundary curves are never traced.
+//! Native slot by centers. The pointer only previews the exact capsule;
+//! one validated edit installs the four owned curves on confirmation.
 use super::*;
 use crate::exact_sketch::relations::RelationEdit;
-use crate::exact_sketch::{Curve, MAX_COORD_MM, MIN_SLOT_MM, SlotDimension, StraightSlot};
+use crate::exact_sketch::{
+    Curve, MAX_COORD_MM, MIN_SLOT_MM, SlotAngleEdit, StraightSlot, slot_outline,
+};
 
-const FIELD_IDS: [&str; 4] = ["qc-slot-x", "qc-slot-y", "qc-slot-s", "qc-slot-w"];
+#[path = "sketch_slot/rotation.rs"]
+mod rotation;
+use rotation::SlotDrag;
+
+const FIELD_IDS: [&str; 5] = [
+    "qc-slot-x",
+    "qc-slot-y",
+    "qc-slot-s",
+    "qc-slot-w",
+    "qc-slot-angle",
+];
 const CENTER: usize = 0;
 const SPACING: usize = 2;
 const WIDTH: usize = 3;
+const ANGLE: usize = 4;
 
 #[derive(Clone, Copy, Default)]
 enum Phase {
     #[default]
     Left,
     Right([f64; 2]),
-    Width([f64; 2], f64),
+    Width([f64; 2], f64, Option<f64>),
     Edit,
 }
 
 #[derive(Default)]
 pub(super) struct SlotTool {
     phase: Phase,
-    fields: [String; 4],
+    fields: [String; 5],
     focus: Option<usize>,
+    oriented: bool,
+    drag: Option<SlotDrag>,
 }
 
 impl SlotTool {
@@ -34,8 +49,11 @@ impl SlotTool {
                 slot.left_center[1].to_string(),
                 slot.spacing_mm.to_string(),
                 slot.width_mm.to_string(),
+                slot.angle_degrees().to_string(),
             ],
             focus: None,
+            oriented: slot.orientation.is_some(),
+            drag: None,
         }
     }
 
@@ -49,8 +67,47 @@ impl SlotTool {
             .ok_or_else(|| format!("{name}: введите число в мм, например 12,5."))
     }
 
+    fn angle(&self) -> Result<f64, String> {
+        let text = self.fields[ANGLE].trim().replace(',', ".");
+        let a: f64 = text
+            .parse()
+            .map_err(|_| "Угол: введите число в градусах.".to_string())?;
+        if (-180. ..=180.).contains(&a) {
+            Ok(canonical_angle(a))
+        } else {
+            Err("Введите угол от −180° до 180°.".into())
+        }
+    }
+
     fn baseline(&self, slot: StraightSlot) -> bool {
         self.fields == Self::editing(slot).fields
+    }
+}
+
+fn canonical_angle(deg: f64) -> f64 {
+    if deg >= 180. {
+        deg - 360.
+    } else if deg < -180. {
+        deg + 360.
+    } else {
+        deg
+    }
+}
+
+fn bearing(origin: [f64; 2], point: [f64; 2]) -> f64 {
+    canonical_angle(
+        (point[1] - origin[1])
+            .atan2(point[0] - origin[0])
+            .to_degrees(),
+    )
+}
+
+fn half_width(first: [f64; 2], point: [f64; 2], angle: Option<f64>) -> f64 {
+    if let Some(angle) = angle {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        ((point[1] - first[1]) * cos - (point[0] - first[0]) * sin).abs()
+    } else {
+        (point[1] - first[1]).abs()
     }
 }
 
@@ -114,6 +171,9 @@ impl SketchSession {
         if self.editor.tool != SketchTool::Slot {
             return Ok(());
         }
+        if self.slot.drag.is_some() {
+            return Err("Завершите поворот паза или нажмите Esc.".into());
+        }
         match self.slot.phase {
             Phase::Right(_) | Phase::Width(..) => {
                 Err("Завершите создание паза или нажмите Esc.".into())
@@ -134,7 +194,7 @@ impl SketchSession {
             return false;
         }
         match self.slot.phase {
-            Phase::Width(left, _) => {
+            Phase::Width(left, _, _) => {
                 self.slot.phase = Phase::Right(left);
                 self.slot.fields[WIDTH].clear();
             }
@@ -172,25 +232,55 @@ impl SketchSession {
         Ok(())
     }
 
-    fn place_right(&mut self, left: [f64; 2], spacing: f64) -> Result<(), String> {
-        let spacing = size(spacing, "Правый центр должен быть правее левого")?;
-        self.slot.phase = Phase::Width(left, spacing);
+    fn place_right(
+        &mut self,
+        left: [f64; 2],
+        spacing: f64,
+        angle: Option<f64>,
+    ) -> Result<(), String> {
+        let prompt = if angle.is_some() {
+            "Между центрами"
+        } else {
+            "Правый центр должен быть правее левого"
+        };
+        let spacing = size(spacing, prompt)?;
+        self.slot.phase = Phase::Width(left, spacing, angle);
         Ok(())
     }
 
-    fn place_width(&mut self, left: [f64; 2], spacing: f64, width: f64) -> Result<(), String> {
-        self.solve_slot(&[RelationEdit::AddStraightSlot {
-            left_center: left,
-            spacing_mm: spacing,
-            width_mm: size(width, "Ширина")?,
-        }])?;
+    fn place_width(
+        &mut self,
+        first: [f64; 2],
+        spacing: f64,
+        width: f64,
+        angle: Option<f64>,
+    ) -> Result<(), String> {
+        let width_mm = size(width, "Ширина")?;
+        let edit = if let Some(degrees) = angle {
+            RelationEdit::AddOrientedSlot {
+                first_center: first,
+                spacing_mm: spacing,
+                width_mm,
+                degrees,
+            }
+        } else {
+            RelationEdit::AddStraightSlot {
+                left_center: first,
+                spacing_mm: spacing,
+                width_mm,
+            }
+        };
+        self.solve_slot(&[edit])?;
         if let Some((_, current)) = self.current_slot() {
             self.slot = SlotTool::editing(current);
         }
         Ok(())
     }
 
-    fn apply_slot_fields(&mut self) -> Result<(), String> {
+    fn apply_slot_fields(&mut self, requested: SlotAngleEdit) -> Result<(), String> {
+        if self.slot.drag.is_some() {
+            return Err("Завершите поворот паза или нажмите Esc.".into());
+        }
         let (id, before) = self.current_slot().ok_or("Паз не найден.")?;
         let s = size(
             self.slot.number(SPACING, "Между центрами")?,
@@ -202,28 +292,37 @@ impl SketchSession {
             self.slot.number(CENTER, axes[0])?,
             self.slot.number(CENTER + 1, axes[1])?,
         ];
-        let mut edits = Vec::with_capacity(3);
-        if center != before.left_center {
-            edits.push(RelationEdit::SetSlotCenter {
+        let angle = if requested == SlotAngleEdit::Keep
+            && before.orientation.is_some()
+            && self.slot.fields[ANGLE] != SlotTool::editing(before).fields[ANGLE]
+        {
+            SlotAngleEdit::Drive(self.slot.angle()?)
+        } else {
+            requested
+        };
+        let angle_changed = match angle {
+            SlotAngleEdit::Keep => false,
+            SlotAngleEdit::Free => !before.angle_is_free(),
+            SlotAngleEdit::Drive(degrees) => {
+                before.angle_is_free()
+                    || before.orientation.is_none()
+                    || degrees != before.angle_degrees()
+            }
+            SlotAngleEdit::Drag(_) => unreachable!("drag is its own transaction"),
+        };
+        if angle_changed
+            || center != before.left_center
+            || s != before.spacing_mm
+            || w != before.width_mm
+        {
+            self.solve_slot(&[RelationEdit::UpdateSlot {
                 id,
-                left_center: center,
-            });
+                first_center: center,
+                spacing_mm: s,
+                width_mm: w,
+                angle,
+            }])?;
         }
-        if s != before.spacing_mm {
-            edits.push(RelationEdit::SetSlotDimension {
-                id,
-                dimension: SlotDimension::CenterSpacing,
-                mm: s,
-            });
-        }
-        if w != before.width_mm {
-            edits.push(RelationEdit::SetSlotDimension {
-                id,
-                dimension: SlotDimension::Width,
-                mm: w,
-            });
-        }
-        self.solve_slot(&edits)?;
         if let Some((_, current)) = self.current_slot() {
             self.slot = SlotTool::editing(current);
         }
@@ -238,10 +337,13 @@ impl SketchSession {
                 self.slot.number(CENTER + 1, axes[1])?,
             ]),
             Phase::Right(left) => {
-                self.place_right(left, self.slot.number(SPACING, "Между центрами")?)
+                let angle = self.slot.oriented.then(|| self.slot.angle()).transpose()?;
+                self.place_right(left, self.slot.number(SPACING, "Между центрами")?, angle)
             }
-            Phase::Width(left, s) => self.place_width(left, s, self.slot.number(WIDTH, "Ширина")?),
-            Phase::Edit => self.apply_slot_fields(),
+            Phase::Width(left, s, angle) => {
+                self.place_width(left, s, self.slot.number(WIDTH, "Ширина")?, angle)
+            }
+            Phase::Edit => self.apply_slot_fields(SlotAngleEdit::Keep),
         }
     }
 
@@ -272,8 +374,15 @@ impl SketchSession {
             .map_or(world, |snap| snap.pos);
         let result = match self.slot.phase {
             Phase::Left => self.place_left(point),
-            Phase::Right(left) => self.place_right(left, point[0] - left[0]),
-            Phase::Width(left, s) => self.place_width(left, s, 2.0 * (point[1] - left[1]).abs()),
+            Phase::Right(left) if self.slot.oriented => self.place_right(
+                left,
+                point_distance(left, point),
+                Some(bearing(left, point)),
+            ),
+            Phase::Right(left) => self.place_right(left, point[0] - left[0], None),
+            Phase::Width(left, s, angle) => {
+                self.place_width(left, s, 2.0 * half_width(left, point, angle), angle)
+            }
             Phase::Edit => return true,
         };
         self.message = result.err();
@@ -305,9 +414,14 @@ impl SketchSession {
 
     pub(super) fn slot_hint(&self) -> &'static str {
         match self.slot.phase {
+            Phase::Left if self.slot.oriented => "1/3 · Первый центр",
             Phase::Left => "1/3 · Левый центр",
+            Phase::Right(_) if self.slot.oriented => "2/3 · Второй центр задаёт направление",
             Phase::Right(_) => "2/3 · Правый центр на горизонтали",
             Phase::Width(..) => "3/3 · Ширина между боковыми кромками",
+            Phase::Edit if self.current_slot().is_some_and(|(_, s)| s.angle_is_free()) => {
+                "Потяните второй центр, чтобы повернуть паз"
+            }
             Phase::Edit => "Щёлкните W или S, чтобы изменить размер паза",
         }
     }
@@ -324,27 +438,54 @@ impl SketchSession {
         let phase = self.slot.phase;
         let is_edit = matches!(phase, Phase::Edit);
         workbench::eyebrow(ui, "ЭСКИЗ  /  ПАЗ ПО ЦЕНТРАМ", c);
-        ui.heading(if is_edit {
-            "Горизонтальный паз"
-        } else {
+        let current = self.current_slot().map(|(_, s)| s);
+        ui.heading(if !is_edit {
             "Создать прямой паз"
+        } else if self.slot.oriented {
+            "Прямой паз"
+        } else {
+            "Горизонтальный паз"
         });
+        if matches!(phase, Phase::Left | Phase::Right(_))
+            && ui
+                .checkbox(&mut self.slot.oriented, "Свободный угол")
+                .changed()
+        {
+            self.slot.fields[ANGLE] = "0".into();
+            self.message = None;
+        }
         ui.weak(match phase {
+            Phase::Left if self.slot.oriented => "1/3 · Щёлкните по первому центру внутри контура.",
             Phase::Left => "1/3 · Щёлкните по левому центру внутри контура.",
+            Phase::Right(_) if self.slot.oriented => "2/3 · Второй центр задаёт расстояние и начальное направление, но не фиксирует угол.",
             Phase::Right(_) => "2/3 · Поставьте правый центр справа, по горизонтали.",
             Phase::Width(..) => "3/3 · Щёлкните по боковой кромке или введите полную ширину.",
-            Phase::Edit => "Положение задано координатами левого центра. Поворот и перетаскивание паза не поддерживаются.",
+            Phase::Edit if current.is_some_and(StraightSlot::angle_is_free) => "Потяните второй центр вокруг первого или задайте угол числом.",
+            Phase::Edit if self.slot.oriented => "Угол задан размером; W, S и координаты первого центра остаются независимыми.",
+            Phase::Edit => "Положение задано координатами левого центра. Чтобы повернуть паз, освободите угол.",
         });
+        let center = if self.slot.oriented {
+            "Первый центр"
+        } else {
+            "Левый центр"
+        };
         let labels = [
-            format!("Левый центр · {}", axes[0]),
-            format!("Левый центр · {}", axes[1]),
+            format!("{center} · {}", axes[0]),
+            format!("{center} · {}", axes[1]),
             "Между центрами S".into(),
             "Полная ширина W".into(),
+            if is_edit {
+                "Угол A".into()
+            } else {
+                "Начальный угол".into()
+            },
         ];
         let fields: &[usize] = match phase {
             Phase::Left => &[CENTER, CENTER + 1],
+            Phase::Right(_) if self.slot.oriented => &[SPACING, ANGLE],
             Phase::Right(_) => &[SPACING],
             Phase::Width(..) => &[WIDTH],
+            Phase::Edit if self.slot.oriented => &[CENTER, CENTER + 1, SPACING, WIDTH, ANGLE],
             Phase::Edit => &[CENTER, CENTER + 1, SPACING, WIDTH],
         };
         egui::Grid::new("qc-slot-grid")
@@ -380,7 +521,7 @@ impl SketchSession {
                     if field.changed() {
                         self.message = None;
                     }
-                    ui.weak("мм");
+                    ui.weak(if i == ANGLE { "°" } else { "мм" });
                     ui.end_row();
                 }
             });
@@ -394,6 +535,22 @@ impl SketchSession {
             self.message = self.submit_slot_fields().err();
         }
         if let Some((_, current)) = self.current_slot() {
+            if current.angle_is_free() {
+                ui.weak(format!("Свободный угол: {:.2}°", current.angle_degrees()));
+                if ui.button("Задать угол").clicked() {
+                    self.message = self
+                        .slot
+                        .angle()
+                        .and_then(|angle| self.apply_slot_fields(SlotAngleEdit::Drive(angle)))
+                        .err();
+                }
+            } else if ui.button("Освободить угол").clicked() {
+                self.message = if self.slot.baseline(current) {
+                    self.apply_slot_fields(SlotAngleEdit::Free).err()
+                } else {
+                    Some("Сначала подтвердите другие параметры паза.".into())
+                };
+            }
             ui.weak(format!(
                 "Габарит S + W: {} мм",
                 current.spacing_mm + current.width_mm
@@ -441,6 +598,23 @@ impl SketchSession {
             let left = self.to_screen(rect, slot.left_center);
             let right = self.to_screen(rect, slot.right_center());
             paint_axis(p, left, right, egui::Stroke::new(1.0, c.accent));
+            if self.editor.tool == SketchTool::Slot && slot.angle_is_free() {
+                p.circle_stroke(right, 9., egui::Stroke::new(1.8, c.primary));
+            }
+            if let Some(angle) = self.slot.drag.as_ref().and_then(SlotDrag::ghost_angle) {
+                draw_outline(
+                    self,
+                    p,
+                    rect,
+                    (
+                        slot.left_center,
+                        slot.spacing_mm,
+                        slot.width_mm,
+                        Some(angle),
+                    ),
+                    egui::Stroke::new(1.8, c.primary),
+                );
+            }
             for label in self.slot_labels(rect, slot) {
                 let stroke = egui::Stroke::new(1.1, c.accent);
                 p.line_segment(label.bar, stroke);
@@ -481,7 +655,13 @@ impl SketchSession {
         );
         match self.slot.phase {
             Phase::Right(left) => {
-                let right = cursor.map_or(left, |point| [point[0], left[1]]);
+                let right = cursor.map_or(left, |point| {
+                    if self.slot.oriented {
+                        point
+                    } else {
+                        [point[0], left[1]]
+                    }
+                });
                 paint_axis(
                     p,
                     self.to_screen(rect, left),
@@ -489,41 +669,17 @@ impl SketchSession {
                     stroke,
                 );
             }
-            Phase::Width([x, y], spacing) => {
-                let right = x + spacing;
+            Phase::Width(left, spacing, angle) => {
+                let (sin, cos) = angle.unwrap_or(0.).to_radians().sin_cos();
+                let right = [left[0] + spacing * cos, left[1] + spacing * sin];
                 paint_axis(
                     p,
-                    self.to_screen(rect, [x, y]),
-                    self.to_screen(rect, [right, y]),
+                    self.to_screen(rect, left),
+                    self.to_screen(rect, right),
                     stroke,
                 );
-                let Some(r) = cursor
-                    .map(|pt| (pt[1] - y).abs())
-                    .filter(|&r| r >= MIN_SLOT_MM / 2.0)
-                else {
-                    return;
-                };
-                for yy in [y + r, y - r] {
-                    p.line_segment(
-                        [
-                            self.to_screen(rect, [x, yy]),
-                            self.to_screen(rect, [right, yy]),
-                        ],
-                        stroke,
-                    );
-                }
-                for (center, side) in [(x, -1.0), (right, 1.0)] {
-                    if let Ok(points) =
-                        arc_polyline([center, y - r], [center + side * r, y], [center, y + r], 24)
-                    {
-                        p.add(egui::Shape::line(
-                            points
-                                .into_iter()
-                                .map(|point| self.to_screen(rect, point))
-                                .collect(),
-                            stroke,
-                        ));
-                    }
+                if let Some(r) = cursor.map(|pt| half_width(left, pt, angle)) {
+                    draw_outline(self, p, rect, (left, spacing, r * 2., angle), stroke);
                 }
             }
             _ => {}
@@ -534,6 +690,41 @@ impl SketchSession {
         let left = self.to_screen(rect, slot.left_center);
         let right = self.to_screen(rect, slot.right_center());
         let r = (slot.width_mm * 0.5) as f32 * self.px_per_mm;
+        if slot.orientation.is_some() {
+            let (s, c) = slot.angle_degrees().to_radians().sin_cos();
+            let along = egui::vec2(c as f32, -s as f32);
+            let normal = along.rot90();
+            let span = [left + normal * (r + 20.), right + normal * (r + 20.)];
+            let offset = right + along * (r + 20.);
+            let width = [offset - normal * r, offset + normal * r];
+            let cap = [right - normal * r, right + normal * r];
+            let box_at = |bar: [egui::Pos2; 2], shift| {
+                let safe = rect.shrink2(egui::vec2(45., 10.));
+                let center = bar[0].lerp(bar[1], 0.5) + shift;
+                let center = if safe.is_positive() {
+                    center.clamp(safe.min, safe.max)
+                } else {
+                    rect.center()
+                };
+                egui::Rect::from_center_size(center, egui::vec2(88., 17.))
+            };
+            return [
+                SlotLabel {
+                    field: SPACING,
+                    text: format!("S {} мм", slot.spacing_mm),
+                    bar: span,
+                    hit: box_at(span, normal * 11.),
+                    extensions: [[left, span[0]], [right, span[1]]],
+                },
+                SlotLabel {
+                    field: WIDTH,
+                    text: format!("W {} мм", slot.width_mm),
+                    bar: width,
+                    hit: box_at(width, along * 48.),
+                    extensions: [[cap[0], width[0]], [cap[1], width[1]]],
+                },
+            ];
+        }
         let top = left.y - r;
         let bottom = left.y + r;
         let above = top - 42.0 >= rect.top() || bottom + 42.0 > rect.bottom();
@@ -584,6 +775,32 @@ impl SketchSession {
                 ],
             },
         ]
+    }
+}
+
+fn draw_outline(
+    session: &SketchSession,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    (first, spacing, width, angle): ([f64; 2], f64, f64, Option<f64>),
+    stroke: egui::Stroke,
+) {
+    let Ok([a, b, t, c, d, u]) = slot_outline(first, spacing, width, angle) else {
+        return;
+    };
+    for pair in [[a, b], [c, d]] {
+        painter.line_segment(pair.map(|p| session.to_screen(rect, p)), stroke);
+    }
+    for [a, t, b] in [[b, t, c], [d, u, a]] {
+        if let Ok(points) = arc_polyline(a, t, b, 24) {
+            painter.add(egui::Shape::line(
+                points
+                    .into_iter()
+                    .map(|p| session.to_screen(rect, p))
+                    .collect(),
+                stroke,
+            ));
+        }
     }
 }
 

@@ -106,7 +106,7 @@ pub struct AxisLock {
     pub mm: f64,
 }
 
-/// Positional degrees of freedom of the anchors. For the whole sketch,
+/// Positional freedoms of the anchors and an explicit free slot axis. For the whole sketch,
 /// including independent circle radii, use ExactSketch::constraint_state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintStatus {
@@ -128,6 +128,8 @@ pub struct ConstraintState {
     pub degrees_of_freedom: usize,
     pub locked_points: BTreeSet<PointId>,
     pub locked_curves: BTreeSet<CurveId>,
+    /// One isolated orientational degree, if the generated slot owns a free axis.
+    pub slot_angle_free: bool,
     lines: BTreeMap<CurveId, [PointId; 2]>,
     point_state: BTreeMap<PointId, PointState>,
     available_radii: BTreeSet<CurveId>,
@@ -467,8 +469,9 @@ fn solve_system(
         radii.insert(circle, *radius);
     }
     let formula_points: BTreeSet<_> = locked.iter().map(|lock| lock.point).collect();
-    if let Some(slot) = super::slots::owned_slot(sketch, constraints.iter().copied())
-        .map_err(|error| invalid(error.to_string()))?
+    let owned_slot = super::slots::owned_slot(sketch, constraints.iter().copied())
+        .map_err(|error| invalid(error.to_string()))?;
+    if let Some(slot) = owned_slot
         && slot
             .points
             .iter()
@@ -738,9 +741,12 @@ fn solve_system(
         }
         result
     };
-    let degrees_of_freedom = linear_dof - mobility.rank();
+    let free_slot = owned_slot.filter(|slot| slot.angle_is_free());
+    let slot_angle_free = free_slot.is_some();
+    let degrees_of_freedom = linear_dof - mobility.rank() + usize::from(slot_angle_free);
     let mut state = ConstraintState {
         degrees_of_freedom,
+        slot_angle_free,
         mobility,
         ..Default::default()
     };
@@ -754,10 +760,11 @@ fn solve_system(
                 chart_offset: std::array::from_fn(|axis| values[axis].offsets[index]),
             },
         );
-        if free_component
-            .iter()
-            .enumerate()
-            .all(|(i, group)| state.mobility.fixes(i, *group))
+        if !free_slot.is_some_and(|slot| slot.owns_point(point.id))
+            && free_component
+                .iter()
+                .enumerate()
+                .all(|(i, group)| state.mobility.fixes(i, *group))
         {
             state.locked_points.insert(point.id);
         }
@@ -777,7 +784,8 @@ fn solve_system(
                 through,
                 end,
             } => {
-                if !arc_radii.contains(id)
+                if !owned_slot.is_some_and(|slot| slot.owns_curve(*id))
+                    && !arc_radii.contains(id)
                     && !formula_points.contains(through)
                     && let Ok(anchors) = super::arcs::isolated_anchors(&curves, *id)
                     && let [Ok(a), Ok(t), Ok(b)] = anchors.map(point_index)
