@@ -338,6 +338,9 @@ fn workbench_dimensions_visual_proof() {
     let plate = dir.join("plate");
     let bore = dir.join("bore");
     let skew = dir.join("skew");
+    let angular = dir.join("angular");
+    fs::create_dir_all(&angular).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).angular_workflow(&angular, true);
     let aligned = dir.join("aligned");
     fs::create_dir_all(&aligned).unwrap();
     WorkbenchTest::new(1366, 840, Some(Proof::new())).aligned_triangle_workflow(&aligned, true);
@@ -917,4 +920,292 @@ impl WorkbenchTest {
 fn workbench_dimensions_true_length_of_sloped_edge_is_not_a_projection() {
     let dir = GuardFixture::new();
     WorkbenchTest::new(1250, 850, None).aligned_triangle_workflow(&dir.0, false);
+}
+
+impl WorkbenchTest {
+    fn angle_apex_arc(&self, world: [[f64; 2]; 3], label: Option<&str>) -> f32 {
+        let viewport = self.sketch_canvas();
+        let session = self.app.sketch.as_ref().unwrap();
+        let [a, o, b] = world.map(|p| session.to_screen(viewport, p));
+        let [u, v] = [(a - o).normalized(), (b - o).normalized()];
+        let bisector = (u + v).normalized();
+        fn find(
+            shape: &Shape,
+            o: Pos2,
+            u: egui::Vec2,
+            v: egui::Vec2,
+            mid: egui::Vec2,
+        ) -> Option<f32> {
+            match shape {
+                Shape::Vec(inner) => inner.iter().find_map(|s| find(s, o, u, v, mid)),
+                Shape::Path(path) if path.points.len() >= 9 => {
+                    let points = &path.points;
+                    let r = o.distance(points[0]);
+                    if r < 30.0 || !points.iter().all(|p| (o.distance(*p) - r).abs() < 1.0) {
+                        return None;
+                    }
+                    let [start, end] = [points[0], *points.last()?].map(|p| (p - o).normalized());
+                    let middle = (points[points.len() / 2] - o).normalized();
+                    let same = |a: egui::Vec2, b: egui::Vec2| a.dot(b) > 0.998;
+                    (same(middle, mid)
+                        && ((same(start, u) && same(end, v)) || (same(start, v) && same(end, u))))
+                    .then_some(r)
+                }
+                _ => None,
+            }
+        }
+        let r = self
+            .full
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, o, u, v, bisector))
+            .expect("painted circular arc follows both rays around the shared vertex");
+        if let Some(text) = label {
+            let label = self
+                .text_point(text)
+                .unwrap_or_else(|| panic!("missing {text}"));
+            assert!(
+                label.distance(o + r * bisector) < 3.0,
+                "degree label belongs to the smaller sector"
+            );
+        }
+        r
+    }
+
+    fn corner_triangle(&self, angle: f64) {
+        let theta = angle.to_radians();
+        let vertices = [[0., 0.], [40., 0.], [30. * theta.cos(), 30. * theta.sin()]];
+        let entities = &self.app.sketch().unwrap().entities;
+        assert_eq!(entities.len(), 3);
+        let same = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| (ax - bx).hypot(ay - by) < 1e-7;
+        for i in 0..3 {
+            let [a, b] = [vertices[i], vertices[(i + 1) % 3]];
+            let count = entities
+                .iter()
+                .filter(|entity| match **entity {
+                    SketchEntity::Line { p0, p1 } => {
+                        (same(p0, a) && same(p1, b)) || (same(p0, b) && same(p1, a))
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(count, 1, "expected the exact triangle side {a:?}–{b:?}");
+        }
+    }
+
+    fn angular_workflow(&mut self, dir: &Path, proof: bool) {
+        use crate::exact_sketch::relations::Relation;
+        let shots = proof.then_some(dir);
+        self.click_text("Создать эскиз");
+        self.key(Key::L, Modifiers::NONE);
+        let points = [[0., 0.], [40., 0.], [15., 26.]];
+        // Draw C→A first so the stable IDs make Angle clockwise, even
+        // though the unsigned annotation and world patch lie above AB.
+        for i in [2, 0, 1] {
+            self.click_sketch(points[i]);
+            self.click_sketch(points[(i + 1) % 3]);
+        }
+        self.key(Key::F, Modifiers::NONE);
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 3"));
+        self.place_dimension([20., 0.], [28., 4.], "40");
+        assert!(self.contains("Степеней свободы: 2"));
+        // A click in the shared vertex hit zone is still a projection
+        // placement, and choosing axes keeps it that way over the next edge.
+        for (place, explicit) in [([0., 0.], false), ([7.5, 13.], true)] {
+            self.click_sketch([20., 0.]);
+            if explicit {
+                self.click_text("По осям");
+            }
+            self.click_sketch(place);
+            assert!(self.contains("Размер по X · Enter подтвердить"));
+            self.key(Key::Escape, Modifiers::NONE);
+        }
+        self.click_sketch([7.5, 13.]);
+        self.click_text("Длина отрезка");
+        self.click_sketch([2.7, 16.2]);
+        self.submit_mm("30");
+        assert!(self.contains("Степеней свободы: 1"));
+        assert!(!self.contains(LOCKED));
+        self.click_sketch([20., 0.]);
+        self.click_text("Угол между отрезками");
+        assert!(self.contains("Щёлкните по соседнему отрезку с общей вершиной"));
+        self.click_sketch([7.5, 13.]);
+        let actual_c = self
+            .app
+            .sketch()
+            .unwrap()
+            .entities
+            .iter()
+            .flat_map(|e| match *e {
+                SketchEntity::Line { p0, p1 } => [p0, p1],
+                _ => panic!("sloped straight line"),
+            })
+            .max_by(|a, b| a[1].total_cmp(&b[1]))
+            .unwrap();
+        let actual = [[40., 0.], [0., 0.], actual_c];
+        let mut radii = Vec::new();
+        for label in [[11., 6.], [17., 9.]] {
+            let pointer = self
+                .app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .to_screen(self.sketch_canvas(), label);
+            self.pass(vec![Event::PointerMoved(pointer)]);
+            radii.push(self.angle_apex_arc(actual, None));
+        }
+        assert!(radii[1] > radii[0] + 20.0);
+        self.shot(shots, "01-angular-placement");
+        self.click_sketch([17., 9.]);
+        assert!(self.contains("Угол между отрезками · Enter подтвердить"));
+        self.submit_mm("60");
+        self.corner_triangle(60.);
+        assert!(self.contains(LOCKED));
+        let c = [15., 15. * 3f64.sqrt()];
+        self.angle_apex_arc([[40., 0.], [0., 0.], c], Some("60°"));
+        self.shot(shots, "02-60-degrees-locked");
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - 3000.0 * 60.0_f64.to_radians().sin()).abs() < 1e-6);
+        let path = self.save_and_reopen_plate(dir);
+        let before = fs::read(&path).unwrap();
+        if proof {
+            fs::write(dir.join("angle-60-before-edit.json"), &before).unwrap();
+        }
+        let history = self.app.part().unwrap().to_value().unwrap();
+        let saved_angle = |part: &Part| {
+            exact(part)
+                .relations
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .find_map(|r| match r {
+                    Relation::Angle {
+                        id,
+                        first,
+                        second,
+                        vertex,
+                        signed_deg,
+                    } => Some((*id, *first, *second, *vertex, *signed_deg)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let saved = saved_angle(self.app.part().unwrap());
+        assert_eq!(saved.4, -60.0);
+        assert!(self.contains("60°") && !self.contains("-60°"));
+
+        // Automatic mode may pick the same angle with the two sides reversed.
+        self.key(Key::D, Modifiers::NONE);
+        self.click_sketch([7.5, 13.]);
+        let second = self
+            .app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .to_screen(self.sketch_canvas(), [22., 0.]);
+        self.pass(vec![Event::PointerMoved(second)]);
+        assert!(self.contains("Щёлкните для угла"));
+        self.click_sketch([22., 0.]);
+        self.click_sketch([15., 9.]);
+        assert!(
+            self.contains("Удалить размер"),
+            "the reversed pick must resolve to the existing driver"
+        );
+        self.key(Key::Escape, Modifiers::NONE);
+        self.key(Key::Escape, Modifiers::NONE);
+        self.edit_by_label("60°");
+        self.submit_mm("115°");
+        self.corner_triangle(115.);
+        assert!(self.contains(LOCKED));
+        let theta = 115.0_f64.to_radians();
+        let c = [30.0 * theta.cos(), 30.0 * theta.sin()];
+        self.angle_apex_arc([[40., 0.], [0., 0.], c], Some("115°"));
+        self.shot(shots, "03-reopened-and-edited-to-115");
+
+        self.click_text("115°");
+        for invalid in ["-60", "180", "0"] {
+            self.submit_mm(invalid);
+            self.corner_triangle(115.);
+            assert!(
+                self.app
+                    .sketch
+                    .as_ref()
+                    .unwrap()
+                    .message
+                    .as_deref()
+                    .is_some_and(|s| s.contains("0,1°"))
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(self.app.part().unwrap().to_value().unwrap(), history);
+        }
+        self.key(Key::Escape, Modifiers::NONE);
+        self.click_text("115°");
+        self.click_text("Удалить размер");
+        self.corner_triangle(115.);
+        assert!(self.contains("Степеней свободы: 1"));
+        assert!(!self.contains(LOCKED));
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains(LOCKED));
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        self.click_text("Применить размеры");
+        self.key(Key::S, Modifiers::COMMAND);
+        let part = Part::from_file(&path).unwrap();
+        assert_eq!(
+            saved_angle(&part),
+            (
+                saved.0,
+                saved.1,
+                saved.2,
+                saved.3,
+                115.0_f64.copysign(saved.4)
+            )
+        );
+        assert!((part.evaluate().unwrap().volume() - 3000.0 * theta.sin()).abs() < 1e-6);
+        let directions = exact(&part).constraint_state(&[]).unwrap();
+        assert_eq!(directions.degrees_of_freedom, 0);
+    }
+}
+
+#[test]
+fn workbench_dimensions_angle_between_adjacent_rays_serializes_and_stays_on_its_side() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1250, 850, None).angular_workflow(&dir.0, false);
+}
+
+#[test]
+fn workbench_dimensions_angle_rejects_collinear_adjacent_edges_without_mutation() {
+    let mut test = WorkbenchTest::new(1200, 800, None);
+    test.click_text("Создать эскиз");
+    test.key(Key::L, Modifiers::NONE);
+    let points = [[0., 0.], [20., 0.], [50., 0.], [50., 30.], [0., 30.]];
+    for i in 0..5 {
+        test.click_sketch(points[i]);
+        test.click_sketch(points[(i + 1) % 5]);
+    }
+    let before = test.app.sketch().unwrap().entities.clone();
+    test.key(Key::D, Modifiers::NONE);
+    test.click_sketch([10., 0.]);
+    test.click_text("Угол между отрезками");
+    test.click_sketch([35., 0.]);
+    assert!(
+        test.app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .is_some_and(|s| s.contains("коллинеарны"))
+    );
+    assert_eq!(test.app.sketch().unwrap().entities, before);
+    assert!(!test.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
+    test.click_text("По осям");
+    test.click_sketch([10., -12.]);
+    test.submit_mm("25");
+    assert!(test.contains("25 мм"));
 }

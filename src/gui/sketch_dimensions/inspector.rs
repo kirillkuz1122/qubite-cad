@@ -4,6 +4,14 @@
 use super::*;
 use workbench::StudioColors;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineMode {
+    Auto,
+    Axes,
+    Length,
+    Angle,
+}
+
 impl SketchSession {
     pub(in crate::gui::sketch) fn dimension_hint(&self) -> Option<String> {
         if !self.dimension_inspector_active() {
@@ -15,6 +23,10 @@ impl SketchSession {
             }
             Phase::Pick => "Отрезок, окружность или две точки".into(),
             Phase::FirstPoint(_) => "Укажите вторую точку".into(),
+            Phase::AngleSecond(_) => "Щёлкните по соседнему отрезку с общей вершиной".into(),
+            Phase::Place(Reference::Angle(_)) => {
+                "Угол между отрезками · щёлкните, где поставить дугу".into()
+            }
             Phase::Place(Reference::Length(_)) => {
                 "Длина вдоль отрезка · щёлкните, где поставить".into()
             }
@@ -23,7 +35,7 @@ impl SketchSession {
                     .model()
                     .is_some_and(|m| matches!(m.curves[id], Curve::Line { .. })) =>
             {
-                "Поставьте размер по оси или выберите другой способ справа".into()
+                "Поставьте размер по оси или выберите второй отрезок".into()
             }
             Phase::Place(_) => "Щёлкните, где поставить размер".into(),
             Phase::Fix => "Укажите точку фиксации · повторно: снять".into(),
@@ -58,41 +70,42 @@ impl SketchSession {
         }
     }
 
-    fn selected_dimension_line(&self) -> Option<(CurveId, bool)> {
-        let Phase::Place(reference) = self.dimensions.phase else {
-            return None;
-        };
-        let (line, aligned) = match reference {
-            Reference::Curve(line) => (line, false),
-            Reference::Length(line) => (line, true),
-            Reference::Pair(..) => return None,
+    fn selected_dimension_line(&self) -> Option<(CurveId, LineMode)> {
+        let (line, mode) = match self.dimensions.phase {
+            Phase::Place(Reference::Curve(line)) => (line, LineMode::Auto),
+            Phase::Place(Reference::Projection(line)) => (line, LineMode::Axes),
+            Phase::Place(Reference::Length(line)) => (line, LineMode::Length),
+            Phase::AngleSecond(line) => (line, LineMode::Angle),
+            _ => return None,
         };
         self.model()
             .is_some_and(|model| matches!(model.curves[&line], Curve::Line { .. }))
-            .then_some((line, aligned))
+            .then_some((line, mode))
     }
 
-    /// A true length is an explicit alternative to horizontal/vertical
-    /// measurements. It is not chosen from cursor angle or inferred H/V.
+    /// Explicit dimension modes leave ordinary D placement available. For
+    /// especially close edges the angle button asks directly for the second.
     fn line_dimension_choices(&mut self, ui: &mut egui::Ui, c: StudioColors) {
-        let Some((line, aligned)) = self.selected_dimension_line() else {
+        let Some((line, mode)) = self.selected_dimension_line() else {
             return;
         };
         workbench::eyebrow(ui, "ТИП РАЗМЕРА", c);
-        ui.horizontal_wrapped(|ui| {
-            let projection = ui
-                .selectable_label(!aligned, "По осям")
-                .on_hover_text("Проекция по оси эскиза. Выносите вверх/вниз или в сторону.");
-            let length = ui
-                .selectable_label(aligned, "Длина отрезка")
+        ui.horizontal_wrapped(|ui|{
+            let axes=ui.selectable_label(matches!(mode,LineMode::Auto|LineMode::Axes),"По осям")
+                .on_hover_text("Проекция по оси эскиза. Не переключаться на угол при клике по соседнему ребру.");
+            let length=ui.selectable_label(mode==LineMode::Length,"Длина отрезка")
                 .on_hover_text("Истинная длина вдоль отрезка. Не проекция и не выравнивание.");
-            if (projection.clicked() && aligned) || (length.clicked() && !aligned) {
-                self.message = None;
-                self.dimensions.phase = Phase::Place(if aligned {
-                    Reference::Curve(line)
-                } else {
-                    Reference::Length(line)
-                });
+            let angle=ui.selectable_label(mode==LineMode::Angle,"Угол между отрезками")
+                .on_hover_text("Выберите второй прямой отрезок с общей вершиной.");
+            if axes.clicked() {
+                self.message=None;
+                self.dimensions.phase=Phase::Place(Reference::Projection(line));
+            } else if length.clicked() {
+                self.message=None;
+                self.dimensions.phase=Phase::Place(Reference::Length(line));
+            } else if angle.clicked() {
+                self.message=None;
+                self.dimensions.phase=Phase::AngleSecond(line);
             }
         });
     }
@@ -100,9 +113,12 @@ impl SketchSession {
     /// The selected edge can take a geometric relation instead of a
     /// dimension. Never infer intent from a small angle in a rough sketch.
     fn axis_choices(&mut self, ui: &mut egui::Ui, c: StudioColors) {
-        let Some((line, _)) = self.selected_dimension_line() else {
+        let Some((line, mode)) = self.selected_dimension_line() else {
             return;
         };
+        if mode == LineMode::Angle {
+            return;
+        }
         let Some(model) = self.model() else { return };
         workbench::eyebrow(ui, "ГЕОМЕТРИЧЕСКИЕ СВЯЗИ", c);
         let current = model.zero_projection(line);
@@ -203,8 +219,12 @@ impl SketchSession {
             Phase::Input(field) => field.existing,
             _ => None,
         };
-        if matches!(self.dimensions.phase, Phase::Input(_)) {
-            ui.weak("Введите значение на холсте. Можно 12,5 или 50/4. Сохранится число в мм.");
+        if let Phase::Input(field) = &self.dimensions.phase {
+            if field.target.is_angle() {
+                ui.weak("Введите угол в градусах (0,1°–179,9°). Сторона угла сохраняется.");
+            } else {
+                ui.weak("Введите значение на холсте. Можно 12,5 или 50/4. Сохранится число в мм.");
+            }
             ui.horizontal_wrapped(|ui| {
                 if workbench::accent_button(ui, "Задать размер", c).clicked() {
                     self.accept_input();
@@ -242,10 +262,7 @@ impl SketchSession {
             if let Some(draft) = self.model() {
                 if draft.state.degrees_of_freedom > 0 && draft.state.locked_points.is_empty() {
                     ui.weak("Положение свободно. Закрепите точку, чтобы задать опору.");
-                } else if matches!(
-                    self.dimensions.phase,
-                    Phase::Pick | Phase::FirstPoint(_) | Phase::Place(_)
-                ) {
+                } else if matches!(self.dimensions.phase, Phase::Pick | Phase::FirstPoint(_)) {
                     ui.weak("Две точки: вынесите размер вверх или вбок, чтобы выбрать ось. Окружность: щёлкните обод для Ø.");
                 }
             }
@@ -305,11 +322,13 @@ impl SketchSession {
                     .max_height(232.0)
                     .show_rows(ui, 25.0, drivers.len(), |ui, rows| {
                         for driver in &drivers[rows] {
+                            let separator = if driver.target.is_angle() { "" } else { " " };
                             let label = format!(
-                                "№{} · {} · {} мм",
+                                "№{} · {} · {}{separator}{}",
                                 driver.id.0,
                                 driver.target.title(self.displayed_axes()),
-                                driver.mm
+                                driver.value,
+                                driver.target.unit()
                             );
                             let row = ui.selectable_label(existing == Some(driver.id), label);
                             if row.hovered() {

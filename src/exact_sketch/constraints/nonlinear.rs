@@ -1,14 +1,14 @@
-//! Bounded solve for true lengths in the affine chart left by exact X/Y
-//! constraints. Only one variable per free (axis, component) is moved.
-//! The no-length path never enters this solver.
+//! Bounded solve for true lengths and adjacent angles in the affine chart
+//! left by exact X/Y constraints. Each free (axis, component) has only one
+//! unknown. Length and angle rows share the same weighted QR and rank logic.
 
 use std::collections::BTreeMap;
 
-use super::super::MIN_LENGTH;
+use super::super::{MIN_LENGTH, angles};
 use super::{ConstraintError, CurveId, EqualityClasses, MAX_COORD_MM, valid_coord};
 
 /// Additional bounds only for the nonlinear path, not for existing sketches.
-pub(in crate::exact_sketch) const MAX_LENGTHS: usize = 24;
+pub(in crate::exact_sketch) const MAX_NONLINEAR_ROWS: usize = 24;
 const MAX_BLOCK_VARIABLES: usize = 48;
 const MAX_STEPS: usize = 48;
 const MAX_DAMPING_TRIALS: usize = 8;
@@ -35,10 +35,126 @@ fn tolerance(points: [[f64; 2]; 2], mm: f64) -> f64 {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(in crate::exact_sketch) struct Equation {
-    pub line: CurveId,
-    pub pair: [usize; 2],
-    pub mm: f64,
+pub(in crate::exact_sketch) enum Equation {
+    Length {
+        line: CurveId,
+        pair: [usize; 2],
+        mm: f64,
+    },
+    /// First ray tip, common vertex, second ray tip.
+    Angle {
+        sides: [CurveId; 2],
+        points: [usize; 3],
+        signed_deg: f64,
+    },
+}
+
+impl Equation {
+    fn is_angle(self) -> bool {
+        matches!(self, Self::Angle { .. })
+    }
+
+    fn pairs(self) -> ([usize; 2], Option<[usize; 2]>) {
+        match self {
+            Self::Length { pair, .. } => (pair, None),
+            Self::Angle {
+                points: [a, o, b], ..
+            } => ([o, a], Some([o, b])),
+        }
+    }
+
+    fn materialized(self, positions: &[[f64; 2]]) -> bool {
+        match self {
+            Self::Length { pair, mm, .. } => matches(pair.map(|i| positions[i]), mm),
+            Self::Angle {
+                points, signed_deg, ..
+            } => angles::matches(points.map(|i| positions[i]), signed_deg),
+        }
+    }
+
+    fn did_not_converge(self) -> ConstraintError {
+        match self {
+            Self::Length { line, .. } => ConstraintError::LengthDidNotConverge { line },
+            Self::Angle { sides, .. } => ConstraintError::AngleDidNotConverge { sides },
+        }
+    }
+
+    fn preflight(
+        self,
+        positions: &[[f64; 2]],
+        groups: &[[Option<usize>; 2]],
+        has_support: bool,
+    ) -> Result<(), ConstraintError> {
+        match self {
+            Self::Length { line, pair, mm } => {
+                if !valid_mm(mm) || pair[0] == pair[1] {
+                    return Err(invalid_line(line));
+                }
+                let [a, b] = pair.map(|i| positions[i]);
+                let lower_bound = (0..2)
+                    .map(|axis| {
+                        let [first, last] = pair.map(|i| groups[i][axis]);
+                        if first == last {
+                            b[axis] - a[axis]
+                        } else {
+                            0.0
+                        }
+                    })
+                    .fold(0.0_f64, f64::hypot);
+                if lower_bound > mm + tolerance([a, b], mm) {
+                    return Err(ConstraintError::ImpossibleLength {
+                        line,
+                        mm,
+                        lower_bound,
+                    });
+                }
+                if !has_support {
+                    return if matches([a, b], mm) {
+                        Err(ConstraintError::DependentLength { line })
+                    } else {
+                        Err(ConstraintError::FixedLengthConflict {
+                            line,
+                            mm,
+                            actual_mm: lower_bound,
+                        })
+                    };
+                }
+                if lower_bound > 0.0 && (mm - lower_bound).abs() <= tolerance([a, b], mm) {
+                    // The remaining projection must go exactly to zero,
+                    // where the length derivative in that direction is 0.
+                    return Err(ConstraintError::SingularLength);
+                }
+            }
+            Self::Angle {
+                sides,
+                points,
+                signed_deg,
+            } => {
+                if !angles::valid_signed(signed_deg) {
+                    return Err(ConstraintError::InvalidInput(
+                        "unsupported corner angle target".into(),
+                    ));
+                }
+                let at = angles::sample(points.map(|i| positions[i]))
+                    .ok_or(ConstraintError::AngleBranch { sides })?;
+                if !has_support {
+                    return if at.accepts(signed_deg.to_radians()) {
+                        Err(ConstraintError::DependentAngle { sides })
+                    } else {
+                        Err(ConstraintError::FixedAngleConflict {
+                            sides,
+                            actual_deg: at.rad.to_degrees(),
+                            signed_deg,
+                        })
+                    };
+                }
+                if at.rad.is_sign_positive() != signed_deg.is_sign_positive() {
+                    return Err(ConstraintError::AngleBranch { sides });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +170,7 @@ pub(super) struct Variable {
 }
 
 impl Variable {
-    fn new(axis: usize, component: usize) -> Self {
+    pub(super) fn new(axis: usize, component: usize) -> Self {
         Self { axis, component }
     }
 }
@@ -132,56 +248,29 @@ pub(in crate::exact_sketch) fn run(
     equations: &[Equation],
     mode: Mode,
 ) -> Result<Mobility, ConstraintError> {
-    if equations.len() > MAX_LENGTHS {
-        return Err(ConstraintError::LengthLimit);
+    if equations.len() > MAX_NONLINEAR_ROWS {
+        return Err(limit(equations));
     }
     let mut by_variable = BTreeMap::new();
-    let support = |eq: Equation| {
-        let [a, b] = eq.pair.map(|i| groups[i]);
-        (0..2).flat_map(move |axis| terms(axis, a[axis], b[axis], 1.0).map(|(v, _)| v))
-    };
     let mut components = EqualityClasses::new(positions.len() * 2);
     let mut supports = Vec::with_capacity(equations.len());
     for &eq in equations {
-        if !valid_mm(eq.mm) || eq.pair[0] == eq.pair[1] {
-            return Err(invalid_line(eq.line));
-        }
-        let [a, b] = eq.pair.map(|i| positions[i]);
-        let lower_bound = (0..2)
-            .map(|axis| {
-                let [first, last] = eq.pair.map(|i| groups[i][axis]);
-                if first == last {
-                    b[axis] - a[axis]
-                } else {
-                    0.0
-                }
+        let (pair, other) = eq.pairs();
+        let mut support: Vec<_> = std::iter::once(pair)
+            .chain(other)
+            .flat_map(|pair| {
+                let [a, b] = pair.map(|i| groups[i]);
+                (0..2).flat_map(move |axis| terms(axis, a[axis], b[axis], 1.0).map(|(v, _)| v))
             })
-            .fold(0.0_f64, f64::hypot);
-        let support: Vec<_> = support(eq).collect();
-        if lower_bound > eq.mm + tolerance([a, b], eq.mm) {
-            return Err(ConstraintError::ImpossibleLength {
-                line: eq.line,
-                mm: eq.mm,
-                lower_bound,
-            });
+            .collect();
+        if eq.is_angle() {
+            // Keep all symbolic supports, even if a component happens to
+            // have zero derivative at the seed. Only cancel identical
+            // shifts of both ends of the same ray.
+            support.sort_unstable();
+            support.dedup();
         }
-        if support.is_empty() {
-            return if matches([a, b], eq.mm) {
-                Err(ConstraintError::DependentLength { line: eq.line })
-            } else {
-                Err(ConstraintError::FixedLengthConflict {
-                    line: eq.line,
-                    mm: eq.mm,
-                    actual_mm: lower_bound,
-                })
-            };
-        }
-        if lower_bound > 0.0 && (eq.mm - lower_bound).abs() <= tolerance([a, b], eq.mm) {
-            // The remaining projection must go exactly to zero, at the
-            // extremum where the length derivative in that direction is 0.
-            // Do not announce a lock on a numerically near-zero solution.
-            return Err(ConstraintError::SingularLength);
-        }
+        eq.preflight(positions, groups, !support.is_empty())?;
         let mut indices = Vec::with_capacity(support.len());
         for &v in &support {
             let next = by_variable.len();
@@ -214,7 +303,7 @@ pub(in crate::exact_sketch) fn run(
     let mut mobility = Mobility::default();
     for (_, (variables, equations)) in blocks {
         if variables.len() > MAX_BLOCK_VARIABLES {
-            return Err(ConstraintError::LengthLimit);
+            return Err(limit(&equations));
         }
         let weights: Vec<_> = variables
             .iter()
@@ -232,15 +321,11 @@ pub(in crate::exact_sketch) fn run(
                 delta: groups[i][axis].and_then(|g| bindings.get(&Variable::new(axis, g)).copied()),
             })
         };
-        let mut rows: Vec<_> = equations
+        let mut rows = equations
             .into_iter()
-            .map(|eq| Row {
-                line: eq.line,
-                points: eq.pair.map(point),
-                mm: eq.mm,
-            })
-            .collect();
-        rows.sort_unstable_by_key(|row| row.line);
+            .map(|eq| Row::compile(eq, point))
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.sort_unstable_by_key(Row::key);
         let (deltas, basis) = match mode {
             Mode::Verify => analyze(&rows, vec![0.0; variables.len()])?,
             Mode::Solve => solve(&rows, variables.len())?,
@@ -269,11 +354,19 @@ pub(in crate::exact_sketch) fn run(
     // Shared translations are invariant mathematically, but check the
     // actual f64 coordinates after all block shifts, never just the model.
     for eq in equations {
-        if !matches(eq.pair.map(|i| positions[i]), eq.mm) {
-            return Err(ConstraintError::LengthDidNotConverge { line: eq.line });
+        if !eq.materialized(positions) {
+            return Err(eq.did_not_converge());
         }
     }
     Ok(mobility)
+}
+
+fn limit(rows: &[Equation]) -> ConstraintError {
+    if rows.iter().any(|eq| eq.is_angle()) {
+        ConstraintError::NonlinearLimit
+    } else {
+        ConstraintError::LengthLimit
+    }
 }
 
 fn invalid_line(line: CurveId) -> ConstraintError {
@@ -295,41 +388,143 @@ impl Coordinate {
     }
 }
 
-struct Row {
-    line: CurveId,
-    points: [[Coordinate; 2]; 2],
-    mm: f64,
+enum Row {
+    Length {
+        equation: Equation,
+        points: [[Coordinate; 2]; 2],
+        mm: f64,
+    },
+    Angle {
+        equation: Equation,
+        points: [[Coordinate; 2]; 3],
+        wanted_rad: f64,
+        // Fixed over a solve: every least-squares comparison uses the
+        // same conversion of angular radians to a physical mm residual.
+        scale_mm: f64,
+    },
 }
 
 impl Row {
-    fn sample(&self, x: &[f64]) -> Result<Sample, ConstraintError> {
-        let points = self.points.map(|p| p.map(|c| c.at(x)));
-        if !points.into_iter().flatten().all(valid_coord) {
-            return Err(ConstraintError::LengthDidNotConverge { line: self.line });
-        }
-        let [dx, dy] = std::array::from_fn(|i| points[1][i] - points[0][i]);
-        let len = dx.hypot(dy);
-        if len <= MIN_LENGTH {
-            return Err(ConstraintError::SingularLength);
-        }
-        let mut gradient = vec![0.0; x.len()];
-        for (axis, value) in [dx, dy].into_iter().enumerate() {
-            for (point, sign) in [(0, -1.0), (1, 1.0)] {
-                if let Some((g, w)) = self.points[point][axis].delta {
-                    gradient[g] += sign * value / len * w;
-                }
+    fn compile(
+        eq: Equation,
+        at: impl Fn(usize) -> [Coordinate; 2],
+    ) -> Result<Self, ConstraintError> {
+        match eq {
+            Equation::Length { pair, mm, .. } => Ok(Self::Length {
+                equation: eq,
+                points: pair.map(at),
+                mm,
+            }),
+            Equation::Angle {
+                sides,
+                points,
+                signed_deg,
+            } => {
+                let points = points.map(at);
+                let at = angles::sample(points.map(|p| p.map(|coord| coord.origin)))
+                    .ok_or(ConstraintError::AngleBranch { sides })?;
+                Ok(Self::Angle {
+                    equation: eq,
+                    points,
+                    wanted_rad: signed_deg.to_radians(),
+                    scale_mm: at.short_ray_mm,
+                })
             }
         }
-        let tolerance = tolerance(points, self.mm);
-        Ok(Sample {
-            residual: len - self.mm,
-            tolerance,
-            // A squared-distance extremum can appear satisfied to within
-            // tolerance while still losing rank at the exact root. Keep a
-            // conservative angular margin at the resolution of a length.
-            rank_margin: 8.0 * (tolerance / self.mm).sqrt(),
-            gradient,
-        })
+    }
+
+    fn equation(&self) -> Equation {
+        match *self {
+            Self::Length { equation, .. } | Self::Angle { equation, .. } => equation,
+        }
+    }
+
+    fn key(&self) -> [CurveId; 2] {
+        match self.equation() {
+            Equation::Length { line, .. } => [line, CurveId(0)],
+            Equation::Angle { sides, .. } => sides,
+        }
+    }
+
+    fn same_branch(&self, previous: &[f64], trial: &[f64]) -> bool {
+        if let Self::Angle {
+            points, wanted_rad, ..
+        } = self
+        {
+            let positions = |q: &[f64]| points.map(|p| p.map(|c| c.at(q)));
+            return angles::stays_on_branch(positions(previous), positions(trial), *wanted_rad);
+        }
+        true
+    }
+
+    fn sample(&self, x: &[f64]) -> Result<Sample, ConstraintError> {
+        match *self {
+            Self::Length {
+                equation,
+                points,
+                mm,
+            } => {
+                let positions = points.map(|p| p.map(|c| c.at(x)));
+                if !positions.into_iter().flatten().all(valid_coord) {
+                    return Err(equation.did_not_converge());
+                }
+                let [dx, dy] = std::array::from_fn(|i| positions[1][i] - positions[0][i]);
+                let len = dx.hypot(dy);
+                if len <= MIN_LENGTH {
+                    return Err(ConstraintError::SingularLength);
+                }
+                let mut gradient = vec![0.0; x.len()];
+                for (axis, value) in [dx, dy].into_iter().enumerate() {
+                    for (point, sign) in [(0, -1.0), (1, 1.0)] {
+                        if let Some((g, w)) = points[point][axis].delta {
+                            gradient[g] += sign * value / len * w;
+                        }
+                    }
+                }
+                let tolerance = tolerance(positions, mm);
+                Ok(Sample {
+                    residual: len - mm,
+                    tolerance,
+                    // An extremum can appear satisfied within tolerance
+                    // but lose rank at the exact root.
+                    rank_margin: 8.0 * (tolerance / mm).sqrt(),
+                    rank_scale: 1.0,
+                    gradient,
+                })
+            }
+            Self::Angle {
+                equation,
+                points,
+                wanted_rad,
+                scale_mm,
+            } => {
+                let got = angles::sample(points.map(|p| p.map(|c| c.at(x))))
+                    .ok_or_else(|| equation.did_not_converge())?;
+                if got.rad.is_sign_positive() != wanted_rad.is_sign_positive() {
+                    return Err(equation.did_not_converge());
+                }
+                // Both angles are in the same open half of (-pi, pi):
+                // subtraction has no full-turn jump or supplementary root.
+                let mut gradient = vec![0.0; x.len()];
+                for (controls, derivative) in points.iter().zip(got.gradient) {
+                    for (point, v) in controls.iter().zip(derivative) {
+                        if let Some((g, w)) = point.delta {
+                            // Multiple coordinates can share a variable.
+                            gradient[g] += v * w * scale_mm;
+                        }
+                    }
+                }
+                Ok(Sample {
+                    residual: (got.rad - wanted_rad) * scale_mm,
+                    tolerance: got.tolerance_rad * scale_mm,
+                    rank_margin: 8.0 * got.tolerance_rad.sqrt(),
+                    // Diagnose in the scale of the final set of rays,
+                    // not in a chart based on their pre-edit sizes.
+                    rank_scale: got.short_ray_mm / scale_mm,
+                    gradient,
+                })
+            }
+        }
     }
 }
 
@@ -337,6 +532,7 @@ struct Sample {
     residual: f64,
     tolerance: f64,
     rank_margin: f64,
+    rank_scale: f64,
     gradient: Vec<f64>,
 }
 
@@ -369,15 +565,15 @@ fn analyze_samples(
         .zip(samples)
         .find(|(_, s)| s.residual.abs() > s.tolerance)
     {
-        return Err(ConstraintError::LengthDidNotConverge { line: row.line });
+        return Err(row.equation().did_not_converge());
     }
     let margin = samples
         .iter()
         .map(|s| s.rank_margin)
         .fold(RANK_TOL, f64::max);
-    let basis = basis(samples, margin);
+    let basis = basis(samples, margin, true);
     if basis.len() != rows.len() {
-        return Err(ConstraintError::SingularLength);
+        return Err(singular(rows));
     }
     Ok((x, basis))
 }
@@ -391,15 +587,16 @@ fn solve(rows: &[Row], variables: usize) -> Result<Analysis, ConstraintError> {
             return analyze_samples(rows, x, &samples);
         }
         let cost_now = cost(&samples);
-        let basis = basis(&samples, RANK_TOL);
+        let basis = basis(&samples, RANK_TOL, false);
         if basis.is_empty() {
-            return Err(ConstraintError::SingularLength);
+            return Err(singular(rows));
         }
         for _ in 0..MAX_DAMPING_TRIALS {
             let delta = damped_step(&samples, &basis, damping);
             let next: Vec<_> = x.iter().zip(delta).map(|(p, d)| p + d).collect();
             if let Ok(next_samples) = sample(rows, &next)
                 && cost(&next_samples) < cost_now
+                && rows.iter().all(|row| row.same_branch(&x, &next))
             {
                 x = next;
                 samples = next_samples;
@@ -412,6 +609,14 @@ fn solve(rows: &[Row], variables: usize) -> Result<Analysis, ConstraintError> {
     }
     analyze_samples(rows, x, &samples)
 }
+fn singular(rows: &[Row]) -> ConstraintError {
+    if rows.iter().any(|row| row.equation().is_angle()) {
+        ConstraintError::SingularAngle
+    } else {
+        ConstraintError::SingularLength
+    }
+}
+
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -433,8 +638,17 @@ fn orthogonalize(row: &mut [f64], basis: &[Vec<f64>]) {
 
 /// Rank-revealing orthogonal basis of the actual Jacobian row space,
 /// independent of the damping used to take a step.
-fn basis(samples: &[Sample], threshold: f64) -> Vec<Vec<f64>> {
-    let mut rows: Vec<_> = samples.iter().map(|s| s.gradient.clone()).collect();
+fn basis(samples: &[Sample], threshold: f64, diagnose: bool) -> Vec<Vec<f64>> {
+    let mut rows: Vec<_> = samples
+        .iter()
+        .map(|s| {
+            if diagnose && s.rank_scale != 1.0 {
+                s.gradient.iter().map(|x| x * s.rank_scale).collect()
+            } else {
+                s.gradient.clone()
+            }
+        })
+        .collect();
     let mut basis = Vec::new();
     while let Some((i, len)) = rows
         .iter()

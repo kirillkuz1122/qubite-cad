@@ -28,6 +28,12 @@ pub enum RelationEdit {
         line: CurveId,
         mm: f64,
     },
+    /// A positive principal angle; the current corner supplies its sign.
+    AddAngle {
+        first: CurveId,
+        second: CurveId,
+        deg: f64,
+    },
     /// Literal radius, not diameter.
     AddRadius {
         circle: CurveId,
@@ -38,6 +44,11 @@ pub enum RelationEdit {
         id: RelationId,
         mm: f64,
     },
+    /// Change the positive magnitude of an angle without changing its sign.
+    SetAngle {
+        id: RelationId,
+        deg: f64,
+    },
     Remove(RelationId),
 }
 
@@ -45,7 +56,10 @@ impl RelationEdit {
     /// Apply only metadata to a draft. Historical H/V alignment can also
     /// supply transient endpoint locks before projecting this draft.
     pub(crate) fn apply(self, sketch: &mut ExactSketch) -> Result<RelationId, CadError> {
-        if let Self::Remove(target) | Self::SetDimension { id: target, .. } = self {
+        if let Self::Remove(target)
+        | Self::SetDimension { id: target, .. }
+        | Self::SetAngle { id: target, .. } = self
+        {
             let set = sketch
                 .relations
                 .as_mut()
@@ -61,12 +75,17 @@ impl RelationEdit {
                     | Relation::PointDimension { delta_mm, .. } => {
                         *delta_mm = magnitude(mm)?.copysign(*delta_mm)
                     }
-                    Relation::Length { mm: len, .. } if lengths::valid_mm(mm) => *len = mm,
+                    Relation::Length { mm: len, .. } if nonlinear::valid_mm(mm) => *len = mm,
                     Relation::Length { .. } => return Err(bad("invalid straight-line length")),
                     Relation::Radius { mm: radius, .. } if valid_radius(mm) => *radius = mm,
                     Relation::Radius { .. } => return Err(bad("invalid circle radius")),
                     _ => return Err(bad(format!("relation #{} is not a dimension", target.0))),
                 }
+            } else if let Self::SetAngle { deg, .. } = self {
+                let Relation::Angle { signed_deg, .. } = &mut set.items[index] else {
+                    return Err(bad(format!("relation #{} is not an angle", target.0)));
+                };
+                *signed_deg = angle_magnitude(deg)?.copysign(*signed_deg);
             } else {
                 set.items.remove(index);
             }
@@ -125,10 +144,23 @@ impl RelationEdit {
                 }
             }
             Self::AddLength { line, mm } => {
-                if !lengths::valid_mm(mm) {
+                if !nonlinear::valid_mm(mm) {
                     return Err(bad("invalid straight-line length"));
                 }
                 Relation::Length { id, line, mm }
+            }
+            Self::AddAngle { first, second, deg } => {
+                let corner = sketch.straight_corner(first, second)?;
+                let [first, second] = corner.lines();
+                let deg = angle_magnitude(deg)?;
+                let facing = sketch.corner_degrees(corner)?;
+                Relation::Angle {
+                    id,
+                    first,
+                    second,
+                    vertex: corner.vertex(),
+                    signed_deg: deg.copysign(facing),
+                }
             }
             Self::AddRadius { circle, mm } => {
                 if !valid_radius(mm) {
@@ -136,7 +168,7 @@ impl RelationEdit {
                 }
                 Relation::Radius { id, circle, mm }
             }
-            Self::Remove(_) | Self::SetDimension { .. } => unreachable!(),
+            Self::Remove(_) | Self::SetDimension { .. } | Self::SetAngle { .. } => unreachable!(),
         };
         let set = sketch.relations.get_or_insert_with(|| RelationSet {
             version: VERSION,
@@ -159,6 +191,14 @@ impl RelationEdit {
         set.next_relation_id = next;
         set.items.push(relation);
         Ok(id)
+    }
+}
+
+fn angle_magnitude(deg: f64) -> Result<f64, CadError> {
+    if deg > 0.0 && angles::valid_signed(deg) {
+        Ok(deg)
+    } else {
+        Err(bad("enter an angle from 0.1 to 179.9 degrees"))
     }
 }
 
@@ -256,7 +296,7 @@ impl ExactSketch {
         let mut draft = self.clone();
         for &edit in edits {
             // Only offer a new driver if its row adds independent rank.
-            // Editing a previously accepted driver uses SetDimension.
+            // Editing a previously accepted driver uses SetDimension or SetAngle.
             let moves = match edit {
                 RelationEdit::AddDimension { line, axis, .. } => {
                     let (_, state) = draft.solve_saved(locks, formula_radii)?;
@@ -294,6 +334,15 @@ impl ExactSketch {
                     }
                     true
                 }
+                RelationEdit::AddAngle { first, second, .. } => {
+                    let reference = draft.straight_corner(first, second)?;
+                    if draft.relations.iter().flat_map(|s|&s.items).any(|r|
+                        matches!(r,Relation::Angle{first,second,..} if [*first,*second]==reference.lines())) {
+                        return Err(bad("corner already has an accepted angle"));
+                    }
+                    true
+                }
+                RelationEdit::SetAngle { .. } => true,
                 RelationEdit::AddRadius { circle, .. } => {
                     if formula_radii.contains(&circle)
                         || draft

@@ -4,9 +4,9 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, bad,
+    Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, angles, bad,
     constraints::{
-        Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, lengths, span_matches, valid_span,
+        Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, nonlinear, span_matches, valid_span,
     },
     valid_coord, valid_radius,
 };
@@ -66,6 +66,13 @@ pub enum Relation {
         line: CurveId,
         mm: f64,
     },
+    Angle {
+        id: RelationId,
+        first: CurveId,
+        second: CurveId,
+        vertex: PointId,
+        signed_deg: f64,
+    },
     Radius {
         id: RelationId,
         circle: CurveId,
@@ -82,6 +89,7 @@ impl Relation {
             | Self::Dimension { id, .. }
             | Self::PointDimension { id, .. }
             | Self::Length { id, .. }
+            | Self::Angle { id, .. }
             | Self::Radius { id, .. } => id,
         }
     }
@@ -116,6 +124,18 @@ impl Relation {
                 delta_mm,
             },
             Self::Length { line, mm, .. } => Constraint::Length { line, mm },
+            Self::Angle {
+                first,
+                second,
+                vertex,
+                signed_deg,
+                ..
+            } => Constraint::Angle {
+                first,
+                second,
+                vertex,
+                signed_deg,
+            },
             Self::Radius { circle, mm, .. } => Constraint::Radius { circle, mm },
         }
     }
@@ -162,6 +182,23 @@ impl ExactSketch {
                 | Relation::Dimension { line, .. }
                 | Relation::Length { line, .. } => line,
                 Relation::Fixed { .. } | Relation::PointDimension { .. } => continue,
+                Relation::Angle {
+                    first,
+                    second,
+                    vertex,
+                    ..
+                } => {
+                    let prior = angles::verified_corner(self, first, second, vertex)?;
+                    if angles::verified_corner(replacement, first, second, vertex).ok()
+                        != Some(prior)
+                    {
+                        return Err(bad(format!(
+                            "saved relation #{}: bound corner endpoints cannot be replaced by a feature edit",
+                            relation.id().0
+                        )));
+                    }
+                    continue;
+                }
                 Relation::Radius { circle, .. } => {
                     if !matches!((old.get(&circle),new.get(&circle)),
                         (Some(Curve::Circle {center:a,..}),Some(Curve::Circle {center:b,..})) if a==b)
@@ -245,8 +282,9 @@ impl ExactSketch {
             std::array::from_fn(|_| EqualityClasses::new(world + 1));
         let mut dimensions = Vec::new();
         let mut radii = BTreeSet::new();
-        let mut length_rows = Vec::new();
+        let mut nonlinear_rows = Vec::new();
         let mut length_pairs = BTreeSet::new();
+        let mut angle_pairs = BTreeSet::new();
         for &relation in &relations.items {
             let id = relation.id();
             let issue = |message: String| bad(format!("saved relation #{}: {message}", id.0));
@@ -306,7 +344,7 @@ impl ExactSketch {
                     };
                     let (i, a) = xy(*start)?;
                     let (j, b) = xy(*end)?;
-                    if !lengths::valid_mm(mm) || !lengths::matches([a, b], mm) {
+                    if !nonlinear::valid_mm(mm) || !nonlinear::matches([a, b], mm) {
                         return Err(issue(format!(
                             "line #{} requires true length {mm} mm; found {} mm",
                             line.0,
@@ -316,13 +354,44 @@ impl ExactSketch {
                     if !length_pairs.insert([i.min(j), i.max(j)]) {
                         return Err(issue("duplicate true length on the same endpoints".into()));
                     }
-                    if length_rows.len() >= lengths::MAX_LENGTHS {
-                        return Err(issue("too many true-length constraints".into()));
+                    if nonlinear_rows.len() >= nonlinear::MAX_NONLINEAR_ROWS {
+                        return Err(issue(
+                            "too many combined length and angle constraints".into(),
+                        ));
                     }
-                    length_rows.push(lengths::Equation {
+                    nonlinear_rows.push(nonlinear::Equation::Length {
                         line,
                         pair: [i, j],
                         mm,
+                    });
+                }
+                Constraint::Angle {
+                    first,
+                    second,
+                    vertex,
+                    signed_deg,
+                } => {
+                    let corner = angles::verified_corner(self, first, second, vertex)
+                        .map_err(|error| issue(error.to_string()))?;
+                    if !angle_pairs.insert(corner.lines()) {
+                        return Err(issue("duplicate angle on the same two sides".into()));
+                    }
+                    let [a, o, b] = corner.points();
+                    let [(i, a), (j, o), (k, b)] = [xy(a)?, xy(o)?, xy(b)?];
+                    if !angles::matches([a, o, b], signed_deg) {
+                        return Err(issue(format!(
+                            "corner requires signed angle {signed_deg}° on its original branch"
+                        )));
+                    }
+                    if nonlinear_rows.len() >= nonlinear::MAX_NONLINEAR_ROWS {
+                        return Err(issue(
+                            "too many combined length and angle constraints".into(),
+                        ));
+                    }
+                    nonlinear_rows.push(nonlinear::Equation::Angle {
+                        sides: corner.lines(),
+                        points: [i, j, k],
+                        signed_deg,
                     });
                 }
                 Constraint::Radius { circle, mm } => {
@@ -369,7 +438,7 @@ impl ExactSketch {
                 )));
             }
         }
-        if !length_rows.is_empty() {
+        if !nonlinear_rows.is_empty() {
             let fixed = rank.each_mut().map(|axis| axis.root(world));
             let groups: Vec<_> = (0..self.points.len())
                 .map(|i| {
@@ -380,7 +449,7 @@ impl ExactSketch {
                 })
                 .collect();
             let mut xy: Vec<_> = self.points.iter().map(|p| p.xy).collect();
-            lengths::run(&mut xy, &groups, &length_rows, lengths::Mode::Verify)
+            nonlinear::run(&mut xy, &groups, &nonlinear_rows, nonlinear::Mode::Verify)
                 .map_err(|error| bad(error.to_string()))?;
         }
         Ok(())

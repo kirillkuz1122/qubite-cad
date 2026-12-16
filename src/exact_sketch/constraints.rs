@@ -1,18 +1,19 @@
 //! Direct linear constraints for SketchV1. Equality classes carry the exact
 //! H/V identities. Signed, local-axis dimensions connect those classes by
 //! offsets. Each connected component has just one translation variable,
-//! removed by a fixed coordinate or a formula. No iterative rank estimate.
+//! removed by a fixed coordinate or a formula. Optional length and angle
+//! rows are solved only in the remaining free variables.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
     Anchor, Curve, CurveId, ExactSketch, JOIN_TOL_MM, MAX_COORD_MM, MAX_CURVES, MAX_HOLES,
-    MAX_POINTS, PointId, bad, valid_coord, valid_radius,
+    MAX_POINTS, PointId, StraightCorner, angles, bad, valid_coord, valid_radius,
 };
 use crate::error::CadError;
 
-pub(super) mod lengths;
+pub(super) mod nonlinear;
 
 /// Upper bound for one solve; additionally bounded nonlinear rows must be independent.
 pub const MAX_CONSTRAINTS: usize = 2048;
@@ -46,6 +47,13 @@ pub enum Constraint {
     Length {
         line: CurveId,
         mm: f64,
+    },
+    /// Signed degrees between the two rays in canonical side ID order.
+    Angle {
+        first: CurveId,
+        second: CurveId,
+        vertex: PointId,
+        signed_deg: f64,
     },
     Radius {
         circle: CurveId,
@@ -100,7 +108,7 @@ pub struct ConstraintState {
     lines: BTreeMap<CurveId, [PointId; 2]>,
     point_state: BTreeMap<PointId, PointState>,
     available_radii: BTreeSet<CurveId>,
-    mobility: lengths::Mobility,
+    mobility: nonlinear::Mobility,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,7 +135,7 @@ impl ConstraintState {
         };
         let i = axis.index();
         valid_span(b.xy[i] - a.xy[i])
-            && self.mobility.permits(lengths::terms(
+            && self.mobility.permits(nonlinear::terms(
                 i,
                 a.free_component[i],
                 b.free_component[i],
@@ -146,12 +154,49 @@ impl ConstraintState {
         };
         let [dx, dy] = std::array::from_fn(|i| b.xy[i] - a.xy[i]);
         let len = dx.hypot(dy);
-        lengths::valid_mm(len)
+        nonlinear::valid_mm(len)
             && self
                 .mobility
                 .permits([dx, dy].into_iter().enumerate().flat_map(|(i, d)| {
-                    lengths::terms(i, a.free_component[i], b.free_component[i], d / len)
+                    nonlinear::terms(i, a.free_component[i], b.free_component[i], d / len)
                 }))
+    }
+
+    /// An angle driver must vary locally, after the hard X/Y relations
+    /// and the current nonlinear constraints have both been considered.
+    pub fn can_dimension_angle(&self, corner: StraightCorner) -> bool {
+        let [first, second] = corner.lines();
+        let [a, o, b] = corner.points();
+        if ![(first, [a, o]), (second, [o, b])]
+            .into_iter()
+            .all(|(id, [a, b])| {
+                self.lines
+                    .get(&id)
+                    .is_some_and(|&pair| pair == [a, b] || pair == [b, a])
+            })
+        {
+            return false;
+        }
+        let [Some(a), Some(o), Some(b)] = corner.points().map(|p| self.point_state.get(&p)) else {
+            return false;
+        };
+        let points = [a, o, b];
+        let Some(angular) = angles::sample(points.map(|p| p.xy)) else {
+            return false;
+        };
+        let mut row = BTreeMap::<_, f64>::new();
+        for (p, grad) in points.into_iter().zip(angular.gradient) {
+            for (axis, derivative) in grad.into_iter().enumerate() {
+                if let Some(group) = p.free_component[axis] {
+                    *row.entry(nonlinear::Variable::new(axis, group))
+                        .or_default() += derivative * angular.short_ray_mm;
+                }
+            }
+        }
+        // Prevent shared group terms from appearing available merely
+        // because either group's individual contribution is nonzero.
+        self.mobility
+            .permits(row.iter().map(|(&g, &value)| (g, value)))
     }
 
     pub fn can_dimension_radius(&self, circle: CurveId) -> bool {
@@ -202,6 +247,24 @@ pub enum ConstraintError {
     SingularLength,
     #[error("could not solve the true length of line #{} in this configuration",line.0)]
     LengthDidNotConverge { line: CurveId },
+    #[error(
+        "corner angle on {sides:?} is too near a straight angle, unstable or on the opposite branch"
+    )]
+    AngleBranch { sides: [CurveId; 2] },
+    #[error("corner angle on {sides:?} is fixed at {actual_deg}°, not {signed_deg}°")]
+    FixedAngleConflict {
+        sides: [CurveId; 2],
+        actual_deg: f64,
+        signed_deg: f64,
+    },
+    #[error("corner angle on {sides:?} is already determined by other constraints")]
+    DependentAngle { sides: [CurveId; 2] },
+    #[error("length and angle constraints exceed the supported number or connected size")]
+    NonlinearLimit,
+    #[error("length and angle constraints are dependent or singular at this configuration")]
+    SingularAngle,
+    #[error("could not solve the corner angle on {sides:?} in this configuration")]
+    AngleDidNotConverge { sides: [CurveId; 2] },
     #[error("equations are consistent, but resulting profile is invalid: {0}")]
     InvalidProfile(#[source] CadError),
 }
@@ -363,7 +426,7 @@ fn solve_system(
             .fixed
             .push((point, point_index(point)?, mm));
     }
-    let mut length_rows = Vec::new();
+    let mut nonlinear_rows = Vec::new();
     for &constraint in constraints {
         match constraint {
             Constraint::Fixed { point, xy } => {
@@ -395,10 +458,25 @@ fn solve_system(
             }
             Constraint::Length { line, mm } => {
                 let [a, b] = line_points(&curves, line)?;
-                length_rows.push(lengths::Equation {
+                nonlinear_rows.push(nonlinear::Equation::Length {
                     line,
                     pair: [point_index(a)?, point_index(b)?],
                     mm,
+                });
+            }
+            Constraint::Angle {
+                first,
+                second,
+                vertex,
+                signed_deg,
+            } => {
+                let corner = angles::verified_corner(sketch, first, second, vertex)
+                    .map_err(|error| invalid(error.to_string()))?;
+                let [a, o, b] = corner.points();
+                nonlinear_rows.push(nonlinear::Equation::Angle {
+                    sides: corner.lines(),
+                    points: [point_index(a)?, point_index(o)?, point_index(b)?],
+                    signed_deg,
                 });
             }
             Constraint::Radius { circle, mm } => {
@@ -424,12 +502,29 @@ fn solve_system(
     for (index, point) in projected.points.iter_mut().enumerate() {
         point.xy = std::array::from_fn(|a| values[a].coordinates[index]);
     }
-    let mobility = if length_rows.is_empty() {
-        lengths::Mobility::default()
+    let mobility = if nonlinear_rows.is_empty() {
+        nonlinear::Mobility::default()
     } else {
         let mut xy: Vec<_> = projected.points.iter().map(|p| p.xy).collect();
         let groups: Vec<_> = (0..xy.len()).map(free_components).collect();
-        let result = lengths::run(&mut xy, &groups, &length_rows, lengths::Mode::Solve)?;
+        for &row in &nonlinear_rows {
+            if let nonlinear::Equation::Angle {
+                sides,
+                points,
+                signed_deg,
+            } = row
+                && !angles::stays_on_branch(
+                    points.map(|i| sketch.points[i].xy),
+                    points.map(|i| xy[i]),
+                    signed_deg,
+                )
+            {
+                // Impose the new hard X/Y rows only if their seed still
+                // lies on the same regular branch of each saved corner.
+                return Err(ConstraintError::AngleBranch { sides });
+            }
+        }
+        let result = nonlinear::run(&mut xy, &groups, &nonlinear_rows, nonlinear::Mode::Solve)?;
         for (p, xy) in projected.points.iter_mut().zip(xy) {
             p.xy = xy;
         }
@@ -444,7 +539,7 @@ fn solve_system(
                     .map(|i| projected.points[i].xy[axis.index()]);
                 if !span_matches(a, b, delta_mm) {
                     return Err(invalid(
-                        "true-length solution could not retain an exact projected dimension",
+                        "nonlinear solution could not retain an exact projected dimension",
                     ));
                 }
             }
