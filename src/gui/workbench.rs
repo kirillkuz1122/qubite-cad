@@ -314,6 +314,7 @@ pub(super) fn sketch_tool_icon(tool: SketchTool) -> Icon {
         SketchTool::Rect => Icon::Square,
         SketchTool::Circle => Icon::Circle,
         SketchTool::Arc => Icon::Route,
+        SketchTool::Slot => Icon::Slot,
     }
 }
 
@@ -409,6 +410,17 @@ impl QcApp {
                                 {
                                     session.choose_tool(SketchTool::Dimension);
                                 }
+                                if self.sketch.as_ref().is_some_and(SketchSession::has_slot)
+                                    && ribbon_button(
+                                        ui, Icon::Slot, "Параметры паза",
+                                        "Ширина, расстояние между центрами и положение левого центра.",
+                                        self.sketch().is_some_and(|e| e.tool == SketchTool::Slot),
+                                        true, c,
+                                    ).clicked()
+                                    && let Some(session) = &mut self.sketch
+                                {
+                                    session.choose_tool(SketchTool::Slot);
+                                }
                                 let has_lines = has_lines
                                     && !self.sketch().is_some_and(SketchEditor::has_canvas_edits);
                                 if has_lines
@@ -483,9 +495,14 @@ impl QcApp {
                                     SketchTool::Rect,
                                     SketchTool::Circle,
                                     SketchTool::Arc,
+                                    SketchTool::Slot,
                                     SketchTool::Dimension,
                                 ] {
-                                    let hint = format!("{} {}", tool.label(), tool.shortcut());
+                                    let hint = if tool == SketchTool::Slot {
+                                        "Горизонтальный паз внутри замкнутого контура из отрезков".to_string()
+                                    } else {
+                                        format!("{} {}", tool.label(), tool.shortcut())
+                                    };
                                     if ribbon_button(
                                         ui,
                                         sketch_tool_icon(tool),

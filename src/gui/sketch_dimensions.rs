@@ -5,6 +5,7 @@
 use super::*;
 use crate::exact_sketch::{
     Curve, CurveId, ExactSketch, MAX_ANGLE_DEGREES, MIN_ANGLE_DEGREES, PointId, StraightCorner,
+    StraightSlot,
     constraints::{Axis, AxisLock, ConstraintState},
     relations::{Relation, RelationEdit, RelationId},
 };
@@ -130,6 +131,41 @@ impl DimensionDraft {
         }
         sketch.relations = self.sketch.relations.clone();
         sketch.validate_relations().map_err(|err| err.to_string())
+    }
+
+    fn entity_at(&self, id: CurveId) -> SketchEntity {
+        match self.curves[&id] {
+            Curve::Line { start, end, .. } => SketchEntity::Line {
+                p0: self.points[&start],
+                p1: self.points[&end],
+            },
+            Curve::Arc {
+                start,
+                through,
+                end,
+                ..
+            } => SketchEntity::Arc {
+                start: self.points[&start],
+                through: self.points[&through],
+                end: self.points[&end],
+            },
+            Curve::Circle { center, radius, .. } => SketchEntity::Circle {
+                center: self.points[&center],
+                radius,
+            },
+        }
+    }
+
+    pub(super) fn check_slot_projection(&self, entities: &[SketchEntity]) -> Result<(), String> {
+        let matches = self.ids.len() == entities.len()
+            && self.ids.iter().zip(entities).all(|(&id, entity)| {
+                std::mem::discriminant(&self.entity_at(id)) == std::mem::discriminant(entity)
+            })
+            && self.project(self, entities) == entities;
+        if !matches {
+            return Err("Геометрия изменилась вне параметров паза. Отмените изменение.".into());
+        }
+        Ok(())
     }
 
     fn project(&self, previous: &Self, entities: &[SketchEntity]) -> Vec<SketchEntity> {
@@ -564,7 +600,9 @@ impl SketchEditor {
 
 impl SketchSession {
     pub(super) fn try_delete_entity(&mut self, index: usize) {
-        if self.editor.protected_entity(index) {
+        if self.has_slot() {
+            self.message = Some("Паз и его контур нельзя удалять по частям. Отмените создание паза или измените его параметры.".into());
+        } else if self.editor.protected_entity(index) {
             self.message = Some("Сначала снимите связи в инструменте «Размер» (D).".into());
         } else if self.editor.delete_entity(index) {
             self.message = None;
@@ -582,6 +620,108 @@ impl SketchSession {
                 Err(error) => self.message = Some(error),
             }
         }
+    }
+
+    pub(super) fn current_slot(&self) -> Option<(RelationId, StraightSlot)> {
+        self.editor
+            .dimensions
+            .as_ref()
+            .and_then(|draft| draft.sketch.straight_slot())
+            .or_else(|| {
+                self.saved_edit
+                    .as_ref()
+                    .and_then(|edit| edit.base.straight_slot())
+            })
+    }
+
+    pub(in crate::gui) fn has_slot(&self) -> bool {
+        self.current_slot().is_some()
+    }
+
+    pub(super) fn solve_slot(&mut self, commands: &[RelationEdit]) -> Result<(), String> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let saved = self.saved_edit.is_some();
+        let initial = self.editor.dimensions.clone();
+        let base = if saved || self.has_slot() {
+            initial
+                .as_ref()
+                .ok_or("Откройте точный профиль паза заново.")?
+                .sketch
+                .clone()
+        } else {
+            let Profile::SketchV1 { sketch } =
+                self.editor.build_exact_profile_on(self.plane)?.profile
+            else {
+                unreachable!("exact sketch")
+            };
+            *sketch
+        };
+        let current = DimensionDraft::new(
+            base,
+            initial
+                .as_ref()
+                .map_or_else(Vec::new, |draft| draft.edits.clone()),
+            self.saved_edit.as_ref(),
+            initial
+                .as_ref()
+                .map_or_else(BTreeMap::new, |draft| draft.offsets.clone()),
+        )?;
+        if current.ids.len() != self.editor.entities.len() {
+            return Err("Контур изменился. Откройте инструмент «Прямой паз» заново.".into());
+        }
+        let sketch = current
+            .sketch
+            .solve_relation_edits_with_radii(commands, &self.formula_locks(), &self.formula_radii())
+            .map_err(|err| {
+                let detail = err.to_string();
+                if detail.contains("touch or cross") || detail.contains("must be strictly inside") {
+                    "Паз должен целиком лежать внутри контура, не касаясь края.".to_string()
+                } else if detail.contains("slot extent is outside") {
+                    "Паз выходит за допустимый диапазон координат эскиза.".to_string()
+                } else {
+                    format!("Не удалось изменить паз: {detail}")
+                }
+            })?;
+        let mut edits = current.edits.clone();
+        if saved {
+            edits.extend(commands.iter().copied().map(SketchEditIntent::Relation));
+            if edits.len() > crate::exact_sketch::constraints::MAX_CONSTRAINTS {
+                return Err("Примените текущую правку, затем откройте эскиз снова.".into());
+            }
+        }
+        let next = DimensionDraft::new(
+            sketch,
+            edits,
+            self.saved_edit.as_ref(),
+            current.offsets.clone(),
+        )?;
+        // Existing curve IDs stay in their previous order; newly generated
+        // slot members append in canonical contour order. Never re-intern
+        // six generated anchors through the loose pointer-drawing graph.
+        let count = current.ids.len();
+        let old_entities = &self.editor.entities;
+        let mut entities = if next.ids.len() == count {
+            next.project(&current, old_entities)
+        } else {
+            if !next.ids.starts_with(&current.ids) {
+                return Err("Не удалось сохранить идентификаторы контура.".into());
+            }
+            old_entities.clone()
+        };
+        for &id in &next.ids[count..] {
+            entities.push(next.entity_at(id));
+        }
+        next.check_slot_projection(&entities)?;
+        self.editor.push_history();
+        self.editor.entities = entities;
+        self.editor.selected = None;
+        self.editor.dimensions = Some(Shared::new(next));
+        self.editor.update_anchor();
+        self.dimensions = DimensionTool::default();
+        self.message = None;
+        Ok(())
     }
 
     fn model(&self) -> Option<&DimensionDraft> {
@@ -604,12 +744,13 @@ impl SketchSession {
 
     pub(super) fn locked_curves(&self) -> impl Fn(usize) -> bool + '_ {
         let model = self.visible_model();
+        let slot = model.and_then(|draft| draft.sketch.straight_slot().map(|(_, slot)| slot));
         move |index: usize| {
             model.is_some_and(|draft| {
-                draft
-                    .ids
-                    .get(index)
-                    .is_some_and(|id| draft.state.locked_curves.contains(id))
+                draft.ids.get(index).is_some_and(|id| {
+                    !slot.is_some_and(|owner| owner.owns_curve(*id))
+                        && draft.state.locked_curves.contains(id)
+                })
             })
         }
     }
@@ -677,12 +818,23 @@ impl SketchSession {
 
     pub(in crate::gui) fn choose_tool(&mut self, tool: SketchTool) {
         self.vertex_drag.cancel();
+        if tool == SketchTool::Slot {
+            if self.editor.tool != SketchTool::Slot {
+                self.enter_slot_tool();
+            }
+            return;
+        }
+        if self.has_slot() && !matches!(tool, SketchTool::Select | SketchTool::Dimension) {
+            self.message = Some("В этом эскизе уже есть паз. Его размеры меняются в «Прямом пазе», внешний контур — через D.".into());
+            return;
+        }
         if tool == SketchTool::Dimension
             && let Err(message) = self.prepare_dimensions()
         {
             self.message = Some(message);
             return;
         }
+        self.slot = SlotTool::default();
         if tool != SketchTool::Dimension {
             self.dimensions = DimensionTool::default();
         } else {
@@ -695,13 +847,16 @@ impl SketchSession {
 
     pub(super) fn dimension_inspector_active(&self) -> bool {
         self.editor.tool == SketchTool::Dimension
-            || (self.saved_edit.is_some() && self.editor.has_canvas_edits())
+            || (self.editor.tool != SketchTool::Slot
+                && self.saved_edit.is_some()
+                && self.editor.has_canvas_edits())
     }
 
     pub(in crate::gui) fn check_dimension_input(&self) -> Result<(), String> {
         if self.vertex_drag.captured() {
             return Err("Завершите перенос вершины или нажмите Esc.".into());
         }
+        self.check_slot_input()?;
         if matches!(
             self.dimensions.phase,
             Phase::FirstPoint(_) | Phase::AngleSecond(_) | Phase::Place(_) | Phase::Input(_)
@@ -723,6 +878,9 @@ impl SketchSession {
         {
             return;
         }
+        if !redo && self.undo_slot_click() {
+            return;
+        }
         let active = self.editor.tool == SketchTool::Dimension;
         let changed = if redo {
             self.editor.redo()
@@ -734,6 +892,8 @@ impl SketchSession {
             self.message = None;
             if active && self.prepare_dimensions().is_err() {
                 self.choose_tool(SketchTool::Select);
+            } else if self.editor.tool == SketchTool::Slot {
+                self.enter_slot_tool();
             }
         }
     }
@@ -741,6 +901,7 @@ impl SketchSession {
     pub(super) fn vertex_drag_over_label(&self, rect: egui::Rect, pos: egui::Pos2) -> bool {
         matches!(self.dimensions.phase, Phase::Input(_))
             || (matches!(self.dimensions.phase, Phase::Pick) && self.label_at(rect, pos).is_some())
+            || self.slot_label_hit(rect, pos)
     }
 
     pub(super) fn vertex_drag_base(&self) -> Result<Shared<DimensionDraft>, String> {
@@ -847,7 +1008,9 @@ impl SketchSession {
             next.offsets.remove(&id);
         }
         let entities = next.project(current, &self.editor.entities);
-        if self.saved_edit.is_none() {
+        if next.sketch.straight_slot().is_some() {
+            next.check_slot_projection(&entities)?;
+        } else if self.saved_edit.is_none() {
             // Validate the actual document path, not just the solver's draft.
             let mut projected = profile::exact_sketch_from_entities(&entities, self.plane.plane())?;
             next.attach(&mut projected)?;

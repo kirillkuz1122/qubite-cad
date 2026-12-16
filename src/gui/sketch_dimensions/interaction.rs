@@ -250,6 +250,13 @@ impl SketchSession {
         let tolerance = 1.0 / f64::from(self.px_per_mm);
         let point = model.near_point(world, 7.0 * tolerance);
         let curve = model.near_curve(world, SNAP_TOLERANCE_PX * tolerance);
+        if model.sketch.straight_slot().is_some_and(|(_, slot)| {
+            point.is_some_and(|id| slot.owns_point(id))
+                || curve.is_some_and(|id| slot.owns_curve(id))
+        }) {
+            self.redirect_owned_slot();
+            return true;
+        }
         match self.dimensions.phase {
             Phase::Fix => {
                 if let Some(point) = point {

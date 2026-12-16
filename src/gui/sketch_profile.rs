@@ -72,6 +72,19 @@ impl SketchEditor {
         if !self.pending.is_empty() {
             return Err("Завершите текущий элемент или нажмите Esc перед построением".into());
         }
+        if let Some(draft) = &self.dimensions
+            && draft.sketch.straight_slot().is_some()
+        {
+            draft.check_slot_projection(&self.entities)?;
+            let mut sketch = draft.sketch.clone();
+            sketch.plane = Some(plane.plane());
+            sketch.resolve().map_err(|err| err.to_string())?;
+            return Ok(ProfileResult {
+                profile: Profile::SketchV1 {
+                    sketch: Box::new(sketch),
+                },
+            });
+        }
         let mut sketch = exact_sketch_from_entities(&self.entities, plane.plane())?;
         if let Some(draft) = &self.dimensions {
             draft.attach(&mut sketch)?;

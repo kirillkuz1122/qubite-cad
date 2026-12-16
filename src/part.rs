@@ -2431,8 +2431,29 @@ fn resolve_exact_sketch_in_place(
             .filter_map(|c| c["through"].as_u64())
             .collect()
     };
+    let slot_anchors: std::collections::BTreeSet<_> = obj
+        .get("relations")
+        .and_then(|r| r.get("items"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| r["type"] == "straight_slot")
+        .flat_map(|r| r["slot"]["points"].as_array().into_iter().flatten())
+        .filter_map(Value::as_u64)
+        .collect();
     if let Some(points) = obj.get_mut("points").and_then(Value::as_array_mut) {
         for (i, point) in points.iter_mut().enumerate() {
+            if point["id"]
+                .as_u64()
+                .is_some_and(|id| slot_anchors.contains(&id))
+                && point["xy"]
+                    .as_array()
+                    .is_some_and(|xy| xy.iter().any(Value::is_string))
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "{base}.points[{i}]: formula coordinates cannot own generated slot anchors"
+                )));
+            }
             if point["id"]
                 .as_u64()
                 .is_some_and(|id| driven_through.contains(&id))

@@ -39,6 +39,7 @@ pub(super) enum Icon {
     Circle,
     Check,
     Scissors,
+    Slot,
 }
 
 impl Icon {
@@ -56,6 +57,22 @@ impl Icon {
     }
 
     pub(super) fn paint(self, ui: &egui::Ui, pos: egui::Pos2, size: f32, tint: egui::Color32) {
+        if self == Self::Slot {
+            let p = ui.painter();
+            let body = egui::Rect::from_center_size(pos, egui::vec2(size * 0.91, size * 0.49));
+            let stroke = egui::Stroke::new((size * 0.075).max(1.0), tint);
+            p.rect_stroke(body, size * 0.245, stroke, egui::StrokeKind::Inside);
+            for x in [-0.20, 0.0, 0.20] {
+                p.line_segment(
+                    [
+                        pos + egui::vec2(size * (x - 0.035), 0.0),
+                        pos + egui::vec2(size * (x + 0.035), 0.0),
+                    ],
+                    stroke,
+                );
+            }
+            return;
+        }
         let handle = texture(ui.ctx());
         let rect = egui::Rect::from_center_size(pos, egui::Vec2::splat(size));
         ui.painter()

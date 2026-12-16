@@ -1313,3 +1313,6 @@ mod relation_authoring;
 
 #[path = "sketch_dimensions/test.rs"]
 mod dimensions;
+
+#[path = "sketch_slot_test.rs"]
+mod straight_slot;

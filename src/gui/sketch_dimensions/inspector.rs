@@ -56,6 +56,12 @@ impl SketchSession {
         if model.ids.len() != self.editor.entities.len() || !self.editor.pending.is_empty() {
             return None;
         }
+        if model.sketch.straight_slot().is_some() {
+            return Some(match model.state.degrees_of_freedom {
+                0 => "Внешний контур определён".to_string(),
+                n => format!("Внешний контур · степеней свободы: {n}"),
+            });
+        }
         Some(match model.state.degrees_of_freedom {
             0 => "Эскиз полностью определён".to_string(),
             n => format!("Степеней свободы: {n}"),

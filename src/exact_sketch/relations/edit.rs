@@ -2,7 +2,7 @@
 //! and ordinary history/parameter evaluation never invoke these operations.
 
 use super::*;
-use crate::exact_sketch::constraints::AxisLock;
+use crate::exact_sketch::{SlotDimension, constraints::AxisLock};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RelationEdit {
@@ -44,6 +44,21 @@ pub enum RelationEdit {
         arc: CurveId,
         mm: f64,
     },
+    /// Insert one isolated horizontal cutout in an existing straight profile.
+    AddStraightSlot {
+        left_center: [f64; 2],
+        width_mm: f64,
+        spacing_mm: f64,
+    },
+    SetSlotDimension {
+        id: RelationId,
+        dimension: SlotDimension,
+        mm: f64,
+    },
+    SetSlotCenter {
+        id: RelationId,
+        left_center: [f64; 2],
+    },
     /// Preserve the original target, axis, branch, sign and relation ID.
     SetDimension {
         id: RelationId,
@@ -63,7 +78,9 @@ impl RelationEdit {
     pub(crate) fn apply(self, sketch: &mut ExactSketch) -> Result<RelationId, CadError> {
         if let Self::Remove(target)
         | Self::SetDimension { id: target, .. }
-        | Self::SetAngle { id: target, .. } = self
+        | Self::SetAngle { id: target, .. }
+        | Self::SetSlotDimension { id: target, .. }
+        | Self::SetSlotCenter { id: target, .. } = self
         {
             let set = sketch
                 .relations
@@ -93,6 +110,29 @@ impl RelationEdit {
                     return Err(bad(format!("relation #{} is not an angle", target.0)));
                 };
                 *signed_deg = angle_magnitude(deg)?.copysign(*signed_deg);
+            } else if let Self::SetSlotDimension { dimension, mm, .. } = self {
+                let Relation::StraightSlot { slot, .. } = &mut set.items[index] else {
+                    return Err(bad(format!(
+                        "relation #{} is not a straight slot",
+                        target.0
+                    )));
+                };
+                match dimension {
+                    SlotDimension::Width => slot.width_mm = mm,
+                    SlotDimension::CenterSpacing => slot.spacing_mm = mm,
+                }
+                slot.positions()?;
+            } else if let Self::SetSlotCenter { left_center, .. } = self {
+                let Relation::StraightSlot { slot, .. } = &mut set.items[index] else {
+                    return Err(bad(format!(
+                        "relation #{} is not a straight slot",
+                        target.0
+                    )));
+                };
+                slot.left_center = left_center;
+                slot.positions()?;
+            } else if matches!(set.items[index], Relation::StraightSlot { .. }) {
+                return Err(bad("a generated slot cannot be detached from its cutout"));
             } else {
                 set.items.remove(index);
             }
@@ -186,7 +226,19 @@ impl RelationEdit {
                 }
                 Relation::ArcRadius { id, arc, mm, side }
             }
-            Self::Remove(_) | Self::SetDimension { .. } | Self::SetAngle { .. } => unreachable!(),
+            Self::AddStraightSlot {
+                left_center,
+                width_mm,
+                spacing_mm,
+            } => Relation::StraightSlot {
+                id,
+                slot: StraightSlot::new(sketch, left_center, width_mm, spacing_mm)?,
+            },
+            Self::Remove(_)
+            | Self::SetDimension { .. }
+            | Self::SetAngle { .. }
+            | Self::SetSlotDimension { .. }
+            | Self::SetSlotCenter { .. } => unreachable!(),
         };
         let set = sketch.relations.get_or_insert_with(|| RelationSet {
             version: VERSION,
@@ -360,7 +412,10 @@ impl ExactSketch {
                     }
                     true
                 }
-                RelationEdit::SetAngle { .. } => true,
+                RelationEdit::SetAngle { .. }
+                | RelationEdit::AddStraightSlot { .. }
+                | RelationEdit::SetSlotDimension { .. }
+                | RelationEdit::SetSlotCenter { .. } => true,
                 // Let the existing hard chart and rank checks report why a
                 // new radius is unavailable (free chord, shared through, etc.).
                 RelationEdit::AddArcRadius { .. } => true,

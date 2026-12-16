@@ -6,6 +6,9 @@ use super::*;
 #[path = "sketch_dimensions.rs"]
 mod dimensions;
 use dimensions::{DimensionDraft, DimensionTool};
+#[path = "sketch_slot.rs"]
+mod slot;
+use slot::SlotTool;
 #[path = "sketch_vertex_drag.rs"]
 mod vertex_drag;
 use std::sync::Arc as Shared;
@@ -37,6 +40,8 @@ pub enum SketchTool {
     Circle,
     /// Дуга по трём точкам: начало, промежуточная, конец.
     Arc,
+    /// Горизонтальный паз по центрам двух полуокружностей.
+    Slot,
 }
 
 impl SketchTool {
@@ -49,6 +54,7 @@ impl SketchTool {
             Self::Rect => "Прямоугольник",
             Self::Circle => "Окружность",
             Self::Arc => "Дуга",
+            Self::Slot => "Прямой паз",
         }
     }
 
@@ -61,6 +67,7 @@ impl SketchTool {
             Self::Rect => "R",
             Self::Circle => "C",
             Self::Arc => "A",
+            Self::Slot => "",
         }
     }
 }
@@ -79,6 +86,7 @@ impl SketchTool {
             (Self::Arc, 0) => "1/3 · Начало дуги",
             (Self::Arc, 1) => "2/3 · Точка на дуге",
             (Self::Arc, _) => "3/3 · Конец дуги",
+            (Self::Slot, _) => "Паз по центрам",
         }
     }
 }
@@ -356,6 +364,7 @@ impl SketchEditor {
         }
         match self.tool {
             SketchTool::Dimension => Err("Укажите размер на холсте эскиза.".into()),
+            SketchTool::Slot => Err("Используйте инструмент «Прямой паз».".into()),
             SketchTool::Select => {
                 self.pending.clear();
                 Ok(())
@@ -999,6 +1008,7 @@ pub(crate) struct SketchSession {
     pub(super) saved_edit: Option<SavedSketchEdit>,
     precision: PrecisionInput,
     dimensions: DimensionTool,
+    slot: SlotTool,
     vertex_drag: VertexDrag,
     snapping: bool,
     /// Смещение начала координат от центра холста в пикселях.
@@ -1023,6 +1033,7 @@ impl SketchSession {
             saved_edit: None,
             precision: PrecisionInput::default(),
             dimensions: DimensionTool::default(),
+            slot: SlotTool::default(),
             vertex_drag: VertexDrag::default(),
             snapping: true,
             pan: egui::Vec2::ZERO,
@@ -1333,6 +1344,7 @@ impl QcApp {
                 return;
             }
             session.dimensions = DimensionTool::default();
+            session.slot = SlotTool::default();
             session.editor.set_tool(SketchTool::Select);
             edit.toggle_alignment(persistent);
             session.editor.entities = edit.projected_entities();
@@ -1344,9 +1356,14 @@ impl QcApp {
         let c = self.studio.colors();
         let mut action = PanelAction::None;
         let has_body = self.solid().is_some();
+        let keys_active =
+            self.dialog == Dialog::None && !self.palette_open && self.pending_unsaved.is_none();
         let Some(session) = self.sketch.as_mut() else {
             return action;
         };
+        if session.editor.tool == SketchTool::Slot {
+            return session.slot_inspector(ui, c, keys_active);
+        }
         if session.dimension_inspector_active() {
             return session.dimension_inspector(ui, c);
         }
@@ -1491,6 +1508,7 @@ impl QcApp {
         let drag_input = session.vertex_drag_input(ui, rect, &response, keys_active);
         let tool_keys = keys_active
             && drag_input != VertexDragInput::Owned
+            && !session.slot_keys(ui.ctx())
             && !session.dimension_keys(ui.ctx(), rect)
             && !ui.ctx().egui_wants_keyboard_input();
         if tool_keys && session.saved_edit.is_some() {
@@ -1547,7 +1565,7 @@ impl QcApp {
                     egui::Key::P
                         if !matches!(
                             session.editor.tool,
-                            SketchTool::Select | SketchTool::Dimension
+                            SketchTool::Select | SketchTool::Dimension | SketchTool::Slot
                         ) =>
                     {
                         session.precision.open = true;
@@ -1606,7 +1624,9 @@ impl QcApp {
             && let Some(pos) = response.interact_pointer_pos()
         {
             let world = session.to_world(rect, pos);
-            if session.dimension_click(
+            if session.slot_canvas_click(rect, pos, world, bypass_snap) {
+                // The slot owns its placement clicks and dimension callouts.
+            } else if session.dimension_click(
                 rect,
                 pos,
                 response.double_clicked() || response.triple_clicked(),
@@ -1665,6 +1685,7 @@ impl QcApp {
         draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, c);
         if let Some(edit) = &session.saved_edit
             && !session.vertex_drag.moving()
+            && session.editor.tool != SketchTool::Slot
             && !session.dimension_inspector_active()
         {
             if edit.alignment_open() {
@@ -1696,6 +1717,7 @@ impl QcApp {
         } else {
             session.draw_dimensions(&painter, rect, hover_pos, c);
         }
+        session.draw_slot(&painter, rect, cursor_world, hover_snap, c);
         draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap, c);
         session.dimension_field(ui, rect, keys_active, c);
 
@@ -2001,7 +2023,7 @@ fn draw_sketch_entities(
                 }
                 _ => {}
             },
-            SketchTool::Select | SketchTool::Dimension => {}
+            SketchTool::Select | SketchTool::Dimension | SketchTool::Slot => {}
         }
     }
 
@@ -2067,7 +2089,12 @@ fn draw_sketch_overlay(
     let mut status = format!(
         "ЭСКИЗ  ·  {}  ·  {}  ·  шаг вида {step} мм",
         session.displayed_plane(),
-        if session.saved_edit.is_some() && session.editor.tool != SketchTool::Dimension {
+        if session.saved_edit.is_some()
+            && !matches!(
+                session.editor.tool,
+                SketchTool::Dimension | SketchTool::Slot
+            )
+        {
             "ПРАВКА"
         } else {
             session.editor.tool.label()
@@ -2085,7 +2112,9 @@ fn draw_sketch_overlay(
         .saved_edit
         .as_ref()
         .is_some_and(SavedSketchEdit::persist_relation_open);
-    let mut detail = if let Some(hint) = session.dimension_hint() {
+    let mut detail = if session.editor.tool == SketchTool::Slot {
+        session.slot_hint().to_string()
+    } else if let Some(hint) = session.dimension_hint() {
         hint
     } else if persistent {
         "ЛКМ выбирает отрезок · Черновик связи H/V".into()
@@ -2129,7 +2158,9 @@ fn draw_sketch_overlay(
             c.error,
         );
     }
-    let hints = if session.dimension_inspector_active() {
+    let hints = if session.editor.tool == SketchTool::Slot {
+        "ЛКМ выбрать  ·  Enter подтвердить число  ·  Esc к выбору"
+    } else if session.dimension_inspector_active() {
         "ЛКМ выбрать  ·  двойной щелчок по размеру: изменить  ·  Esc назад"
     } else if session
         .saved_edit

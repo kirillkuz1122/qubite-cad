@@ -214,6 +214,7 @@ impl SketchSession {
     pub(in crate::gui) fn sketch_tree_status(&self, ui: &mut egui::Ui, c: StudioColors) {
         if let Some(model) = self.visible_model()
             && model.state.degrees_of_freedom == 0
+            && model.sketch.straight_slot().is_none()
             && self.constraint_caption().is_some()
         {
             let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
@@ -505,7 +506,11 @@ impl SketchSession {
         let Some(model) = self.visible_model() else {
             return;
         };
+        let slot = model.sketch.straight_slot().map(|(_, slot)| slot);
         for &id in &model.state.locked_curves {
+            if slot.is_some_and(|owner| owner.owns_curve(id)) {
+                continue;
+            }
             if let Curve::Line { start, end, .. } = model.curves[&id] {
                 let a = self.to_screen(rect, model.points[&start]);
                 let b = self.to_screen(rect, model.points[&end]);
