@@ -60,6 +60,7 @@ impl DimensionDraft {
 
     pub(super) fn positioning(&self, reference: Reference, world: [f64; 2]) -> Target {
         let (a, b) = match reference {
+            Reference::Length(id) => return Target::Length(id),
             Reference::Curve(id) => match self.curves[&id] {
                 Curve::Line { start, end, .. } => (start, end),
                 Curve::Circle { .. } => return Target::Diameter(id),
@@ -81,6 +82,7 @@ impl DimensionDraft {
         match reference {
             Reference::Curve(id) => Target::Span(id, axis),
             Reference::Pair(..) => Target::Points(a, b, axis),
+            Reference::Length(_) => unreachable!("aligned length is independent of placement"),
         }
     }
 }
@@ -100,6 +102,8 @@ impl SketchSession {
             self.dimensions.phase = Phase::Pick;
             self.message = Some(if formula_radius {
                 "Радиус задан формулой. Измените связанный параметр.".into()
+            } else if matches!(target, Target::Length(_)) {
+                "Длина уже определена связями или недоступна в текущей конфигурации.".into()
             } else {
                 "Этот размер уже следует из связей. Измените существующий размер или снимите фиксацию.".into()
             });

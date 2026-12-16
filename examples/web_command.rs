@@ -632,6 +632,89 @@ mod tests {
     }
 
     #[test]
+    fn true_length_round_trips_through_worker_without_authoring() {
+        // A 3–4–5 triangle, not a rectangle or an axis projection.
+        // Numeric height keeps this profile inside the worker's documented
+        // browser-open scope (named parameters require an editable rectangle).
+        let part = json!({
+            "schema_version": 2, "name": "Triangular spacer", "units": "mm",
+            "next_feature_id": 16,
+            "features": [{
+                "id": 15, "type": "extrude", "height": 2.0,
+                "profile": {"type": "sketch_v1", "sketch": {
+                    "points": [
+                        {"id": 11, "xy": [0.0, 0.0]},
+                        {"id": 29, "xy": [3.0, 0.0]},
+                        {"id": 37, "xy": [3.0, 4.0]}
+                    ],
+                    "outer": {"id": 4, "curves": [
+                        {"type": "line", "id": 41, "start": 11, "end": 29},
+                        {"type": "line", "id": 47, "start": 29, "end": 37},
+                        {"type": "line", "id": 53, "start": 37, "end": 11}
+                    ]},
+                    "relations": {"version": 1, "next_relation_id": 2, "items": [
+                        {"type": "length", "id": 1, "line": 53, "mm": 5.0}
+                    ]}
+                }}
+            }]
+        });
+        let open = |text: &str| {
+            handle(Request {
+                version: 1,
+                action: Action::Open,
+                document: Some(text.into()),
+                feature_id: None,
+            })
+        };
+        let reply = open(&part.to_string()).unwrap();
+        assert_eq!(reply["history"][0]["id"], 15);
+        assert!(reply["history"][0]["rectangle"].is_null());
+        assert_eq!(reply["history"][0]["edit_blocked"], RELATION_EDIT_BLOCK);
+        assert!(!reply["mesh"]["indices"].as_array().unwrap().is_empty());
+
+        let saved = reply["document"].as_str().unwrap();
+        let canonical: Value = serde_json::from_str(saved).unwrap();
+        let feature = canonical.pointer(MAIN_FEATURE).unwrap();
+        assert_eq!(feature["profile"], part["features"][0]["profile"]);
+        assert_eq!(open(saved).unwrap(), reply);
+
+        // An otherwise valid rectangle cannot replace the constrained feature.
+        let replacement = Request {
+            version: 1,
+            action: Action::Extrude {
+                profile: ProfileInput::Polygon {
+                    points: [[-4., -3.], [4., -3.], [4., 3.], [-4., 3.]],
+                },
+                height: 2.0,
+            },
+            document: Some(saved.into()),
+            feature_id: Some(15),
+        };
+        assert_eq!(handle(replacement).unwrap_err(), RELATION_EDIT_BLOCK);
+
+        let authoring = Request {
+            version: 1,
+            action: Action::Extrude {
+                profile: ProfileInput::SketchV1 {
+                    sketch: Box::new(
+                        serde_json::from_value(feature["profile"]["sketch"].clone()).unwrap(),
+                    ),
+                },
+                height: 2.0,
+            },
+            document: None,
+            feature_id: None,
+        };
+        assert_eq!(handle(authoring).unwrap_err(), RELATION_EDIT_BLOCK);
+
+        // Do not repair stale geometry or drop the length before returning mesh.
+        let mut stale = canonical;
+        stale.pointer_mut(MAIN_FEATURE).unwrap()["profile"]["sketch"]["relations"]["items"][0]["mm"] =
+            json!(5.00001);
+        assert!(open(&stale.to_string()).is_err());
+    }
+
+    #[test]
     fn invalid_or_unknown_saved_relations_do_not_open_in_web_worker() {
         let mut original: Value = serde_json::from_str(SAVED).unwrap();
         original["components"][0]["body"]["part"]["parameters"]["drift"] = json!(1.);

@@ -12,7 +12,9 @@ use super::{
 };
 use crate::error::CadError;
 
-/// Upper bound for a single solve; redundant equations are allowed.
+pub(super) mod lengths;
+
+/// Upper bound for one solve; additionally bounded nonlinear rows must be independent.
 pub const MAX_CONSTRAINTS: usize = 2048;
 
 /// Coordinates and distances are in sketch-local mm.
@@ -39,6 +41,11 @@ pub enum Constraint {
         end: PointId,
         axis: Axis,
         delta_mm: f64,
+    },
+    /// Euclidean length along a straight segment, in mm.
+    Length {
+        line: CurveId,
+        mm: f64,
     },
     Radius {
         circle: CurveId,
@@ -93,13 +100,15 @@ pub struct ConstraintState {
     lines: BTreeMap<CurveId, [PointId; 2]>,
     point_state: BTreeMap<PointId, PointState>,
     available_radii: BTreeSet<CurveId>,
+    mobility: lengths::Mobility,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct PointState {
     xy: [f64; 2],
     // None is the single absolute world frame. Otherwise all coordinates
-    // with a given component ID share one unrestricted translation.
+    // with a given component ID share one translation variable, before
+    // checking the nonlinear row space.
     free_component: [Option<usize>; 2],
 }
 
@@ -117,7 +126,32 @@ impl ConstraintState {
             return false;
         };
         let i = axis.index();
-        a.free_component[i] != b.free_component[i] && valid_span(b.xy[i] - a.xy[i])
+        valid_span(b.xy[i] - a.xy[i])
+            && self.mobility.permits(lengths::terms(
+                i,
+                a.free_component[i],
+                b.free_component[i],
+                1.0,
+            ))
+    }
+
+    /// Whether a line's true length responds to an independent motion at
+    /// the current nonsingular configuration.
+    pub fn can_dimension_length(&self, line: CurveId) -> bool {
+        let Some(&[a, b]) = self.lines.get(&line) else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (self.point_state.get(&a), self.point_state.get(&b)) else {
+            return false;
+        };
+        let [dx, dy] = std::array::from_fn(|i| b.xy[i] - a.xy[i]);
+        let len = dx.hypot(dy);
+        lengths::valid_mm(len)
+            && self
+                .mobility
+                .permits([dx, dy].into_iter().enumerate().flat_map(|(i, d)| {
+                    lengths::terms(i, a.free_component[i], b.free_component[i], d / len)
+                }))
     }
 
     pub fn can_dimension_radius(&self, circle: CurveId) -> bool {
@@ -148,12 +182,33 @@ pub enum ConstraintError {
         delta_mm: f64,
         actual_mm: f64,
     },
+    #[error("line #{} cannot be {mm} mm long with these fixed projections (minimum {lower_bound} mm)", line.0)]
+    ImpossibleLength {
+        line: CurveId,
+        mm: f64,
+        lower_bound: f64,
+    },
+    #[error("line #{} is fixed at {actual_mm} mm, not {mm} mm",line.0)]
+    FixedLengthConflict {
+        line: CurveId,
+        mm: f64,
+        actual_mm: f64,
+    },
+    #[error("the true length of line #{} is already determined by other constraints",line.0)]
+    DependentLength { line: CurveId },
+    #[error("true-length constraints exceed the supported number or connected size")]
+    LengthLimit,
+    #[error("true-length constraints are dependent or singular at this configuration")]
+    SingularLength,
+    #[error("could not solve the true length of line #{} in this configuration",line.0)]
+    LengthDidNotConverge { line: CurveId },
     #[error("equations are consistent, but resulting profile is invalid: {0}")]
     InvalidProfile(#[source] CadError),
 }
 
-/// Solve without mutating the input. Free components minimize squared
-/// displacement of their members; fixed coordinates are never averaged.
+/// Solve without mutating the input. The linear path minimizes squared
+/// displacement; the bounded nonlinear path takes local, damped steps.
+/// Neither averages fixed coordinates or claims a global solution.
 pub fn solve(
     sketch: &ExactSketch,
     constraints: &[Constraint],
@@ -308,6 +363,7 @@ fn solve_system(
             .fixed
             .push((point, point_index(point)?, mm));
     }
+    let mut length_rows = Vec::new();
     for &constraint in constraints {
         match constraint {
             Constraint::Fixed { point, xy } => {
@@ -337,6 +393,14 @@ fn solve_system(
                     delta: delta_mm,
                 });
             }
+            Constraint::Length { line, mm } => {
+                let [a, b] = line_points(&curves, line)?;
+                length_rows.push(lengths::Equation {
+                    line,
+                    pair: [point_index(a)?, point_index(b)?],
+                    mm,
+                });
+            }
             Constraint::Radius { circle, mm } => {
                 if !valid_radius(mm) || !matches!(curves.get(&circle), Some(Curve::Circle { .. })) {
                     return Err(invalid(format!("invalid radius or circle {circle:?}")));
@@ -352,17 +416,49 @@ fn solve_system(
         x.project(Axis::X, &sketch.points, &points)?,
         y.project(Axis::Y, &sketch.points, &points)?,
     ];
-    let degrees_of_freedom = values.iter().map(|v| v.free).sum();
-    let mut state = ConstraintState {
-        degrees_of_freedom,
-        ..Default::default()
+    let linear_dof: usize = values.iter().map(|v| v.free).sum();
+    let free_components = |index: usize| {
+        std::array::from_fn(|a| (!values[a].locked[index]).then_some(values[a].components[index]))
     };
     let mut projected = sketch.clone();
     for (index, point) in projected.points.iter_mut().enumerate() {
         point.xy = std::array::from_fn(|a| values[a].coordinates[index]);
-        let free_component = std::array::from_fn(|a| {
-            (!values[a].locked[index]).then_some(values[a].components[index])
-        });
+    }
+    let mobility = if length_rows.is_empty() {
+        lengths::Mobility::default()
+    } else {
+        let mut xy: Vec<_> = projected.points.iter().map(|p| p.xy).collect();
+        let groups: Vec<_> = (0..xy.len()).map(free_components).collect();
+        let result = lengths::run(&mut xy, &groups, &length_rows, lengths::Mode::Solve)?;
+        for (p, xy) in projected.points.iter_mut().zip(xy) {
+            p.xy = xy;
+        }
+        // Low-level solve callers may supply constraints without saved
+        // relations. Recheck their hard spreads after f64 materialization.
+        for &constraint in constraints {
+            if let Constraint::Dimension { axis, delta_mm, .. }
+            | Constraint::PointDimension { axis, delta_mm, .. } = constraint
+            {
+                let [a, b] = constraint.dimension_points(&curves)?;
+                let [a, b] = [point_index(a)?, point_index(b)?]
+                    .map(|i| projected.points[i].xy[axis.index()]);
+                if !span_matches(a, b, delta_mm) {
+                    return Err(invalid(
+                        "true-length solution could not retain an exact projected dimension",
+                    ));
+                }
+            }
+        }
+        result
+    };
+    let degrees_of_freedom = linear_dof - mobility.rank();
+    let mut state = ConstraintState {
+        degrees_of_freedom,
+        mobility,
+        ..Default::default()
+    };
+    for (index, point) in projected.points.iter().enumerate() {
+        let free_component = free_components(index);
         state.point_state.insert(
             point.id,
             PointState {
@@ -370,7 +466,11 @@ fn solve_system(
                 free_component,
             },
         );
-        if values.iter().all(|v| v.locked[index]) {
+        if free_component
+            .iter()
+            .enumerate()
+            .all(|(i, group)| state.mobility.fixes(i, *group))
+        {
             state.locked_points.insert(point.id);
         }
     }
@@ -590,7 +690,7 @@ impl EqualityClasses {
         Self((0..count).collect())
     }
 
-    fn root(&mut self, mut point: usize) -> usize {
+    pub(super) fn root(&mut self, mut point: usize) -> usize {
         while point != self.0[point] {
             self.0[point] = self.0[self.0[point]];
             point = self.0[point];

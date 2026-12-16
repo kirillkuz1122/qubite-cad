@@ -28,6 +28,7 @@ pub(super) struct DimensionDraft {
     points: BTreeMap<PointId, [f64; 2]>,
     // Sheet layout is separate from engineering data. Reopen lays out the
     // dimensions outside the profile again at the current display scale.
+    // Offsets are mm in screen-oriented X/Y, or tangent/normal for Length.
     offsets: BTreeMap<RelationId, egui::Vec2>,
 }
 
@@ -171,6 +172,11 @@ impl DimensionDraft {
                     id,
                     mm: delta_mm.abs(),
                 }),
+                Relation::Length { id, line, mm } => Some(Driver {
+                    target: Target::Length(line),
+                    id,
+                    mm,
+                }),
                 Relation::Radius { id, circle, mm } => Some(Driver {
                     target: Target::Diameter(circle),
                     id,
@@ -201,6 +207,7 @@ impl DimensionDraft {
             Target::Span(line, axis) => self.state.can_dimension(line, axis),
             Target::Points(start, end, axis) => self.state.can_dimension_points(start, end, axis),
             Target::Diameter(circle) => self.state.can_dimension_radius(circle),
+            Target::Length(line) => self.state.can_dimension_length(line),
         }
     }
 
@@ -211,6 +218,10 @@ impl DimensionDraft {
                     unreachable!()
                 };
                 radius * 2.0
+            }
+            Target::Length(_) => {
+                let [start, end] = self.endpoints(target);
+                point_distance(self.points[&start], self.points[&end])
             }
             Target::Span(_, axis) | Target::Points(_, _, axis) => {
                 let [start, end] = self.endpoints(target);
@@ -223,12 +234,45 @@ impl DimensionDraft {
     fn endpoints(&self, target: Target) -> [PointId; 2] {
         match target {
             Target::Points(a, b, _) => [a, b],
-            Target::Span(id, _) | Target::Diameter(id) => match self.curves[&id] {
-                Curve::Line { start, end, .. } => [start, end],
-                Curve::Circle { center, .. } => [center, center],
-                _ => unreachable!("dimension on unsupported curve"),
-            },
+            Target::Span(id, _) | Target::Diameter(id) | Target::Length(id) => {
+                match self.curves[&id] {
+                    Curve::Line { start, end, .. } => [start, end],
+                    Curve::Circle { center, .. } => [center, center],
+                    _ => unreachable!("dimension on unsupported curve"),
+                }
+            }
         }
+    }
+
+    /// Unit screen tangent, independent of pan and uniform zoom. Stable
+    /// endpoint order keeps the callout on the same side after solving.
+    fn aligned_tangent(&self, target: Target) -> Option<egui::Vec2> {
+        let Target::Length(_) = target else {
+            return None;
+        };
+        let [mut start, mut end] = self.endpoints(target);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let [x, y] = self.points[&start];
+        let [dx, dy] = self.points[&end];
+        let (dx, dy) = (dx - x, dy - y);
+        let len = dx.hypot(dy);
+        Some(egui::vec2((dx / len) as f32, (-dy / len) as f32))
+    }
+
+    fn store_label_offset(&self, target: Target, offset: egui::Vec2, px_per_mm: f32) -> egui::Vec2 {
+        let offset = offset / px_per_mm;
+        self.aligned_tangent(target)
+            .map_or(offset, |t| egui::vec2(offset.dot(t), offset.dot(t.rot90())))
+    }
+
+    fn placed_label_offset(&self, driver: Driver, px_per_mm: f32) -> Option<egui::Vec2> {
+        let offset = *self.offsets.get(&driver.id)? * px_per_mm;
+        Some(
+            self.aligned_tangent(driver.target)
+                .map_or(offset, |t| t * offset.x + t.rot90() * offset.y),
+        )
     }
 
     fn is_fixed(&self, point: PointId) -> Option<RelationId> {
@@ -244,6 +288,7 @@ impl DimensionDraft {
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Span(CurveId, Axis),
+    Length(CurveId),
     Points(PointId, PointId, Axis),
     Diameter(CurveId),
 }
@@ -252,7 +297,7 @@ impl Target {
     fn axis(self) -> Option<Axis> {
         match self {
             Self::Span(_, a) | Self::Points(_, _, a) => Some(a),
-            Self::Diameter(_) => None,
+            Self::Diameter(_) | Self::Length(_) => None,
         }
     }
     fn title(self, axes: [&str; 2]) -> String {
@@ -261,6 +306,7 @@ impl Target {
                 format!("Размер по {}", axes[usize::from(axis == Axis::Y)])
             }
             Self::Diameter(_) => "Диаметр".into(),
+            Self::Length(_) => "Длина отрезка".into(),
         }
     }
 
@@ -275,6 +321,7 @@ impl Target {
         }
         match self {
             Self::Span(line, axis) => RelationEdit::AddDimension { line, axis, mm },
+            Self::Length(line) => RelationEdit::AddLength { line, mm },
             Self::Points(start, end, axis) => RelationEdit::AddPointDimension {
                 start,
                 end,
@@ -305,6 +352,7 @@ struct EditField {
 #[derive(Clone, Copy)]
 enum Reference {
     Curve(CurveId),
+    Length(CurveId),
     Pair(PointId, PointId, Option<Axis>),
 }
 
@@ -539,7 +587,10 @@ impl SketchSession {
         if let Some((target, offset)) = placement
             && let Some(driver) = next.find_driver(target)
         {
-            next.offsets.insert(driver.id, offset / self.px_per_mm);
+            next.offsets.insert(
+                driver.id,
+                current.store_label_offset(target, offset, self.px_per_mm),
+            );
         }
         if let RelationEdit::Remove(id) = edit {
             next.offsets.remove(&id);

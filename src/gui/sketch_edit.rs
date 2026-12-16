@@ -796,6 +796,9 @@ impl SavedSketchEdit {
                                             delta_mm.abs()
                                         )
                                     }
+                                    Relation::Length { line, mm, .. } => {
+                                        format!("Длина отрезка №{}: {} мм", line.0, mm)
+                                    }
                                     Relation::Radius { circle, mm, .. } => {
                                         format!("Окружность №{}: Ø {} мм", circle.0, 2.0 * mm)
                                     }

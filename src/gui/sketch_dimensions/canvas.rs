@@ -9,10 +9,10 @@ use workbench::StudioColors;
 fn measured(target: Target, mm: f64) -> String {
     let formatted = format!("{mm:.3}");
     let number = formatted.trim_end_matches('0').trim_end_matches('.');
-    let prefix = if matches!(target, Target::Diameter(_)) {
-        "Ø "
-    } else {
-        ""
+    let prefix = match target {
+        Target::Diameter(_) => "Ø ",
+        Target::Length(_) => "L ",
+        _ => "",
     };
     if number.parse::<f64>().ok() == Some(mm) {
         format!("{prefix}{number} мм")
@@ -166,6 +166,15 @@ impl SketchSession {
                 vec2(if mid.x < center.x { -shift } else { shift }, 0.0)
             }
             Target::Diameter(_) => vec2(if mid.x < center.x { -66.0 } else { 66.0 }, -45.0),
+            Target::Length(_) => {
+                let normal = model.aligned_tangent(target).unwrap().rot90();
+                let side = if (mid - center).dot(normal) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                normal * (62.0 * side)
+            }
         }
     }
 
@@ -191,6 +200,18 @@ impl SketchSession {
                 if offset.x.abs() < 22.0 {
                     offset.x = self.default_offset(rect, target).x;
                 }
+            }
+            Target::Length(_) => {
+                let tangent = self.model().unwrap().aligned_tangent(target).unwrap();
+                let normal = tangent.rot90();
+                let along = offset.dot(tangent);
+                let away = offset.dot(normal);
+                let default = self.default_offset(rect, target).dot(normal);
+                let away =
+                    away.abs()
+                        .max(26.0)
+                        .copysign(if away.abs() < 1.0 { default } else { away });
+                offset = normal * away + tangent * if along.abs() < 14.0 { 0.0 } else { along };
             }
             Target::Diameter(_) => {
                 if offset.length_sq() < 1.0 {
@@ -224,6 +245,16 @@ impl SketchSession {
             Target::Span(_, Axis::Y) | Target::Points(_, _, Axis::Y) => {
                 [pos2(at.x, a.y), pos2(at.x, b.y)]
             }
+            Target::Length(_) => {
+                let normal = self
+                    .model()
+                    .unwrap()
+                    .aligned_tangent(target)
+                    .unwrap()
+                    .rot90();
+                let displacement = normal * (at - mid).dot(normal);
+                [a + displacement, b + displacement]
+            }
             Target::Diameter(_) => {
                 let r = (at - mid).normalized() * (mm as f32 * self.px_per_mm * 0.5);
                 [mid - r, mid + r]
@@ -243,9 +274,7 @@ impl SketchSession {
         if let Some(model) = self.visible_model() {
             for driver in model.drivers() {
                 let mut offset = model
-                    .offsets
-                    .get(&driver.id)
-                    .map(|offset| *offset * self.px_per_mm)
+                    .placed_label_offset(driver, self.px_per_mm)
                     .unwrap_or_else(|| self.default_offset(rect, driver.target));
                 let mut label = self.layout_dimension(rect, driver.target, driver.mm, offset);
                 // Prefer the outside of the profile; on reopen or a small screen
@@ -263,6 +292,12 @@ impl SketchSession {
                         + match driver.target {
                             Target::Span(_, Axis::X) | Target::Points(_, _, Axis::X) => {
                                 vec2((label.label.width() + 9.0) * row, 0.0)
+                            }
+                            Target::Length(_) => {
+                                let tangent = model.aligned_tangent(driver.target).unwrap();
+                                let width = tangent.x.abs() * label.label.width()
+                                    + tangent.y.abs() * label.label.height();
+                                tangent * ((width + 9.0) * row)
                             }
                             _ => vec2(0.0, 30.0 * row),
                         };
@@ -357,7 +392,7 @@ impl SketchSession {
                     point_marker(a);
                     point_marker(b);
                 }
-                Phase::Place(Reference::Curve(id)) => curve_marker(id),
+                Phase::Place(Reference::Curve(id) | Reference::Length(id)) => curve_marker(id),
                 _ => {}
             }
             if let Some(pos) = hover {
