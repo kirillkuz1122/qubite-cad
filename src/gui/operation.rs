@@ -475,7 +475,7 @@ impl QcApp {
                 } else if update.changes_slot() {
                     "Правка паза"
                 } else {
-                    "Правка связанных отрезков"
+                    "Правка связанного эскиза"
                 };
                 return Err(CadError::InvalidParameter(format!(
                     "{operation} нарушает полную историю: {reason}"

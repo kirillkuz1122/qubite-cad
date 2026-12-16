@@ -10,6 +10,7 @@ pub mod constraints;
 mod geometry;
 pub mod relations;
 mod slots;
+mod tangent;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +23,7 @@ pub use self::angles::{MAX_ANGLE_DEGREES, MIN_ANGLE_DEGREES, StraightCorner};
 pub use self::arcs::ArcSide;
 use self::geometry::{intersections, point_inside};
 pub use self::slots::{MIN_SLOT_MM, SlotDimension, StraightSlot};
+pub use self::tangent::LineArcJoin;
 
 pub const MAX_POINTS: usize = 512;
 pub const MAX_CURVES: usize = 256;

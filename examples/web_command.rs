@@ -796,6 +796,89 @@ mod tests {
     }
 
     #[test]
+    fn tangent_minor_arc_is_read_only_and_reloads_without_repairing_stale_coordinates() {
+        let source = json!({
+            "schema_version":2, "name":"Line/arc tangent", "units":"mm",
+            "next_feature_id":16, "features":[{"id":15,"type":"extrude","height":5.,
+                "profile":{"type":"sketch_v1","sketch":{
+                    "points":[{"id":9,"xy":[-18.,24.]},{"id":17,"xy":[0.,0.]},
+                        {"id":28,"xy":[20.,-10.]},{"id":73,"xy":[40.,0.]}],
+                    "outer":{"id":6,"curves":[
+                        {"type":"line","id":41,"start":9,"end":17},
+                        {"type":"arc","id":57,"start":17,"through":28,"end":73},
+                        {"type":"line","id":89,"start":73,"end":9}
+                    ]},
+                    "relations":{"version":1,"next_relation_id":2,"items":[
+                        {"type":"line_arc_tangent","id":1,"line":41,"arc":57,"vertex":17,"side":"right"}
+                    ]}
+                }}
+            }]
+        });
+        let opened = open_document(&source.to_string()).unwrap();
+        let reply = describe(&opened).unwrap();
+        assert_eq!(reply["history"][0]["edit_blocked"], ARC_EDIT_BLOCK);
+        assert!(reply["history"][0]["rectangle"].is_null());
+        let text = reply["document"].as_str().unwrap();
+        let mut canonical: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            canonical.pointer(MAIN_FEATURE).unwrap()["profile"],
+            source["features"][0]["profile"]
+        );
+        assert_eq!(describe(&open_document(text).unwrap()).unwrap(), reply);
+        assert_eq!(
+            revise(Some(opened), rect_kind(40., 20., 4.), Some(15)).unwrap_err(),
+            ARC_EDIT_BLOCK
+        );
+        canonical.pointer_mut(MAIN_FEATURE).unwrap()["profile"]["sketch"]["points"][0]["xy"][1] =
+            json!(23.5);
+        assert!(open_document(&canonical.to_string()).is_err());
+    }
+
+    #[test]
+    fn web_tangent_uses_the_same_open_minor_turn_boundary_as_the_native_solver() {
+        // All dimensions stay inside the worker's documented geometric
+        // budget. This lower-bound fixture previously passed this reader
+        // but failed the native constraint-state calculation unchanged.
+        let half = 0.3125_f64;
+        let boundary = 0.001_f64;
+        let source = |turn: f64, sag: f64| {
+            json!({
+                "schema_version":2, "name":"Near-flat tangent", "units":"mm",
+                "next_feature_id":16, "features":[{"id":15,"type":"extrude","height":5.,
+                    "profile":{"type":"sketch_v1","sketch":{
+                        "points":[{"id":9,"xy":[-half * turn.cos(), half * turn.sin()]},
+                            {"id":17,"xy":[0.,0.]},{"id":28,"xy":[half,-sag]},{"id":73,"xy":[2. * half,0.]}],
+                        "outer":{"id":6,"curves":[
+                            {"type":"line","id":41,"start":9,"end":17},
+                            {"type":"arc","id":57,"start":17,"through":28,"end":73},
+                            {"type":"line","id":89,"start":73,"end":9}
+                        ]},
+                        "relations":{"version":1,"next_relation_id":2,"items":[
+                            {"type":"line_arc_tangent","id":1,"line":41,"arc":57,"vertex":17,"side":"right"}
+                        ]}
+                    }}
+                }]
+            })
+        };
+        let exact = source(boundary, 0.00015625001302083463);
+        assert!(open_document(&exact.to_string()).is_err());
+        let turn = boundary + 1e-8;
+        let near = source(turn, half * (turn * 0.5).tan());
+        let reply = describe(&open_document(&near.to_string()).unwrap()).unwrap();
+        assert_eq!(reply["history"][0]["edit_blocked"], ARC_EDIT_BLOCK);
+        let text = reply["document"].as_str().unwrap();
+        let again = describe(&open_document(text).unwrap()).unwrap();
+        let relation = |raw| {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            v.pointer(MAIN_FEATURE).unwrap()["profile"]["sketch"]["relations"].clone()
+        };
+        assert_eq!(
+            relation(text),
+            relation(again["document"].as_str().unwrap())
+        );
+    }
+
+    #[test]
     fn nonlinear_drivers_round_trip_through_worker_without_authoring() {
         // A 3–4–5 triangle, not a rectangle or an axis projection.
         // Numeric height keeps this profile inside the worker's documented

@@ -570,6 +570,7 @@ enum Phase {
     Fix,
     FirstPoint(PointId),
     EqualSecond(CurveId),
+    TangentSecond(CurveId),
     AngleSecond(CurveId),
     Place(Reference),
     Input(EditField),
@@ -858,6 +859,9 @@ impl SketchSession {
             return Err("Завершите перенос вершины или нажмите Esc.".into());
         }
         self.check_slot_input()?;
+        if matches!(self.dimensions.phase, Phase::TangentSecond(_)) {
+            return Err("Укажите дугу для касания или нажмите Esc.".into());
+        }
         if matches!(
             self.dimensions.phase,
             Phase::FirstPoint(_)

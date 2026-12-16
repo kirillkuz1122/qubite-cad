@@ -193,6 +193,9 @@ impl StraightSlot {
             }
             Constraint::Radius { circle, .. } => self.curves.contains(&circle),
             Constraint::ArcRadius { arc, .. } => self.curves.contains(&arc),
+            Constraint::LineArcTangent {
+                line, arc, vertex, ..
+            } => self.owns_curve(line) || self.owns_curve(arc) || self.owns_point(vertex),
             Constraint::StraightSlot { .. } => false,
         }
     }
