@@ -753,6 +753,49 @@ mod tests {
     }
 
     #[test]
+    fn equal_length_opens_read_only_without_dropping_the_relation() {
+        use qubite_cad::exact_sketch::relations::RelationEdit;
+        let edits = [
+            RelationEdit::AddEqualLength {
+                first: CurveId(1),
+                second: CurveId(2),
+            },
+            RelationEdit::AddLength {
+                line: CurveId(1),
+                mm: 40.,
+            },
+        ];
+        let profile = rect_sketch(40., 40., None)
+            .solve_relation_edits(&edits, &[])
+            .unwrap();
+        let part = json!({
+            "schema_version": 2, "name": "Equal sides", "units": "mm",
+            "next_feature_id": 16, "features": [{
+                "id": 15, "type": "extrude", "height": 5.0,
+                "profile": {"type": "sketch_v1", "sketch": profile}
+            }]
+        });
+        let opened = open_document(&part.to_string()).unwrap();
+        let reply = describe(&opened).unwrap();
+        assert_eq!(reply["history"][0]["edit_blocked"], RELATION_EDIT_BLOCK);
+        assert!(reply["history"][0]["rectangle"].is_null());
+        let text = reply["document"].as_str().unwrap();
+        let mut canonical: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            canonical.pointer(MAIN_FEATURE).unwrap()["profile"],
+            part["features"][0]["profile"]
+        );
+        assert_eq!(describe(&open_document(text).unwrap()).unwrap(), reply);
+        assert_eq!(
+            revise(Some(opened), rect_kind(40., 20., 4.), Some(15)).unwrap_err(),
+            RELATION_EDIT_BLOCK
+        );
+        canonical.pointer_mut(MAIN_FEATURE).unwrap()["profile"]["sketch"]["points"][2]["xy"][1] =
+            json!(19.);
+        assert!(open_document(&canonical.to_string()).is_err());
+    }
+
+    #[test]
     fn nonlinear_drivers_round_trip_through_worker_without_authoring() {
         // A 3–4–5 triangle, not a rectangle or an axis projection.
         // Numeric height keeps this profile inside the worker's documented

@@ -23,6 +23,7 @@ impl SketchSession {
             }
             Phase::Pick => "Отрезок, дуга, окружность или две точки".into(),
             Phase::FirstPoint(_) => "Укажите вторую точку".into(),
+            Phase::EqualSecond(_) => "Укажите второй отрезок равной длины · Esc отменить".into(),
             Phase::AngleSecond(_) => "Щёлкните по соседнему отрезку с общей вершиной".into(),
             Phase::Place(Reference::Angle(_)) => {
                 "Угол между отрезками · щёлкните, где поставить дугу".into()
@@ -133,6 +134,15 @@ impl SketchSession {
         let Some(model) = self.model() else { return };
         workbench::eyebrow(ui, "ГЕОМЕТРИЧЕСКИЕ СВЯЗИ", c);
         let current = model.zero_projection(line);
+        let links: Vec<_> = model
+            .relations()
+            .iter()
+            .filter_map(|r| match *r {
+                Relation::EqualLength { id, first, second } if first == line => Some((id, second)),
+                Relation::EqualLength { id, first, second } if second == line => Some((id, first)),
+                _ => None,
+            })
+            .collect();
         let mut chosen = None;
         let options = [
             (
@@ -179,7 +189,28 @@ impl SketchSession {
                     chosen = Some(command);
                 }
             }
+            if ui
+                .button("=  Равная длина")
+                .on_hover_text(
+                    "Связать длины двух отрезков. Достаточно задать размер одного из них.",
+                )
+                .clicked()
+            {
+                self.message = None;
+                self.dimensions.phase = Phase::EqualSecond(line);
+            }
         });
+        for (id, other) in links {
+            let remove = ui
+                .small_button(format!("Снять равенство с №{}", other.0))
+                .on_hover_text("Оба отрезка сохранят длину, но станут независимыми.");
+            if remove.hovered() {
+                self.dimensions.hovered = Some(id);
+            }
+            if remove.clicked() {
+                chosen = Some(RelationEdit::Remove(id));
+            }
+        }
         if let Some(edit) = chosen
             && let Err(error) = self.solve_dimension(edit, None)
         {

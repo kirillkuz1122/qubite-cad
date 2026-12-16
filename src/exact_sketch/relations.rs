@@ -7,7 +7,8 @@ use super::{
     ArcSide, Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, StraightSlot,
     angles, arcs, bad,
     constraints::{
-        Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, nonlinear, span_matches, valid_span,
+        Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, line_points, nonlinear, span_matches,
+        valid_span,
     },
     slots, valid_coord, valid_radius,
 };
@@ -67,6 +68,11 @@ pub enum Relation {
         line: CurveId,
         mm: f64,
     },
+    EqualLength {
+        id: RelationId,
+        first: CurveId,
+        second: CurveId,
+    },
     Angle {
         id: RelationId,
         first: CurveId,
@@ -101,6 +107,7 @@ impl Relation {
             | Self::Dimension { id, .. }
             | Self::PointDimension { id, .. }
             | Self::Length { id, .. }
+            | Self::EqualLength { id, .. }
             | Self::Angle { id, .. }
             | Self::Radius { id, .. }
             | Self::ArcRadius { id, .. }
@@ -138,6 +145,7 @@ impl Relation {
                 delta_mm,
             },
             Self::Length { line, mm, .. } => Constraint::Length { line, mm },
+            Self::EqualLength { first, second, .. } => Constraint::EqualLength { first, second },
             Self::Angle {
                 first,
                 second,
@@ -211,6 +219,20 @@ impl ExactSketch {
                 | Relation::Dimension { line, .. }
                 | Relation::Length { line, .. } => line,
                 Relation::Fixed { .. } | Relation::PointDimension { .. } => continue,
+                Relation::EqualLength { first, second, .. } => {
+                    for line in [first, second] {
+                        let [a, b] = line_points(&old, line).map_err(|e| bad(e.to_string()))?;
+                        let [c, d] = line_points(&new, line).map_err(|e| bad(e.to_string()))?;
+                        if [a.min(b), a.max(b)] != [c.min(d), c.max(d)] {
+                            return Err(bad(format!(
+                                "saved relation #{}: endpoints of equal-length line #{} cannot be replaced",
+                                relation.id().0,
+                                line.0,
+                            )));
+                        }
+                    }
+                    continue;
+                }
                 Relation::Angle {
                     first,
                     second,
@@ -407,6 +429,33 @@ impl ExactSketch {
                         line,
                         pair: [i, j],
                         mm,
+                    });
+                }
+                Constraint::EqualLength { first, second } => {
+                    if first >= second {
+                        return Err(issue(
+                            "equal lengths need two distinct lines in canonical ID order".into(),
+                        ));
+                    }
+                    if nonlinear_rows.len() >= nonlinear::MAX_NONLINEAR_ROWS {
+                        return Err(issue("too many combined nonlinear constraints".into()));
+                    }
+                    let indices = |line| {
+                        let [a, b] =
+                            line_points(&curves, line).map_err(|e| issue(e.to_string()))?;
+                        Ok::<_, CadError>([xy(a)?.0, xy(b)?.0])
+                    };
+                    let pairs = [indices(first)?, indices(second)?];
+                    if !nonlinear::equal_lengths(pairs.map(|pair| pair.map(|i| self.points[i].xy)))
+                    {
+                        return Err(issue(format!(
+                            "segments #{} and #{} do not have equal lengths",
+                            first.0, second.0
+                        )));
+                    }
+                    nonlinear_rows.push(nonlinear::Equation::EqualLength {
+                        lines: [first, second],
+                        pairs,
                     });
                 }
                 Constraint::Angle {

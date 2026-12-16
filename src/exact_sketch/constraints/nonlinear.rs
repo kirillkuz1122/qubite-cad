@@ -1,6 +1,8 @@
 //! Bounded solve in the affine chart left by exact X/Y constraints.
-//! True lengths, adjacent angles and pinned-chord arc radii share the same
+//! True and equal lengths, corner angles and arc radii share the same
 //! weighted QR and rank logic. Each free (axis, component) is one unknown.
+
+mod affine;
 
 use std::collections::BTreeMap;
 
@@ -34,12 +36,67 @@ fn tolerance(points: [[f64; 2]; 2], mm: f64) -> f64 {
     1e-10_f64.max(16.0 * f64::EPSILON * scale)
 }
 
+type Segments = [[[f64; 2]; 2]; 2];
+
+fn segment_vector([[x, y], [u, v]]: [[f64; 2]; 2]) -> [f64; 2] {
+    [u - x, v - y]
+}
+
+/// Reject a step through a collapsed segment, even if both endpoint samples
+/// look valid. The vector interpolates linearly in the hard chart.
+pub(super) fn continuous_segments(before: Segments, after: Segments) -> bool {
+    before.into_iter().zip(after).all(|(a, b)| {
+        let [x, y] = segment_vector(a);
+        let [u, v] = segment_vector(b);
+        let [dx, dy] = [u - x, v - y];
+        let norm2 = dx * dx + dy * dy;
+        let t = if norm2 == 0. {
+            0.
+        } else {
+            (-(dx * x + dy * y) / norm2).clamp(0., 1.)
+        };
+        (x + t * dx).hypot(y + t * dy) > MIN_LENGTH
+    })
+}
+
+struct EqualSample {
+    residual: f64,
+    tolerance: f64,
+    shorter: f64,
+    directions: [[f64; 2]; 2],
+}
+
+fn equal_sample(pairs: Segments) -> Option<EqualSample> {
+    if !pairs.into_iter().flatten().flatten().all(valid_coord) {
+        return None;
+    }
+    let vectors = pairs.map(segment_vector);
+    let lengths = vectors.map(|[x, y]| x.hypot(y));
+    if !lengths.into_iter().all(valid_mm) {
+        return None;
+    }
+    Some(EqualSample {
+        residual: lengths[0] - lengths[1],
+        tolerance: tolerance(pairs[0], lengths[0]).max(tolerance(pairs[1], lengths[1])),
+        shorter: lengths[0].min(lengths[1]),
+        directions: std::array::from_fn(|i| vectors[i].map(|d| d / lengths[i])),
+    })
+}
+
+pub(in crate::exact_sketch) fn equal_lengths(pairs: Segments) -> bool {
+    equal_sample(pairs).is_some_and(|s| s.residual.abs() <= s.tolerance)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in crate::exact_sketch) enum Equation {
     Length {
         line: CurveId,
         pair: [usize; 2],
         mm: f64,
+    },
+    EqualLength {
+        lines: [CurveId; 2],
+        pairs: [[usize; 2]; 2],
     },
     /// First ray tip, common vertex, second ray tip.
     Angle {
@@ -62,6 +119,7 @@ impl Equation {
 
     fn pairs(self) -> ([usize; 2], Option<[usize; 2]>) {
         match self {
+            Self::EqualLength { pairs: [a, b], .. } => (a, Some(b)),
             Self::Length { pair, .. } => (pair, None),
             Self::Angle {
                 points: [a, o, b], ..
@@ -74,6 +132,9 @@ impl Equation {
 
     fn materialized(self, positions: &[[f64; 2]]) -> bool {
         match self {
+            Self::EqualLength { pairs, .. } => {
+                equal_lengths(pairs.map(|pair| pair.map(|i| positions[i])))
+            }
             Self::Length { pair, mm, .. } => matches(pair.map(|i| positions[i]), mm),
             Self::Angle {
                 points, signed_deg, ..
@@ -86,6 +147,7 @@ impl Equation {
 
     fn did_not_converge(self) -> ConstraintError {
         match self {
+            Self::EqualLength { lines, .. } => ConstraintError::EqualLengthDidNotConverge { lines },
             Self::Length { line, .. } => ConstraintError::LengthDidNotConverge { line },
             Self::Angle { sides, .. } => ConstraintError::AngleDidNotConverge { sides },
             Self::ArcRadius { arc, .. } => ConstraintError::ArcRadiusDidNotConverge { arc },
@@ -99,6 +161,20 @@ impl Equation {
         has_support: bool,
     ) -> Result<(), ConstraintError> {
         match self {
+            Self::EqualLength { lines, pairs } => {
+                if lines[0] >= lines[1] || pairs.iter().any(|p| p[0] == p[1]) {
+                    return Err(ConstraintError::InvalidInput(
+                        "equal lengths need distinct regular segments".into(),
+                    ));
+                }
+                if !has_support {
+                    return if self.materialized(positions) {
+                        Err(ConstraintError::DependentEqualLength { lines })
+                    } else {
+                        Err(self.did_not_converge())
+                    };
+                }
+            }
             Self::Length { line, pair, mm } => {
                 if !valid_mm(mm) || pair[0] == pair[1] {
                     return Err(invalid_line(line));
@@ -427,6 +503,10 @@ enum Row {
         points: [[Coordinate; 2]; 2],
         mm: f64,
     },
+    EqualLength {
+        equation: Equation,
+        pairs: [[[Coordinate; 2]; 2]; 2],
+    },
     Angle {
         equation: Equation,
         points: [[Coordinate; 2]; 3],
@@ -449,6 +529,10 @@ impl Row {
         at: impl Fn(usize) -> [Coordinate; 2],
     ) -> Result<Self, ConstraintError> {
         match eq {
+            Equation::EqualLength { pairs, .. } => Ok(Self::EqualLength {
+                equation: eq,
+                pairs: pairs.map(|pair| pair.map(&at)),
+            }),
             Equation::Length { pair, mm, .. } => Ok(Self::Length {
                 equation: eq,
                 points: pair.map(at),
@@ -483,20 +567,39 @@ impl Row {
     fn equation(&self) -> Equation {
         match *self {
             Self::Length { equation, .. }
+            | Self::EqualLength { equation, .. }
             | Self::Angle { equation, .. }
             | Self::ArcRadius { equation, .. } => equation,
         }
     }
 
-    fn key(&self) -> [CurveId; 2] {
+    fn key(&self) -> ([CurveId; 2], u8) {
+        // Angle and equal length can address the very same pair.
         match self.equation() {
-            Equation::Length { line, .. } => [line, CurveId(0)],
-            Equation::Angle { sides, .. } => sides,
-            Equation::ArcRadius { arc, .. } => [arc, CurveId(0)],
+            Equation::Length { line, .. } => ([line, CurveId(0)], 0),
+            Equation::Angle { sides, .. } => (sides, 0),
+            Equation::EqualLength { lines, .. } => (lines, 1),
+            Equation::ArcRadius { arc, .. } => ([arc, CurveId(0)], 0),
         }
     }
 
+    /// With line orientation fixed by hard coordinates the norm is the
+    /// absolute value of a signed span. On each non-collapsing branch that
+    /// span is affine. Equal coordinates alone do not prove this property.
+    fn affine_equality(&self) -> bool {
+        let Self::EqualLength { pairs, .. } = self else {
+            return false;
+        };
+        pairs
+            .iter()
+            .all(|[a, b]| (0..2).any(|i| a[i].origin == b[i].origin && a[i].delta == b[i].delta))
+    }
+
     fn same_branch(&self, previous: &[f64], trial: &[f64]) -> bool {
+        if let Self::EqualLength { pairs, .. } = self {
+            let at = |x: &[f64]| pairs.map(|pair| pair.map(|point| point.map(|coord| coord.at(x))));
+            return continuous_segments(at(previous), at(trial));
+        }
         if let Self::Angle {
             points, wanted_rad, ..
         } = self
@@ -512,6 +615,30 @@ impl Row {
 
     fn sample(&self, x: &[f64]) -> Result<Sample, ConstraintError> {
         match *self {
+            Self::EqualLength { equation, pairs } => {
+                let xy = pairs.map(|pair| pair.map(|point| point.map(|coord| coord.at(x))));
+                let got = equal_sample(xy).ok_or_else(|| equation.did_not_converge())?;
+                // d(|AB|-|CD|) = -u_AB dA + u_AB dB + u_CD dC - u_CD dD.
+                // Common endpoints and shared H/V components must accumulate.
+                let mut gradient = vec![0.; x.len()];
+                for (i, pair) in pairs.into_iter().enumerate() {
+                    for (j, point) in pair.into_iter().enumerate() {
+                        let sign = if i == j { -1. } else { 1. };
+                        for (control, dir) in point.into_iter().zip(got.directions[i]) {
+                            if let Some((v, w)) = control.delta {
+                                gradient[v] += sign * w * dir;
+                            }
+                        }
+                    }
+                }
+                Ok(Sample {
+                    residual: got.residual,
+                    tolerance: got.tolerance,
+                    rank_margin: 8. * (got.tolerance / got.shorter).sqrt(),
+                    rank_scale: 1.,
+                    gradient,
+                })
+            }
             Self::Length {
                 equation,
                 points,
@@ -656,6 +783,9 @@ fn analyze_samples(
 fn solve(rows: &[Row], variables: usize) -> Result<Analysis, ConstraintError> {
     let mut x = vec![0.0; variables];
     let mut samples = sample(rows, &x)?;
+    // A complete independent affine block has a direct QR solution. Try it
+    // first to avoid introducing damping error into exact H/V dimensions.
+    let affine = rows.iter().all(Row::affine_equality);
     let mut damping = 1e-5_f64;
     'step: for _ in 0..MAX_STEPS {
         if converged(&samples) {
@@ -666,8 +796,9 @@ fn solve(rows: &[Row], variables: usize) -> Result<Analysis, ConstraintError> {
         if basis.is_empty() {
             return Err(singular(rows));
         }
-        for _ in 0..MAX_DAMPING_TRIALS {
-            let delta = damped_step(&samples, &basis, damping);
+        for attempt in 0..MAX_DAMPING_TRIALS {
+            let direct = affine && attempt == 0 && basis.len() == rows.len();
+            let delta = damped_step(&samples, &basis, if direct { 0. } else { damping });
             let next: Vec<_> = x.iter().zip(delta).map(|(p, d)| p + d).collect();
             if let Ok(next_samples) = sample(rows, &next)
                 && cost(&next_samples) < cost_now
@@ -693,6 +824,11 @@ fn singular(rows: &[Row]) -> ConstraintError {
             arc,
             reason: "the radius row is dependent or singular",
         }
+    } else if let Some(lines) = rows.iter().find_map(|row| match row.equation() {
+        Equation::EqualLength { lines, .. } => Some(lines),
+        _ => None,
+    }) {
+        ConstraintError::DependentEqualLength { lines }
     } else if rows.iter().any(|row| !row.equation().is_length()) {
         ConstraintError::SingularAngle
     } else {
