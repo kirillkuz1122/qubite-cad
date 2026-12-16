@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "name": "Arched mounting plate",
+  "units": "mm",
+  "next_feature_id": 16,
+  "parameters": { "thickness": 5.0, "bottom": -20.0 },
+  "features": [
+    {
+      "id": 15,
+      "name": "Arched base",
+      "type": "extrude",
+      "height": "thickness",
+      "profile": {
+        "type": "sketch_v1",
+        "sketch": {
+          "plane": { "origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "x_axis": [1.0, 0.0, 0.0] },
+          "points": [
+            { "id": 11, "xy": [0.0, 0.0] },
+            { "id": 20, "xy": [20.0, 7.639320225001821] },
+            { "id": 29, "xy": [40.0, 0.0] },
+            { "id": 38, "xy": [40.0, "bottom"] },
+            { "id": 47, "xy": [0.0, -20.0] }
+          ],
+          "outer": {
+            "id": 4,
+            "curves": [
+              { "id": 201, "type": "arc", "start": 11, "through": 20, "end": 29 },
+              { "id": 202, "type": "line", "start": 29, "end": 38 },
+              { "id": 203, "type": "line", "start": 38, "end": 47 },
+              { "id": 204, "type": "line", "start": 47, "end": 11 }
+            ]
+          },
+          "relations": {
+            "version": 1,
+            "next_relation_id": 17,
+            "items": [
+              { "id": 2, "type": "fixed", "point": 11, "xy": [0.0, 0.0] },
+              { "id": 5, "type": "fixed", "point": 29, "xy": [40.0, 0.0] },
+              { "id": 11, "type": "point_dimension", "start": 11, "end": 20, "axis": "x", "delta_mm": 20.0 },
+              { "id": 16, "type": "arc_radius", "arc": 201, "mm": 30.0, "side": "left" }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
