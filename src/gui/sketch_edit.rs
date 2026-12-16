@@ -185,7 +185,7 @@ pub(in crate::gui) struct SavedSketchUpdate {
     kind: FeatureKind,
     source: Option<serde_json::Value>,
     intent: ChangeIntent,
-    linked_lengths: bool,
+    has_composed_relations: bool,
 }
 
 enum ChangeIntent {
@@ -221,7 +221,7 @@ impl SavedSketchUpdate {
     }
 
     pub(in crate::gui) fn requires_full_history(&self) -> bool {
-        self.moves_vertex() || self.changes_slot() || self.linked_lengths
+        self.moves_vertex() || self.changes_slot() || self.has_composed_relations
     }
 
     pub(in crate::gui) fn preview_title(&self) -> &'static str {
@@ -638,7 +638,12 @@ impl SavedSketchEdit {
                 .relations
                 .iter()
                 .flat_map(|set| &set.items)
-                .any(|row| matches!(row, Relation::EqualLength { .. }))
+                .any(|row| {
+                    matches!(
+                        row,
+                        Relation::EqualLength { .. } | Relation::LineArcTangent { .. }
+                    )
+                })
         };
         if let Some(dimensions) = dimensions.filter(|draft| !draft.edits.is_empty()) {
             if self.auxiliary_open() || self.has_pending_numbers() {
@@ -648,12 +653,15 @@ impl SavedSketchEdit {
             return Ok(SavedSketchUpdate {
                 feature_id: self.feature_id,
                 kind,
-                linked_lengths: linked(&self.base)
+                has_composed_relations: linked(&self.base)
                     || linked(&dimensions.sketch)
                     || dimensions.edits.iter().any(|e| {
                         matches!(
                             e,
-                            SketchEditIntent::Relation(RelationEdit::AddEqualLength { .. })
+                            SketchEditIntent::Relation(
+                                RelationEdit::AddEqualLength { .. }
+                                    | RelationEdit::AddLineArcTangent { .. }
+                            )
                         )
                     }),
                 intent: ChangeIntent::Canvas(dimensions.edits.clone()),
@@ -714,7 +722,7 @@ impl SavedSketchEdit {
         Ok(SavedSketchUpdate {
             feature_id: self.feature_id,
             kind,
-            linked_lengths: linked(&self.base),
+            has_composed_relations: linked(&self.base),
             intent: relation_edit.map_or(ChangeIntent::Numbers, ChangeIntent::Relation),
             source: part
                 .feature_expression_source(self.feature_id)
@@ -840,6 +848,14 @@ impl SavedSketchEdit {
                                         format!(
                                             "Равные длины отрезков №{} и №{}",
                                             first.0, second.0
+                                        )
+                                    }
+                                    Relation::LineArcTangent {
+                                        line, arc, vertex, ..
+                                    } => {
+                                        format!(
+                                            "Касание отрезка №{} и дуги №{} в точке №{}",
+                                            line.0, arc.0, vertex.0
                                         )
                                     }
                                     Relation::Angle {

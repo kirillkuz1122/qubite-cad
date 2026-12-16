@@ -2265,3 +2265,259 @@ fn workbench_equal_length_rejects_redundant_rows_and_guarded_history() {
         model.to_value().unwrap()
     );
 }
+
+impl WorkbenchTest {
+    fn tangent_corner_points(&self) -> ([f64; 2], [f64; 2]) {
+        let entities = &self.app.sketch().unwrap().entities;
+        let tip = entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Line { p0: [0., 0.], p1 } => Some(p1),
+                SketchEntity::Line { p0, p1: [0., 0.] } => Some(p0),
+                _ => None,
+            })
+            .unwrap();
+        let through = entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Arc {
+                    start,
+                    through,
+                    end,
+                } if (start == [0., 0.] && end == [40., 0.])
+                    || (end == [0., 0.] && start == [40., 0.]) =>
+                {
+                    Some(through)
+                }
+                _ => None,
+            })
+            .unwrap();
+        (tip, through)
+    }
+
+    fn tangent_corner_arc_probe(&self) -> [f64; 2] {
+        let (_, [x, y]) = self.tangent_corner_points();
+        assert!((x - 20.).abs() < 1e-9 && y < 0.);
+        let h = -y;
+        let r = (400. + h * h) / (2. * h);
+        [10., r - h - (r * r - 100.).sqrt()]
+    }
+
+    fn assert_tangent_corner(&self, want_len: f64, want_r: f64) {
+        let ([lx, ly], [tx, ty]) = self.tangent_corner_points();
+        assert!((tx - 20.).abs() < 1e-8 && ty < 0.);
+        let h = -ty;
+        let r = (400. + h * h) / (2. * h);
+        let len = lx.hypot(ly);
+        assert!(lx < 0. && ly > 0. && (len - want_len).abs() < 1e-7 && (r - want_r).abs() < 1e-7);
+        assert!((20. * lx + (r - h) * ly).abs() / (r * len) < 1e-9);
+    }
+
+    fn tangent_workflow(&mut self, dir: &Path, shots: Option<&Path>) {
+        use crate::exact_sketch::relations::Relation;
+        self.click_text("Создать эскиз");
+        self.key(Key::L, Modifiers::NONE);
+        self.click_sketch([-22., 11.]);
+        self.click_sketch([0., 0.]);
+        self.key(Key::A, Modifiers::NONE);
+        self.click_sketch([0., 0.]);
+        self.click_sketch([20., -8.]);
+        self.click_sketch([40., 0.]);
+        self.key(Key::L, Modifiers::NONE);
+        self.click_sketch([40., 0.]);
+        self.click_sketch([-22., 11.]);
+        assert_eq!(self.app.sketch().unwrap().counts(), (2, 0, 1));
+        self.key(Key::D, Modifiers::NONE);
+        self.click_text("Закрепить точку");
+        self.click_sketch([40., 0.]);
+        self.click_sketch([0., 0.]);
+        self.place_dimension([20., -8.], [16., -19.], "20");
+        assert!(self.contains("Степеней свободы: 3"));
+        let original = self.app.sketch().unwrap().entities.clone();
+        self.shot(shots, "01-rough-line-and-arc");
+        self.click_sketch([-11., 5.5]);
+        self.click_text("Касание");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(self.contains("Сначала щёлкните по дуге для касания."));
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .check_dimension_input()
+                .is_err()
+        );
+        assert_eq!(self.app.sketch().unwrap().entities, original);
+        self.click_sketch([9., 5.5]); // wrong curve, not the adjacent arc
+        assert!(self.contains("Щёлкните по соседней дуге с общей вершиной, не по точке или пазу."));
+        assert_eq!(self.app.sketch().unwrap().entities, original);
+        self.key(Key::Escape, Modifiers::NONE);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .check_dimension_input()
+                .is_ok()
+        );
+
+        self.click_sketch([-11., 5.5]);
+        self.click_text("Касание");
+        let arc_pick = self.tangent_corner_arc_probe();
+        self.pass(vec![Event::PointerMoved(self.vertex_screen(arc_pick))]);
+        self.idle();
+        self.shot(shots, "02-pick-adjacent-arc");
+        self.click_sketch(arc_pick);
+        assert!(self.contains("Степеней свободы: 2"));
+        assert!(!self.contains(LOCKED));
+        assert_ne!(self.app.sketch().unwrap().entities, original);
+        let ([lx, ly], _) = self.tangent_corner_points();
+        self.click_sketch([lx * 0.5, ly * 0.5]);
+        self.click_text("Длина отрезка");
+        self.click_sketch([lx * 0.15 - 4., ly * 0.8 + 8.]);
+        self.submit_mm("30");
+        assert!(self.contains("Степеней свободы: 1") && self.contains("L 30 мм"));
+        assert!(!self.contains(LOCKED));
+        assert_eq!(self.painted_edge_locks(), 0);
+        self.shot(shots, "03-radius-still-free");
+        self.place_dimension(self.tangent_corner_arc_probe(), [11., -22.], "25");
+        assert!(self.contains(LOCKED) && self.contains("R 25 мм"));
+        assert_eq!(self.painted_edge_locks(), 3);
+        self.assert_tangent_corner(30., 25.);
+        self.shot(shots, "04-tangent-radius-and-length-locked");
+
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self), "{:?}", self.app.status());
+        self.click_text("Применить");
+        let path = self.save_and_reopen_plate(dir);
+        let bytes = fs::read(&path).unwrap();
+        if shots.is_some() {
+            fs::write(dir.join("tangent-before-edit.part.json"), &bytes).unwrap();
+        }
+        let prior = self.app.part().unwrap().clone();
+        let tangent = *exact(&prior)
+            .relations
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find(|r| matches!(r, Relation::LineArcTangent { .. }))
+            .unwrap();
+        let Relation::LineArcTangent { arc, .. } = tangent else {
+            unreachable!()
+        };
+        self.key(Key::D, Modifiers::NONE);
+        let ([lx, ly], _) = self.tangent_corner_points();
+        self.click_sketch([lx * 0.5, ly * 0.5]);
+        self.click_text(&format!("Снять касание с дугой №{}", arc.0));
+        self.assert_tangent_corner(30., 25.);
+        assert!(self.contains("Степеней свободы: 1"));
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains(LOCKED));
+        self.edit_by_label("L 30 мм");
+        self.submit_mm("36");
+        self.assert_tangent_corner(36., 25.);
+        self.edit_by_label("R 25 мм");
+        self.submit_mm("29");
+        self.assert_tangent_corner(36., 29.);
+        assert_eq!(self.painted_edge_locks(), 3);
+        self.shot(shots, "05-reopened-length-and-radius");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self), "{:?}", self.app.status());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(self.app.undo_count(), 0);
+        self.click_text("Применить размеры");
+        assert_eq!(self.app.undo_count(), 1);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(
+            self.app.part().unwrap().to_value().unwrap(),
+            prior.to_value().unwrap()
+        );
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.key(Key::S, Modifiers::COMMAND);
+        let current = Part::from_file(&path).unwrap();
+        assert_eq!(current.features[0].id, prior.features[0].id);
+        assert_eq!(exact(&current).outer, exact(&prior).outer);
+        assert!(
+            exact(&current)
+                .relations
+                .as_ref()
+                .unwrap()
+                .items
+                .contains(&tangent)
+        );
+        assert_eq!(
+            exact(&current)
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+        let step = dir.join("tangent.step");
+        self.key(Key::E, Modifiers::COMMAND);
+        assert_eq!(self.app.dialog, Dialog::ExportStep);
+        self.app.step_path = step.display().to_string();
+        self.click_text("Экспортировать");
+        let bodies = crate::io::read_step(&mut fs::File::open(step).unwrap()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!((bodies[0].volume() - current.evaluate().unwrap().volume()).abs() < 1e-6);
+
+        // R29 shrinks the curved bottom past this tiny intersect. A display
+        // rollback must not turn the now-broken suffix into a valid edit.
+        let mut guarded = prior;
+        history::stage(
+            &mut guarded,
+            HistoryCommand::Add {
+                at: 1,
+                kind: FeatureKind::Box {
+                    size: [0.2; 3],
+                    at: [20., -9., 2.],
+                    mode: Mode::Intersect,
+                },
+            },
+        )
+        .unwrap();
+        assert!(guarded.evaluate().unwrap().volume() > 0.);
+        guarded.rollback = Some(1);
+        let guard_path = dir.join("guarded-tangent.json");
+        let guard = guarded.to_json().unwrap();
+        fs::write(&guard_path, &guard).unwrap();
+        let mut reopened = QcApp::new(None);
+        reopened.set_recent_path(dir.join("guarded-recents.json"));
+        reopened.load_part(&guard_path).unwrap();
+        self.app = reopened;
+        self.idle();
+        self.click_text("01 Выдавить");
+        self.click_text("Редактировать эскиз");
+        self.key(Key::D, Modifiers::NONE);
+        self.edit_by_label("R 25 мм");
+        self.submit_mm("29");
+        self.assert_tangent_corner(30., 29.);
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(!is_preview(self));
+        assert!(self.full.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("нарушает полную историю"))
+        }));
+        assert_eq!(self.app.undo_count(), 0);
+        assert!(!self.app.has_unsaved_changes());
+        assert_eq!(fs::read_to_string(&guard_path).unwrap(), guard);
+        assert_eq!(
+            self.app.part().unwrap().to_value().unwrap(),
+            guarded.to_value().unwrap()
+        );
+    }
+}
+
+#[test]
+fn workbench_tangent_drives_line_and_minor_arc_together_without_fake_locks() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1366, 840, None).tangent_workflow(&dir.0, None);
+}
+
+#[test]
+#[ignore = "explicit native egui/WGPU proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_tangent_wgpu_proof() {
+    let dir = PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).tangent_workflow(&dir, Some(&dir));
+}

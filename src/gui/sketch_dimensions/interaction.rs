@@ -60,14 +60,8 @@ impl DimensionDraft {
         Ok(corner)
     }
 
-    /// Equality is deliberate: the nearest entity must really be another
-    /// independent line, not an arc, a generated slot wall, or a corner.
-    pub(super) fn equal_candidate(
-        &self,
-        first: CurveId,
-        world: [f64; 2],
-        unit: f64,
-    ) -> Option<CurveId> {
+    /// A paired relation never silently chooses a point or a tied edge.
+    fn unique_curve_pick(&self, world: [f64; 2], unit: f64) -> Option<CurveId> {
         if self.near_point(world, 7.0 * unit).is_some() {
             return None;
         }
@@ -80,6 +74,16 @@ impl DimensionDraft {
         }) {
             return None;
         }
+        Some(second)
+    }
+
+    pub(super) fn equal_candidate(
+        &self,
+        first: CurveId,
+        world: [f64; 2],
+        unit: f64,
+    ) -> Option<CurveId> {
+        let second = self.unique_curve_pick(world, unit)?;
         (first != second
             && matches!(self.curves[&second], Curve::Line { .. })
             && !self
@@ -87,6 +91,33 @@ impl DimensionDraft {
                 .straight_slot()
                 .is_some_and(|(_, slot)| slot.owns_curve(second)))
         .then_some(second)
+    }
+
+    pub(super) fn tangent_candidate(
+        &self,
+        line: CurveId,
+        world: [f64; 2],
+        unit: f64,
+    ) -> Option<(CurveId, PointId)> {
+        let arc = self.unique_curve_pick(world, unit)?;
+        self.arcs.get(&arc)?;
+        let join = self.sketch.line_arc_join(line, arc).ok()?;
+        Some((arc, join.vertex()))
+    }
+
+    pub(super) fn has_tangent_neighbor(&self, line: CurveId) -> bool {
+        let Some(&Curve::Line {
+            start: a, end: b, ..
+        }) = self.curves.get(&line)
+        else {
+            return false;
+        };
+        // Only check adjacency for arcs that actually use an endpoint.
+        self.arcs.keys().copied().any(|id| {
+            matches!(self.curves[&id], Curve::Arc { start, end, .. }
+                if [a, b].into_iter().any(|p| p == start || p == end))
+                && self.sketch.line_arc_join(line, id).is_ok()
+        })
     }
 
     pub(super) fn angle_candidate(
@@ -279,12 +310,13 @@ impl SketchSession {
         let tolerance = 1.0 / f64::from(self.px_per_mm);
         let point = model.near_point(world, 7.0 * tolerance);
         let curve = model.near_curve(world, SNAP_TOLERANCE_PX * tolerance);
-        if !matches!(self.dimensions.phase, Phase::EqualSecond(_))
-            && model.sketch.straight_slot().is_some_and(|(_, slot)| {
-                point.is_some_and(|id| slot.owns_point(id))
-                    || curve.is_some_and(|id| slot.owns_curve(id))
-            })
-        {
+        if !matches!(
+            self.dimensions.phase,
+            Phase::EqualSecond(_) | Phase::TangentSecond(_)
+        ) && model.sketch.straight_slot().is_some_and(|(_, slot)| {
+            point.is_some_and(|id| slot.owns_point(id))
+                || curve.is_some_and(|id| slot.owns_curve(id))
+        }) {
             self.redirect_owned_slot();
             return true;
         }
@@ -341,6 +373,23 @@ impl SketchSession {
                     self.message = Some(
                         "Не удалось связать длины. Проверьте размеры обоих отрезков и форму контура.".into(),
                     );
+                } else {
+                    self.fit_dimensions_if_needed(rect);
+                }
+            }
+            Phase::TangentSecond(line) => {
+                let Some((arc, _)) = model.tangent_candidate(line, world, tolerance) else {
+                    self.message = Some(
+                        "Щёлкните по соседней дуге с общей вершиной, не по точке или пазу.".into(),
+                    );
+                    return true;
+                };
+                if model.relations().iter().any(|row| {
+                    matches!(*row, Relation::LineArcTangent { line: l, arc: a, .. } if l == line && a == arc)
+                }) {
+                    self.message = Some("Этот отрезок уже связан касанием с дугой.".into());
+                } else if self.solve_dimension(RelationEdit::AddLineArcTangent { line, arc }, None).is_err() {
+                    self.message = Some("Касание не применено. Нужна малая дуга без разворота; проверьте размеры и другие связи.".into());
                 } else {
                     self.fit_dimensions_if_needed(rect);
                 }
@@ -482,6 +531,10 @@ impl SketchSession {
             } else {
                 self.cancel_placement();
             }
+            return true;
+        }
+        if matches!(self.dimensions.phase, Phase::TangentSecond(_)) && pressed(egui::Key::Enter) {
+            self.message = Some("Сначала щёлкните по дуге для касания.".into());
             return true;
         }
         if matches!(

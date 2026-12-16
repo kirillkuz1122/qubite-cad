@@ -49,6 +49,11 @@ pub enum RelationEdit {
         arc: CurveId,
         mm: f64,
     },
+    /// Join an existing straight line to an exact minor arc without fixing either.
+    AddLineArcTangent {
+        line: CurveId,
+        arc: CurveId,
+    },
     /// Insert one isolated horizontal cutout in an existing straight profile.
     AddStraightSlot {
         left_center: [f64; 2],
@@ -241,6 +246,17 @@ impl RelationEdit {
                 }
                 Relation::ArcRadius { id, arc, mm, side }
             }
+            Self::AddLineArcTangent { line, arc } => {
+                let join = sketch.line_arc_join(line, arc)?;
+                let side = tangent::saved_side(sketch, join)?;
+                Relation::LineArcTangent {
+                    id,
+                    line,
+                    arc,
+                    vertex: join.vertex(),
+                    side,
+                }
+            }
             Self::AddStraightSlot {
                 left_center,
                 width_mm,
@@ -429,6 +445,7 @@ impl ExactSketch {
                 }
                 RelationEdit::SetAngle { .. }
                 | RelationEdit::AddEqualLength { .. }
+                | RelationEdit::AddLineArcTangent { .. }
                 | RelationEdit::AddStraightSlot { .. }
                 | RelationEdit::SetSlotDimension { .. }
                 | RelationEdit::SetSlotCenter { .. } => true,

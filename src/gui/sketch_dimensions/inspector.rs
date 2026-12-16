@@ -24,6 +24,7 @@ impl SketchSession {
             Phase::Pick => "Отрезок, дуга, окружность или две точки".into(),
             Phase::FirstPoint(_) => "Укажите вторую точку".into(),
             Phase::EqualSecond(_) => "Укажите второй отрезок равной длины · Esc отменить".into(),
+            Phase::TangentSecond(_) => "Укажите дугу для касания · Esc отменить".into(),
             Phase::AngleSecond(_) => "Щёлкните по соседнему отрезку с общей вершиной".into(),
             Phase::Place(Reference::Angle(_)) => {
                 "Угол между отрезками · щёлкните, где поставить дугу".into()
@@ -143,6 +144,17 @@ impl SketchSession {
                 _ => None,
             })
             .collect();
+        let tangents: Vec<_> = model
+            .relations()
+            .iter()
+            .filter_map(|r| match *r {
+                Relation::LineArcTangent {
+                    id, line: l, arc, ..
+                } if l == line => Some((id, arc)),
+                _ => None,
+            })
+            .collect();
+        let tangent_available = model.has_tangent_neighbor(line);
         let mut chosen = None;
         let options = [
             (
@@ -199,11 +211,30 @@ impl SketchSession {
                 self.message = None;
                 self.dimensions.phase = Phase::EqualSecond(line);
             }
+            if tangent_available && ui
+                .add(egui::Button::image_and_text(studio_icons::Icon::Circle.image(ui, 14., c.text), "Касание"))
+                .on_hover_text("Сгладить стык прямого отрезка и малой дуги. Длины и радиус остаются отдельными размерами.")
+                .clicked()
+            {
+                self.message = None;
+                self.dimensions.phase = Phase::TangentSecond(line);
+            }
         });
         for (id, other) in links {
             let remove = ui
                 .small_button(format!("Снять равенство с №{}", other.0))
                 .on_hover_text("Оба отрезка сохранят длину, но станут независимыми.");
+            if remove.hovered() {
+                self.dimensions.hovered = Some(id);
+            }
+            if remove.clicked() {
+                chosen = Some(RelationEdit::Remove(id));
+            }
+        }
+        for (id, arc) in tangents {
+            let remove = ui
+                .small_button(format!("Снять касание с дугой №{}", arc.0))
+                .on_hover_text("Снять только касание, не меняя положение и размеры.");
             if remove.hovered() {
                 self.dimensions.hovered = Some(id);
             }

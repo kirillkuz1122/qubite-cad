@@ -2,7 +2,7 @@
 //! H/V identities. Signed, local-axis dimensions connect those classes by
 //! offsets. Each connected component has just one translation variable,
 //! removed by a fixed coordinate or a formula. True lengths, adjacent
-//! angles, equal segment lengths and limited arc radii share the remaining chart.
+//! angles, equal segment lengths, tangency and arc radii share the remaining chart.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -70,6 +70,13 @@ pub enum Constraint {
     ArcRadius {
         arc: CurveId,
         mm: f64,
+        side: super::ArcSide,
+    },
+    /// Smooth continuation at a shared vertex of a line and a minor arc.
+    LineArcTangent {
+        line: CurveId,
+        arc: CurveId,
+        vertex: PointId,
         side: super::ArcSide,
     },
     StraightSlot {
@@ -298,6 +305,16 @@ pub enum ConstraintError {
     ArcRadiusUnsupported { arc: CurveId, reason: &'static str },
     #[error("could not solve the radius of arc #{} in its original minor branch", arc.0)]
     ArcRadiusDidNotConverge { arc: CurveId },
+    #[error("unsupported tangency between line #{} and arc #{}: {reason}", line.0, arc.0)]
+    TangentBranch {
+        line: CurveId,
+        arc: CurveId,
+        reason: &'static str,
+    },
+    #[error("the tangency between line #{} and arc #{} is fixed or a connected equation is redundant", line.0, arc.0)]
+    DependentTangency { line: CurveId, arc: CurveId },
+    #[error("could not make line #{} smooth with arc #{} on its original minor branch", line.0, arc.0)]
+    TangentDidNotConverge { line: CurveId, arc: CurveId },
     #[error("equations are consistent, but resulting profile is invalid: {0}")]
     InvalidProfile(#[source] CadError),
 }
@@ -463,6 +480,7 @@ fn solve_system(
     }
     let mut nonlinear_rows = Vec::new();
     let mut arc_radii = BTreeSet::new();
+    let mut tangent_joins = BTreeSet::new();
     for &constraint in constraints {
         match constraint {
             Constraint::Fixed { point, xy } => {
@@ -540,6 +558,30 @@ fn solve_system(
                     points: [point_index(a)?, point_index(t)?, point_index(b)?],
                     mm,
                     side,
+                });
+            }
+            Constraint::LineArcTangent {
+                line,
+                arc,
+                vertex,
+                side,
+            } => {
+                let join = super::tangent::verified_join(sketch, line, arc, vertex)
+                    .map_err(|error| invalid(error.to_string()))?;
+                if !tangent_joins.insert((line, arc, vertex)) {
+                    return Err(ConstraintError::DependentTangency { line, arc });
+                }
+                let [l, a, t, b] = join.points();
+                nonlinear_rows.push(nonlinear::Equation::LineArcTangent {
+                    line,
+                    arc,
+                    points: [
+                        point_index(l)?,
+                        point_index(a)?,
+                        point_index(t)?,
+                        point_index(b)?,
+                    ],
+                    side: join.orient_side(side),
                 });
             }
             Constraint::StraightSlot { slot } => {
@@ -636,6 +678,25 @@ fn solve_system(
                 // Impose the new hard X/Y rows only if their seed still
                 // lies on the same regular branch of each saved corner.
                 return Err(ConstraintError::AngleBranch { sides });
+            }
+            if let nonlinear::Equation::LineArcTangent {
+                line,
+                arc,
+                points,
+                side,
+            } = row
+            {
+                let before = points.map(|i| sketch.points[i].xy);
+                let after = points.map(|i| xy[i]);
+                if super::tangent::sample(before, side).is_none()
+                    || (before != after && !super::tangent::stays_on_branch(before, after, side))
+                {
+                    return Err(ConstraintError::TangentBranch {
+                        line,
+                        arc,
+                        reason: "the new hard X/Y constraints leave the regular minor/smooth branch",
+                    });
+                }
             }
             if let nonlinear::Equation::ArcRadius {
                 arc, points, side, ..

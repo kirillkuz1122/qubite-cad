@@ -521,6 +521,21 @@ impl SketchSession {
                         c.success,
                     );
                 }
+            } else if let Some(arc) = model.arcs.get(&id).map(|a| &a.geometry)
+                && arc.radius * arc.sweep.abs() * f64::from(self.px_per_mm) > 44.
+            {
+                // Put the badge next to the actual sweep, not the invisible
+                // complementary circle or the radius callout at its midpoint.
+                let theta = arc.start_angle + arc.sweep * 0.34;
+                let (sin, cos) = theta.sin_cos();
+                let [x, y] = arc.center;
+                let edge = self.to_screen(rect, [x + arc.radius * cos, y + arc.radius * sin]);
+                let center = self.to_screen(rect, [x, y]);
+                lock(
+                    painter,
+                    edge + (edge - center).normalized() * 12.,
+                    c.success,
+                );
             }
         }
         for &relation in model.relations() {
@@ -606,6 +621,29 @@ impl SketchSession {
                     }
                 }
             }
+            if let Relation::LineArcTangent {
+                id,
+                line,
+                arc,
+                vertex,
+                ..
+            } = relation
+                && let Curve::Line { start, end, .. } = model.curves[&line]
+            {
+                if self.dimensions.hovered == Some(id) {
+                    curve_marker(line);
+                    curve_marker(arc);
+                }
+                let tip = if start == vertex { end } else { start };
+                let [a, b] = [vertex, tip].map(|p| self.to_screen(rect, model.points[&p]));
+                if a.distance(b) > 33. {
+                    let along = (b - a).normalized();
+                    let edge = a + along * 17.;
+                    let stroke = Stroke::new(1.6, c.accent);
+                    painter.circle_stroke(edge + along.rot90() * 5., 4., stroke);
+                    painter.line_segment([edge - along * 6., edge + along * 6.], stroke);
+                }
+            }
         }
         let mut angle_hint = None;
         if self.editor.tool == SketchTool::Dimension {
@@ -616,6 +654,7 @@ impl SketchSession {
                     point_marker(b);
                 }
                 Phase::EqualSecond(id)
+                | Phase::TangentSecond(id)
                 | Phase::AngleSecond(id)
                 | Phase::Place(
                     Reference::Curve(id) | Reference::Projection(id) | Reference::Length(id),
@@ -635,6 +674,15 @@ impl SketchSession {
                     && let Some(second) = model.equal_candidate(first, world, unit)
                 {
                     curve_marker(second);
+                    painter
+                        .ctx()
+                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if let Phase::TangentSecond(line) = self.dimensions.phase
+                    && let Some((arc, vertex)) = model.tangent_candidate(line, world, unit)
+                {
+                    curve_marker(arc);
+                    point_marker(vertex);
                     painter
                         .ctx()
                         .set_cursor_icon(egui::CursorIcon::PointingHand);

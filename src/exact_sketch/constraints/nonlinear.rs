@@ -1,12 +1,12 @@
 //! Bounded solve in the affine chart left by exact X/Y constraints.
-//! True and equal lengths, corner angles and arc radii share the same
+//! Lengths, angles, line-arc tangents and arc radii share the same
 //! weighted QR and rank logic. Each free (axis, component) is one unknown.
 
 mod affine;
 
 use std::collections::BTreeMap;
 
-use super::super::{ArcSide, MIN_LENGTH, angles, arcs};
+use super::super::{ArcSide, MIN_LENGTH, angles, arcs, tangent};
 use super::{ConstraintError, CurveId, EqualityClasses, MAX_COORD_MM, valid_coord};
 
 /// Additional bounds only for the nonlinear path, not for existing sketches.
@@ -110,6 +110,12 @@ pub(in crate::exact_sketch) enum Equation {
         mm: f64,
         side: ArcSide,
     },
+    LineArcTangent {
+        line: CurveId,
+        arc: CurveId,
+        points: [usize; 4],
+        side: ArcSide,
+    },
 }
 
 impl Equation {
@@ -117,16 +123,20 @@ impl Equation {
         matches!(self, Self::Length { .. })
     }
 
-    fn pairs(self) -> ([usize; 2], Option<[usize; 2]>) {
+    fn pairs(self) -> [Option<[usize; 2]>; 3] {
         match self {
-            Self::EqualLength { pairs: [a, b], .. } => (a, Some(b)),
-            Self::Length { pair, .. } => (pair, None),
+            Self::EqualLength { pairs: [a, b], .. } => [Some(a), Some(b), None],
+            Self::Length { pair, .. } => [Some(pair), None, None],
             Self::Angle {
                 points: [a, o, b], ..
-            } => ([o, a], Some([o, b])),
+            } => [Some([o, a]), Some([o, b]), None],
             Self::ArcRadius {
                 points: [a, t, ..], ..
-            } => ([a, t], None),
+            } => [Some([a, t]), None, None],
+            Self::LineArcTangent {
+                points: [l, a, t, b],
+                ..
+            } => [Some([a, l]), Some([a, t]), Some([a, b])],
         }
     }
 
@@ -136,6 +146,9 @@ impl Equation {
                 equal_lengths(pairs.map(|pair| pair.map(|i| positions[i])))
             }
             Self::Length { pair, mm, .. } => matches(pair.map(|i| positions[i]), mm),
+            Self::LineArcTangent { points, side, .. } => {
+                tangent::matches(points.map(|i| positions[i]), side)
+            }
             Self::Angle {
                 points, signed_deg, ..
             } => angles::matches(points.map(|i| positions[i]), signed_deg),
@@ -151,6 +164,9 @@ impl Equation {
             Self::Length { line, .. } => ConstraintError::LengthDidNotConverge { line },
             Self::Angle { sides, .. } => ConstraintError::AngleDidNotConverge { sides },
             Self::ArcRadius { arc, .. } => ConstraintError::ArcRadiusDidNotConverge { arc },
+            Self::LineArcTangent { line, arc, .. } => {
+                ConstraintError::TangentDidNotConverge { line, arc }
+            }
         }
     }
 
@@ -239,6 +255,27 @@ impl Equation {
                 }
                 if at.rad.is_sign_positive() != signed_deg.is_sign_positive() {
                     return Err(ConstraintError::AngleBranch { sides });
+                }
+            }
+            Self::LineArcTangent {
+                line,
+                arc,
+                points,
+                side,
+            } => {
+                if tangent::sample(points.map(|i| positions[i]), side).is_none() {
+                    return Err(ConstraintError::TangentBranch {
+                        line,
+                        arc,
+                        reason: "not a regular minor arc or smooth continuation",
+                    });
+                }
+                if !has_support {
+                    return if self.materialized(positions) {
+                        Err(ConstraintError::DependentTangency { line, arc })
+                    } else {
+                        Err(self.did_not_converge())
+                    };
                 }
             }
             Self::ArcRadius {
@@ -364,9 +401,10 @@ pub(in crate::exact_sketch) fn run(
     let mut components = EqualityClasses::new(positions.len() * 2);
     let mut supports = Vec::with_capacity(equations.len());
     for &eq in equations {
-        let (pair, other) = eq.pairs();
-        let mut support: Vec<_> = std::iter::once(pair)
-            .chain(other)
+        let mut support: Vec<_> = eq
+            .pairs()
+            .into_iter()
+            .flatten()
             .flat_map(|pair| {
                 let [a, b] = pair.map(|i| groups[i]);
                 (0..2).flat_map(move |axis| terms(axis, a[axis], b[axis], 1.0).map(|(v, _)| v))
@@ -521,6 +559,12 @@ enum Row {
         mm: f64,
         side: ArcSide,
     },
+    LineArcTangent {
+        equation: Equation,
+        points: [[Coordinate; 2]; 4],
+        side: ArcSide,
+        scale_mm: f64,
+    },
 }
 
 impl Row {
@@ -553,6 +597,17 @@ impl Row {
                     scale_mm: at.short_ray_mm,
                 })
             }
+            Equation::LineArcTangent { points, side, .. } => {
+                let points = points.map(at);
+                let seed = points.map(|p| p.map(|c| c.origin));
+                let got = tangent::sample(seed, side).ok_or_else(|| eq.did_not_converge())?;
+                Ok(Self::LineArcTangent {
+                    equation: eq,
+                    points,
+                    side,
+                    scale_mm: got.scale_mm,
+                })
+            }
             Equation::ArcRadius {
                 points, mm, side, ..
             } => Ok(Self::ArcRadius {
@@ -569,7 +624,8 @@ impl Row {
             Self::Length { equation, .. }
             | Self::EqualLength { equation, .. }
             | Self::Angle { equation, .. }
-            | Self::ArcRadius { equation, .. } => equation,
+            | Self::ArcRadius { equation, .. }
+            | Self::LineArcTangent { equation, .. } => equation,
         }
     }
 
@@ -580,6 +636,7 @@ impl Row {
             Equation::Angle { sides, .. } => (sides, 0),
             Equation::EqualLength { lines, .. } => (lines, 1),
             Equation::ArcRadius { arc, .. } => ([arc, CurveId(0)], 0),
+            Equation::LineArcTangent { line, arc, .. } => ([line, arc], 2),
         }
     }
 
@@ -606,6 +663,10 @@ impl Row {
         {
             let positions = |q: &[f64]| points.map(|p| p.map(|c| c.at(q)));
             return angles::stays_on_branch(positions(previous), positions(trial), *wanted_rad);
+        }
+        if let Self::LineArcTangent { points, side, .. } = self {
+            let at = |q: &[f64]| points.map(|p| p.map(|c| c.at(q)));
+            return tangent::stays_on_branch(at(previous), at(trial), *side);
         }
         // For ArcRadius the two chord endpoints are constant. The valid
         // minor-arc side is an open half-disk with the chord as diameter,
@@ -701,6 +762,30 @@ impl Row {
                     // Diagnose in the scale of the final set of rays,
                     // not in a chart based on their pre-edit sizes.
                     rank_scale: got.short_ray_mm / scale_mm,
+                    gradient,
+                })
+            }
+            Self::LineArcTangent {
+                equation,
+                points,
+                side,
+                scale_mm,
+            } => {
+                let got = tangent::sample(points.map(|p| p.map(|c| c.at(x))), side)
+                    .ok_or_else(|| equation.did_not_converge())?;
+                let mut gradient = vec![0.; x.len()];
+                for (controls, derivative) in points.into_iter().zip(got.gradient) {
+                    for (control, v) in controls.into_iter().zip(derivative) {
+                        if let Some((i, w)) = control.delta {
+                            gradient[i] += v * w * scale_mm;
+                        }
+                    }
+                }
+                Ok(Sample {
+                    residual: got.rad * scale_mm,
+                    tolerance: got.tolerance_rad * scale_mm,
+                    rank_margin: 8.0 * got.tolerance_rad.sqrt(),
+                    rank_scale: got.scale_mm / scale_mm,
                     gradient,
                 })
             }
@@ -816,7 +901,12 @@ fn solve(rows: &[Row], variables: usize) -> Result<Analysis, ConstraintError> {
     analyze_samples(rows, x, &samples)
 }
 fn singular(rows: &[Row]) -> ConstraintError {
-    if let Some(arc) = rows.iter().find_map(|row| match row.equation() {
+    if let Some((line, arc)) = rows.iter().find_map(|row| match row.equation() {
+        Equation::LineArcTangent { line, arc, .. } => Some((line, arc)),
+        _ => None,
+    }) {
+        ConstraintError::DependentTangency { line, arc }
+    } else if let Some(arc) = rows.iter().find_map(|row| match row.equation() {
         Equation::ArcRadius { arc, .. } => Some(arc),
         _ => None,
     }) {

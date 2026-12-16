@@ -10,7 +10,7 @@ use super::{
         Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, line_points, nonlinear, span_matches,
         valid_span,
     },
-    slots, valid_coord, valid_radius,
+    slots, tangent, valid_coord, valid_radius,
 };
 use crate::error::CadError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +92,14 @@ pub enum Relation {
         mm: f64,
         side: ArcSide,
     },
+    /// Stable line, minor arc and shared anchor. Side is independent of winding.
+    LineArcTangent {
+        id: RelationId,
+        line: CurveId,
+        arc: CurveId,
+        vertex: PointId,
+        side: ArcSide,
+    },
     StraightSlot {
         id: RelationId,
         slot: StraightSlot,
@@ -111,6 +119,7 @@ impl Relation {
             | Self::Angle { id, .. }
             | Self::Radius { id, .. }
             | Self::ArcRadius { id, .. }
+            | Self::LineArcTangent { id, .. }
             | Self::StraightSlot { id, .. } => id,
         }
     }
@@ -160,6 +169,18 @@ impl Relation {
             },
             Self::Radius { circle, mm, .. } => Constraint::Radius { circle, mm },
             Self::ArcRadius { arc, mm, side, .. } => Constraint::ArcRadius { arc, mm, side },
+            Self::LineArcTangent {
+                line,
+                arc,
+                vertex,
+                side,
+                ..
+            } => Constraint::LineArcTangent {
+                line,
+                arc,
+                vertex,
+                side,
+            },
             Self::StraightSlot { slot, .. } => Constraint::StraightSlot { slot },
         }
     }
@@ -260,6 +281,18 @@ impl ExactSketch {
                     }
                     continue;
                 }
+                Relation::LineArcTangent {
+                    line, arc, vertex, ..
+                } => {
+                    let prior = tangent::verified_join(self, line, arc, vertex)?;
+                    if tangent::verified_join(replacement, line, arc, vertex).ok() != Some(prior) {
+                        return Err(bad(format!(
+                            "saved relation #{}: bound tangent anchors cannot be replaced by a feature edit",
+                            relation.id().0
+                        )));
+                    }
+                    continue;
+                }
                 Relation::StraightSlot { .. } => {
                     slots::owned_slot(replacement, std::iter::once(relation.equation()))?;
                     continue;
@@ -353,6 +386,7 @@ impl ExactSketch {
         let mut length_pairs = BTreeSet::new();
         let mut angle_pairs = BTreeSet::new();
         let mut arc_radii = BTreeSet::new();
+        let mut tangent_joins = BTreeSet::new();
         for &relation in &relations.items {
             let id = relation.id();
             let issue = |message: String| bad(format!("saved relation #{}: {message}", id.0));
@@ -508,6 +542,36 @@ impl ExactSketch {
                         arc,
                         points: [i, j, k],
                         mm,
+                        side,
+                    });
+                }
+                Constraint::LineArcTangent {
+                    line,
+                    arc,
+                    vertex,
+                    side,
+                } => {
+                    let join = tangent::verified_join(self, line, arc, vertex)
+                        .map_err(|e| issue(e.to_string()))?;
+                    if !tangent_joins.insert((line, arc, vertex)) {
+                        return Err(issue("duplicate tangency on the same line and arc".into()));
+                    }
+                    if nonlinear_rows.len() >= nonlinear::MAX_NONLINEAR_ROWS {
+                        return Err(issue("too many combined nonlinear constraints".into()));
+                    }
+                    let [l, a, t, b] = join.points();
+                    let [(i, l), (j, a), (k, t), (m, b)] = [xy(l)?, xy(a)?, xy(t)?, xy(b)?];
+                    let side = join.orient_side(side);
+                    if !tangent::matches([l, a, t, b], side) {
+                        return Err(issue(format!(
+                            "line #{} is not a smooth continuation of arc #{} on the saved minor branch",
+                            line.0, arc.0
+                        )));
+                    }
+                    nonlinear_rows.push(nonlinear::Equation::LineArcTangent {
+                        line,
+                        arc,
+                        points: [i, j, k, m],
                         side,
                     });
                 }
