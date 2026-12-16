@@ -61,6 +61,7 @@ struct Moving {
     /// Indices in the canonical stable-point array, in drawing direction.
     lines: Vec<[usize; 2]>,
     target: [f64; 2],
+    ghost_handle: [f64; 2],
     ghost: Option<Vec<SketchEntity>>,
 }
 
@@ -119,15 +120,18 @@ impl VertexDrag {
             return None;
         };
         let [a, b] = axes;
+        let p = if drag.ghost.is_some() {
+            drag.ghost_handle
+        } else {
+            drag.plan.origin()
+        };
         let note = match drag.plan.free_axes() {
             [true, false] => format!("Свободна ось {a}"),
             [false, true] => format!("Свободна ось {b}"),
+            _ if drag.ghost.is_some() && point_distance(p, drag.target) > SKETCH_JOIN_TOL => {
+                format!("По связям: {a} {:.2} · {b} {:.2} мм", p[0], p[1])
+            }
             _ => "Перенос вершины".into(),
-        };
-        let p = if drag.ghost.is_some() {
-            drag.target
-        } else {
-            drag.plan.origin()
         };
         Some((p, note))
     }
@@ -138,7 +142,7 @@ fn movement_error(error: AnchorMoveError) -> Option<String> {
         AnchorMoveError::NoMovement => return None,
         AnchorMoveError::Locked(_) => "Вершина закреплена: нет свободной оси.".into(),
         AnchorMoveError::Unsupported =>
-            "Перенос доступен для замкнутого контура из отрезков без отверстий и нелинейных размеров.".into(),
+            "Перенос доступен для замкнутого контура из отрезков без отверстий и нелинейных размеров. Для равных отрезков задайте горизонталь или вертикаль.".into(),
         AnchorMoveError::NotVertex(_) => "Не удалось однозначно найти вершину контура.".into(),
         AnchorMoveError::OutsideBounds => "Перенос выходит за пределы координат эскиза.".into(),
         AnchorMoveError::ReversedContour => "Перенос меняет направление обхода контура.".into(),
@@ -204,6 +208,7 @@ impl SketchSession {
             plan,
             lines,
             target,
+            ghost_handle: target,
             ghost: None,
         })
     }
@@ -411,11 +416,15 @@ impl SketchSession {
             }
             if target != drag.target {
                 drag.target = target;
-                drag.ghost = drag
-                    .plan
-                    .preview_points(target)
-                    .ok()
-                    .map(|points| drag.line_entities(&points));
+                drag.ghost = drag.plan.preview_points(target).ok().map(|points| {
+                    // Linked sides may project a pointer onto a diagonal.
+                    // Report the actual handle rather than the cursor.
+                    drag.ghost_handle = points
+                        .iter()
+                        .find(|p| p.id == drag.point)
+                        .map_or(drag.plan.origin(), |p| p.xy);
+                    drag.line_entities(&points)
+                });
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }

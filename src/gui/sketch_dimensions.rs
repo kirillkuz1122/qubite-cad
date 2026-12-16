@@ -569,6 +569,7 @@ enum Phase {
     Pick,
     Fix,
     FirstPoint(PointId),
+    EqualSecond(CurveId),
     AngleSecond(CurveId),
     Place(Reference),
     Input(EditField),
@@ -859,7 +860,11 @@ impl SketchSession {
         self.check_slot_input()?;
         if matches!(
             self.dimensions.phase,
-            Phase::FirstPoint(_) | Phase::AngleSecond(_) | Phase::Place(_) | Phase::Input(_)
+            Phase::FirstPoint(_)
+                | Phase::AngleSecond(_)
+                | Phase::EqualSecond(_)
+                | Phase::Place(_)
+                | Phase::Input(_)
         ) {
             return Err("Подтвердите размер клавишей Enter или отмените его клавишей Esc.".into());
         }

@@ -577,6 +577,36 @@ impl SketchSession {
                 }
             }
         };
+        // Matched ticks belong to the geometry, not to a numeric dimension.
+        // Hovering the selected link in the panel reveals its exact pair.
+        for &relation in model.relations() {
+            if let Relation::EqualLength { id, first, second } = relation {
+                let picked = matches!(self.dimensions.phase,
+                    Phase::Place(Reference::Curve(line) | Reference::Projection(line) | Reference::Length(line))
+                    if line == first || line == second);
+                for line in [first, second] {
+                    if self.dimensions.hovered == Some(id)
+                        || (picked && self.dimensions.hovered.is_none())
+                    {
+                        curve_marker(line);
+                    }
+                    if let Curve::Line { start, end, .. } = model.curves[&line] {
+                        let [a, b] = [start, end].map(|p| self.to_screen(rect, model.points[&p]));
+                        if a.distance(b) > 44. {
+                            let axis = (b - a).normalized();
+                            let normal = axis.rot90() * 4.5;
+                            for d in [-2., 2.] {
+                                let pos = a.lerp(b, 0.35) + axis * d;
+                                painter.line_segment(
+                                    [pos - normal, pos + normal],
+                                    Stroke::new(1.6, c.accent),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut angle_hint = None;
         if self.editor.tool == SketchTool::Dimension {
             match self.dimensions.phase {
@@ -585,7 +615,8 @@ impl SketchSession {
                     point_marker(a);
                     point_marker(b);
                 }
-                Phase::AngleSecond(id)
+                Phase::EqualSecond(id)
+                | Phase::AngleSecond(id)
                 | Phase::Place(
                     Reference::Curve(id) | Reference::Projection(id) | Reference::Length(id),
                 ) => curve_marker(id),
@@ -600,6 +631,14 @@ impl SketchSession {
             if let Some(pos) = hover {
                 let world = self.to_world(rect, pos);
                 let unit = 1.0 / f64::from(self.px_per_mm);
+                if let Phase::EqualSecond(first) = self.dimensions.phase
+                    && let Some(second) = model.equal_candidate(first, world, unit)
+                {
+                    curve_marker(second);
+                    painter
+                        .ctx()
+                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 let candidate = match self.dimensions.phase {
                     Phase::AngleSecond(first) => model
                         .angle_candidate(first, world, unit, true)

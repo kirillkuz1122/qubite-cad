@@ -28,6 +28,11 @@ pub enum RelationEdit {
         line: CurveId,
         mm: f64,
     },
+    /// Keep two straight segments equal as other dimensions change.
+    AddEqualLength {
+        first: CurveId,
+        second: CurveId,
+    },
     /// A positive principal angle; the current corner supplies its sign.
     AddAngle {
         first: CurveId,
@@ -195,6 +200,16 @@ impl RelationEdit {
                     return Err(bad("invalid straight-line length"));
                 }
                 Relation::Length { id, line, mm }
+            }
+            Self::AddEqualLength { first, second } => {
+                if first == second {
+                    return Err(bad("pick two distinct segments for equal length"));
+                }
+                Relation::EqualLength {
+                    id,
+                    first: first.min(second),
+                    second: first.max(second),
+                }
             }
             Self::AddAngle { first, second, deg } => {
                 let corner = sketch.straight_corner(first, second)?;
@@ -413,6 +428,7 @@ impl ExactSketch {
                     true
                 }
                 RelationEdit::SetAngle { .. }
+                | RelationEdit::AddEqualLength { .. }
                 | RelationEdit::AddStraightSlot { .. }
                 | RelationEdit::SetSlotDimension { .. }
                 | RelationEdit::SetSlotCenter { .. } => true,

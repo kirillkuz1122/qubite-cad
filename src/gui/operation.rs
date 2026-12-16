@@ -472,8 +472,10 @@ impl QcApp {
                 };
                 let operation = if update.moves_vertex() {
                     "Перемещение"
-                } else {
+                } else if update.changes_slot() {
                     "Правка паза"
+                } else {
+                    "Правка связанных отрезков"
                 };
                 return Err(CadError::InvalidParameter(format!(
                     "{operation} нарушает полную историю: {reason}"

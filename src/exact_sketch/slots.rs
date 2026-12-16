@@ -180,6 +180,9 @@ impl StraightSlot {
             Constraint::PointDimension { start, end, .. } => {
                 self.owns_point(start) || self.owns_point(end)
             }
+            Constraint::EqualLength { first, second } => {
+                self.owns_curve(first) || self.owns_curve(second)
+            }
             Constraint::Angle {
                 first,
                 second,

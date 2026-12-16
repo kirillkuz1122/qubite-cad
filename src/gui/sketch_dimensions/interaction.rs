@@ -60,6 +60,35 @@ impl DimensionDraft {
         Ok(corner)
     }
 
+    /// Equality is deliberate: the nearest entity must really be another
+    /// independent line, not an arc, a generated slot wall, or a corner.
+    pub(super) fn equal_candidate(
+        &self,
+        first: CurveId,
+        world: [f64; 2],
+        unit: f64,
+    ) -> Option<CurveId> {
+        if self.near_point(world, 7.0 * unit).is_some() {
+            return None;
+        }
+        let second = self.near_curve(world, SNAP_TOLERANCE_PX * unit)?;
+        let distance = self.curve_distance(self.curves[&second], world);
+        // Two nearby edges are easy to mis-pick. Ask for a more precise
+        // click or a zoom rather than resolve a tie by arbitrary curve ID.
+        if self.curves.iter().any(|(&id, &curve)| {
+            id != second && self.curve_distance(curve, world) <= distance + unit
+        }) {
+            return None;
+        }
+        (first != second
+            && matches!(self.curves[&second], Curve::Line { .. })
+            && !self
+                .sketch
+                .straight_slot()
+                .is_some_and(|(_, slot)| slot.owns_curve(second)))
+        .then_some(second)
+    }
+
     pub(super) fn angle_candidate(
         &self,
         first: CurveId,
@@ -250,10 +279,12 @@ impl SketchSession {
         let tolerance = 1.0 / f64::from(self.px_per_mm);
         let point = model.near_point(world, 7.0 * tolerance);
         let curve = model.near_curve(world, SNAP_TOLERANCE_PX * tolerance);
-        if model.sketch.straight_slot().is_some_and(|(_, slot)| {
-            point.is_some_and(|id| slot.owns_point(id))
-                || curve.is_some_and(|id| slot.owns_curve(id))
-        }) {
+        if !matches!(self.dimensions.phase, Phase::EqualSecond(_))
+            && model.sketch.straight_slot().is_some_and(|(_, slot)| {
+                point.is_some_and(|id| slot.owns_point(id))
+                    || curve.is_some_and(|id| slot.owns_curve(id))
+            })
+        {
             self.redirect_owned_slot();
             return true;
         }
@@ -290,6 +321,28 @@ impl SketchSession {
                     self.message = None;
                 } else {
                     self.message = Some("Выберите вторую точку или центр окружности.".into());
+                }
+            }
+            Phase::EqualSecond(first) => {
+                let Some(second) = model.equal_candidate(first, world, tolerance) else {
+                    self.message =
+                        Some("Щёлкните по другому прямому отрезку, не по вершине или пазу.".into());
+                    return true;
+                };
+                if model.relations().iter().any(|row| {
+                    matches!(*row, Relation::EqualLength { first: a, second: b, .. }
+                        if [a, b] == [first.min(second), first.max(second)])
+                }) {
+                    self.message = Some("Эти отрезки уже связаны равенством длин.".into());
+                } else if self
+                    .solve_dimension(RelationEdit::AddEqualLength { first, second }, None)
+                    .is_err()
+                {
+                    self.message = Some(
+                        "Не удалось связать длины. Проверьте размеры обоих отрезков и форму контура.".into(),
+                    );
+                } else {
+                    self.fit_dimensions_if_needed(rect);
                 }
             }
             Phase::AngleSecond(first) => {
@@ -431,7 +484,11 @@ impl SketchSession {
             }
             return true;
         }
-        if matches!(self.dimensions.phase, Phase::AngleSecond(_)) && pressed(egui::Key::Enter) {
+        if matches!(
+            self.dimensions.phase,
+            Phase::AngleSecond(_) | Phase::EqualSecond(_)
+        ) && pressed(egui::Key::Enter)
+        {
             self.message = Some("Сначала щёлкните по второму отрезку.".into());
             return true;
         }

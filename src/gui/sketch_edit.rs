@@ -185,6 +185,7 @@ pub(in crate::gui) struct SavedSketchUpdate {
     kind: FeatureKind,
     source: Option<serde_json::Value>,
     intent: ChangeIntent,
+    linked_lengths: bool,
 }
 
 enum ChangeIntent {
@@ -213,14 +214,14 @@ impl SavedSketchUpdate {
             if edits.iter().any(|edit| matches!(edit, SketchEditIntent::MoveAnchor(_))))
     }
 
-    fn changes_slot(&self) -> bool {
+    pub(in crate::gui) fn changes_slot(&self) -> bool {
         matches!(&self.intent, ChangeIntent::Canvas(edits) if edits.iter().any(|edit|
             matches!(edit, SketchEditIntent::Relation(RelationEdit::AddStraightSlot { .. }
                 | RelationEdit::SetSlotDimension { .. } | RelationEdit::SetSlotCenter { .. }))))
     }
 
     pub(in crate::gui) fn requires_full_history(&self) -> bool {
-        self.moves_vertex() || self.changes_slot()
+        self.moves_vertex() || self.changes_slot() || self.linked_lengths
     }
 
     pub(in crate::gui) fn preview_title(&self) -> &'static str {
@@ -632,6 +633,13 @@ impl SavedSketchEdit {
                 "Профиль изменился. Откройте редактирование заново.",
             ));
         }
+        let linked = |model: &ExactSketch| {
+            model
+                .relations
+                .iter()
+                .flat_map(|set| &set.items)
+                .any(|row| matches!(row, Relation::EqualLength { .. }))
+        };
         if let Some(dimensions) = dimensions.filter(|draft| !draft.edits.is_empty()) {
             if self.auxiliary_open() || self.has_pending_numbers() {
                 return Err(invalid("Сначала примените или отмените другую правку."));
@@ -640,6 +648,14 @@ impl SavedSketchEdit {
             return Ok(SavedSketchUpdate {
                 feature_id: self.feature_id,
                 kind,
+                linked_lengths: linked(&self.base)
+                    || linked(&dimensions.sketch)
+                    || dimensions.edits.iter().any(|e| {
+                        matches!(
+                            e,
+                            SketchEditIntent::Relation(RelationEdit::AddEqualLength { .. })
+                        )
+                    }),
                 intent: ChangeIntent::Canvas(dimensions.edits.clone()),
                 // The ordered history transaction replays geometry edits and
                 // preserves canonical formula sources itself.
@@ -698,6 +714,7 @@ impl SavedSketchEdit {
         Ok(SavedSketchUpdate {
             feature_id: self.feature_id,
             kind,
+            linked_lengths: linked(&self.base),
             intent: relation_edit.map_or(ChangeIntent::Numbers, ChangeIntent::Relation),
             source: part
                 .feature_expression_source(self.feature_id)
@@ -818,6 +835,12 @@ impl SavedSketchEdit {
                                     }
                                     Relation::Length { line, mm, .. } => {
                                         format!("Длина отрезка №{}: {} мм", line.0, mm)
+                                    }
+                                    Relation::EqualLength { first, second, .. } => {
+                                        format!(
+                                            "Равные длины отрезков №{} и №{}",
+                                            first.0, second.0
+                                        )
                                     }
                                     Relation::Angle {
                                         first,

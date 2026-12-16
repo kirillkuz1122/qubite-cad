@@ -2,7 +2,7 @@
 //! H/V identities. Signed, local-axis dimensions connect those classes by
 //! offsets. Each connected component has just one translation variable,
 //! removed by a fixed coordinate or a formula. True lengths, adjacent
-//! angles and limited arc radii are solved in the remaining free variables.
+//! angles, equal segment lengths and limited arc radii share the remaining chart.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -50,6 +50,11 @@ pub enum Constraint {
     Length {
         line: CurveId,
         mm: f64,
+    },
+    /// Same true length in any orientation; no shared vertex required.
+    EqualLength {
+        first: CurveId,
+        second: CurveId,
     },
     /// Signed degrees between the two rays in canonical side ID order.
     Angle {
@@ -279,6 +284,10 @@ pub enum ConstraintError {
     },
     #[error("corner angle on {sides:?} is already determined by other constraints")]
     DependentAngle { sides: [CurveId; 2] },
+    #[error("equal lengths on {lines:?} are redundant, singular or already fixed")]
+    DependentEqualLength { lines: [CurveId; 2] },
+    #[error("could not make the lengths of {lines:?} equal without breaking other constraints")]
+    EqualLengthDidNotConverge { lines: [CurveId; 2] },
     #[error("nonlinear constraints exceed the supported number or connected size")]
     NonlinearLimit,
     #[error("length and angle constraints are dependent or singular at this configuration")]
@@ -355,7 +364,7 @@ pub(super) fn span_matches(start: f64, end: f64, delta: f64) -> bool {
     ((end - start) - delta).abs() <= 8.0 * f64::EPSILON * scale
 }
 
-fn line_points(
+pub(super) fn line_points(
     curves: &BTreeMap<CurveId, Curve>,
     line: CurveId,
 ) -> Result<[PointId; 2], ConstraintError> {
@@ -491,6 +500,17 @@ fn solve_system(
                     mm,
                 });
             }
+            Constraint::EqualLength { first, second } => {
+                let lines = [first.min(second), first.max(second)];
+                let indices = |line| {
+                    let [a, b] = line_points(&curves, line)?;
+                    Ok::<_, ConstraintError>([point_index(a)?, point_index(b)?])
+                };
+                nonlinear_rows.push(nonlinear::Equation::EqualLength {
+                    lines,
+                    pairs: [indices(lines[0])?, indices(lines[1])?],
+                });
+            }
             Constraint::Angle {
                 first,
                 second,
@@ -594,6 +614,14 @@ fn solve_system(
         let mut xy: Vec<_> = projected.points.iter().map(|p| p.xy).collect();
         let groups: Vec<_> = (0..xy.len()).map(free_components).collect();
         for &row in &nonlinear_rows {
+            if let nonlinear::Equation::EqualLength { lines, pairs } = row
+                && !nonlinear::continuous_segments(
+                    pairs.map(|pair| pair.map(|i| sketch.points[i].xy)),
+                    pairs.map(|pair| pair.map(|i| xy[i])),
+                )
+            {
+                return Err(ConstraintError::EqualLengthDidNotConverge { lines });
+            }
             if let nonlinear::Equation::Angle {
                 sides,
                 points,

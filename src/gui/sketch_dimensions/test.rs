@@ -631,8 +631,7 @@ fn workbench_dimensions_explicitly_disabled_inference_adds_only_the_selected_pro
 }
 
 impl WorkbenchTest {
-    fn square_rough_outline(&mut self, dir: &Path, proof: bool) {
-        let shots = proof.then_some(dir);
+    fn straighten_rough_outline(&mut self, shots: Option<&Path>) {
         self.click_text("Создать эскиз");
         self.key(Key::L, Modifiers::NONE);
         let raw = [[0., 0.], [36., 4.], [42., 24.], [5., 20.]];
@@ -660,6 +659,10 @@ impl WorkbenchTest {
         self.plate_points(39., 22.);
         assert!(self.contains("Степеней свободы: 2"));
         self.shot(shots, "03-straightened");
+    }
+    fn square_rough_outline(&mut self, dir: &Path, proof: bool) {
+        let shots = proof.then_some(dir);
+        self.straighten_rough_outline(shots);
         self.place_dimension([18., 0.], [18., -12.], "52");
         self.place_dimension([52., 11.], [65., 11.], "30");
         self.plate_points(52., 30.);
@@ -976,8 +979,16 @@ impl WorkbenchTest {
     }
 
     fn corner_triangle(&self, angle: f64) {
+        self.assert_triangle_sides(40., 30., angle);
+    }
+
+    fn assert_triangle_sides(&self, base: f64, side: f64, angle: f64) {
         let theta = angle.to_radians();
-        let vertices = [[0., 0.], [40., 0.], [30. * theta.cos(), 30. * theta.sin()]];
+        let vertices = [
+            [0., 0.],
+            [base, 0.],
+            [side * theta.cos(), side * theta.sin()],
+        ];
         let entities = &self.app.sketch().unwrap().entities;
         assert_eq!(entities.len(), 3);
         let same = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| (ax - bx).hypot(ay - by) < 1e-7;
@@ -1915,4 +1926,342 @@ fn workbench_vertex_drag_on_raw_outline_moves_shared_vertex_without_inferring_eq
     assert!(is_preview(&test));
     test.click_text("Применить");
     assert!(exact(test.app.part().unwrap()).relations.is_none());
+}
+
+impl WorkbenchTest {
+    // Count the little green lock bodies inside the canvas, not the file,
+    // tree or inspector icons. A correct badge alone is insufficient.
+    fn painted_edge_locks(&self) -> usize {
+        fn count(shape: &Shape, canvas: Rect, color: Color32) -> usize {
+            match shape {
+                Shape::Rect(r)
+                    if r.fill == color
+                        && canvas.contains(r.rect.center())
+                        && (r.rect.size() - egui::vec2(10., 7.)).length() < 0.01 =>
+                {
+                    1
+                }
+                Shape::Vec(items) => items.iter().map(|s| count(s, canvas, color)).sum(),
+                _ => 0,
+            }
+        }
+        let canvas = self.sketch_canvas();
+        let green = self.app.studio.colors().success;
+        self.full
+            .shapes
+            .iter()
+            .map(|s| count(&s.shape, canvas, green))
+            .sum()
+    }
+
+    fn linked_sides_workflow(&mut self, dir: &Path, shots: Option<&Path>) {
+        use crate::exact_sketch::relations::Relation;
+        self.straighten_rough_outline(shots);
+        self.click_sketch([18., 0.]);
+        self.shot(shots, "04-select-equal");
+        self.click_text("=  Равная длина");
+        self.click_sketch([39., 22.]); // a vertex is not a second line
+        assert!(self.app.sketch.as_ref().unwrap().message.is_some());
+        self.plate_points(39., 22.);
+        self.key(Key::Escape, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 2"));
+        self.click_sketch([18., 0.]);
+        self.click_text("=  Равная длина");
+        self.pass(vec![Event::PointerMoved(self.vertex_screen([39., 11.]))]);
+        self.idle();
+        assert!(self.contains("Укажите второй отрезок равной длины · Esc отменить"));
+        assert_eq!(self.app.sketch().unwrap().tool, SketchTool::Dimension);
+        self.shot(shots, "05-both-segments");
+        self.click_sketch([39., 11.]);
+        assert!(
+            self.contains("Степеней свободы: 1"),
+            "{:?}",
+            self.app.sketch.as_ref().unwrap().message
+        );
+        assert!(!self.contains(LOCKED));
+        self.assert_vertex_plate(30.5, 30.5);
+        assert_eq!(self.painted_edge_locks(), 0);
+        self.shot(shots, "06-one-freedom");
+        self.key(Key::Z, Modifiers::COMMAND);
+        self.plate_points(39., 22.);
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.assert_vertex_plate(30.5, 30.5);
+
+        // One real freedom, not just a badge: project the unequal pointer
+        // deltas onto the diagonal. Neither a fake lock nor a saved driver.
+        self.key(Key::V, Modifiers::NONE);
+        assert_eq!(self.app.sketch().unwrap().tool, SketchTool::Select);
+        let cache = self.app.eval_cache_stats();
+        self.vertex_press([30.5, 30.5]);
+        self.vertex_motion([38.5, 34.5]);
+        self.assert_drawn_ghost([[0., 36.5], [36.5, 36.5]]);
+        self.assert_vertex_plate(30.5, 30.5);
+        assert_eq!(self.app.eval_cache_stats(), cache);
+        assert!(self.contains("По связям: X 36.50 · Y 36.50 мм"));
+        self.shot(shots, "06b-move-free-square");
+        self.vertex_release([38.5, 34.5]);
+        self.assert_vertex_plate(36.5, 36.5);
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 1"));
+        assert!(!self.contains(LOCKED));
+        assert_eq!(self.painted_edge_locks(), 0);
+        self.place_dimension([15., 0.], [15., -12.], "36");
+        self.plate_points(36., 36.); // not a damped approximation of 36
+        assert!(self.contains(LOCKED));
+        self.key(Key::V, Modifiers::NONE);
+        self.vertex_press([36., 36.]);
+        self.vertex_motion([42., 38.]);
+        self.vertex_release([42., 38.]);
+        self.assert_vertex_plate(36., 36.);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Вершина закреплена"))
+        );
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains(LOCKED));
+        assert_eq!(self.painted_edge_locks(), 4);
+        self.shot(shots, "07-one-driver-locked");
+        self.click_sketch([36., 18.]);
+        self.click_sketch([48., 18.]);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|s| s.contains("следует из связей"))
+        );
+        assert!(self.contains(LOCKED));
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - 36. * 36. * 5.).abs() < 1e-6);
+        let path = self.save_and_reopen_plate(dir);
+        let bytes = fs::read(&path).unwrap();
+        if shots.is_some() {
+            fs::write(dir.join("square-36.json"), &bytes).unwrap();
+        }
+        let before = self.app.part().unwrap().clone();
+        assert_eq!(
+            exact(&before)
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+        let pair = exact(&before).relations.as_ref().unwrap().items[5];
+        let Relation::EqualLength { first, second, .. } = pair else {
+            panic!("expected equal length")
+        };
+        self.key(Key::D, Modifiers::NONE);
+        self.click_sketch([18., 0.]);
+        self.click_text(&format!("Снять равенство с №{}", second.0));
+        self.assert_vertex_plate(36., 36.);
+        assert!(self.contains("Степеней свободы: 1"));
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains(LOCKED));
+        assert_ne!(first, second);
+        self.edit_by_label("36 мм");
+        self.submit_mm("44");
+        self.assert_vertex_plate(44., 44.);
+        assert_eq!(self.painted_edge_locks(), 4);
+        self.shot(shots, "08-reopened-44");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self), "{:?}", self.app.status());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(self.app.undo_count(), 0);
+        self.click_text("Применить размеры");
+        assert_eq!(self.app.undo_count(), 1);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(
+            self.app.part().unwrap().to_value().unwrap(),
+            before.to_value().unwrap()
+        );
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.key(Key::F, Modifiers::NONE);
+        if shots.is_some() {
+            // Leave space for the bottom navigation overlay.
+            let center = Pos2::new(self.width as f32 * 0.48, self.height as f32 * 0.53);
+            self.pass(vec![Event::PointerMoved(center), Event::Zoom(0.74)]);
+            self.idle();
+            self.shot(shots, "09-applied-solid");
+        }
+        self.key(Key::S, Modifiers::COMMAND);
+        let fresh = Part::from_file(&path).unwrap();
+        assert_eq!(fresh.features[0].id, before.features[0].id);
+        let result = exact(&fresh);
+        assert_eq!(result.outer, exact(&before).outer);
+        let relations = &result.relations.as_ref().unwrap().items;
+        assert_eq!(relations.len(), 7);
+        assert_eq!(relations[5], pair);
+        assert_eq!(result.constraint_state(&[]).unwrap().locked_curves.len(), 4);
+        let step = dir.join("square-44.step");
+        self.key(Key::E, Modifiers::COMMAND);
+        assert_eq!(self.app.dialog, Dialog::ExportStep);
+        self.app.step_path = step.display().to_string();
+        self.click_text("Экспортировать");
+        let solids = crate::io::read_step(&mut fs::File::open(step).unwrap()).unwrap();
+        assert_eq!(solids.len(), 1);
+        assert!((solids[0].volume() - 44. * 44. * 5.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn workbench_equal_length_drives_all_four_sides_with_one_dimension() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1200, 850, None).linked_sides_workflow(&dir.0, None);
+}
+#[test]
+#[ignore = "explicit native egui/WGPU proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_equal_length_wgpu_proof() {
+    let dir = PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).linked_sides_workflow(&dir, Some(&dir));
+    let oblique = dir.join("oblique");
+    fs::create_dir_all(&oblique).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new()))
+        .equal_angle_workflow(&oblique, Some(&oblique));
+}
+
+impl WorkbenchTest {
+    fn equal_angle_workflow(&mut self, dir: &Path, shots: Option<&Path>) {
+        self.click_text("Создать эскиз");
+        self.key(Key::L, Modifiers::NONE);
+        let vertices = [[0., 0.], [40., 0.], [32., 21.]];
+        for i in [2, 0, 1] {
+            self.click_sketch(vertices[i]);
+            self.click_sketch(vertices[(i + 1) % 3]);
+        }
+        self.key(Key::F, Modifiers::NONE);
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 3"));
+        self.click_sketch([20., 0.]);
+        self.click_text("Длина отрезка");
+        // F fits the undimensioned outline. Choose a point halfway to the
+        // lower canvas boundary: a hardcoded world offset may hit history.
+        let at = self
+            .vertex_screen([20., 0.])
+            .lerp(self.sketch_canvas().center_bottom(), 0.5);
+        assert!(self.sketch_canvas().contains(at));
+        self.click(at);
+        assert!(self.contains("Длина отрезка · Enter подтвердить"));
+        self.submit_mm("40");
+        assert!(self.contains("L 40 мм") && self.contains("Степеней свободы: 2"));
+        self.click_sketch([20., 0.]);
+        self.click_text("=  Равная длина");
+        self.click_sketch([16., 10.5]);
+        assert!(self.contains("Степеней свободы: 1") && !self.contains(LOCKED));
+        self.assert_triangle_sides(40., 40., 21f64.atan2(32.).to_degrees());
+        self.shot(shots, "10-free-angle");
+        self.click_sketch([16., 10.5]);
+        self.click_text("Угол между отрезками");
+        self.click_sketch([20., 0.]);
+        self.click_sketch([17., 5.]);
+        self.submit_mm("30");
+        self.assert_triangle_sides(40., 40., 30.);
+        assert!(self.contains("30°") && self.contains("L 40 мм") && self.contains(LOCKED));
+        assert_eq!(self.painted_edge_locks(), 3);
+        self.shot(shots, "11-angle-locked");
+        self.key(Key::E, Modifiers::NONE);
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - 2000.).abs() < 1e-6);
+        let path = self.save_and_reopen_plate(dir);
+        let before = fs::read(&path).unwrap();
+        self.edit_by_label("L 40 мм");
+        self.submit_mm("50");
+        self.assert_triangle_sides(50., 50., 30.);
+        assert!(self.contains("30°") && self.contains("L 50 мм") && self.contains(LOCKED));
+        self.shot(shots, "12-reopened-50");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        self.click_text("Применить размеры");
+        self.key(Key::S, Modifiers::COMMAND);
+        let edited = Part::from_file(&path).unwrap();
+        assert_eq!(
+            exact(&edited)
+                .constraint_state(&[])
+                .unwrap()
+                .locked_curves
+                .len(),
+            3
+        );
+        assert!((edited.evaluate().unwrap().volume() - 3125.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn workbench_equal_length_and_true_length_keep_the_angle_free_until_explicitly_driven() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1250, 850, None).equal_angle_workflow(&dir.0, None);
+}
+
+#[test]
+fn workbench_equal_length_rejects_redundant_rows_and_guarded_history() {
+    let dir = GuardFixture::new();
+    let path = dir.path("rollback-equal-length.json");
+    let mut test = WorkbenchTest::new(1366, 840, None);
+    test.begin_plate();
+    test.place_dimension([18., 0.], [18., -12.], "17");
+    test.click_sketch([8., 0.]);
+    test.click_text("=  Равная длина");
+    test.click_sketch([8., 22.]); // opposite side is implied by H/V
+    assert!(
+        test.app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .is_some_and(|s| s.contains("Не удалось связать"))
+    );
+    test.assert_vertex_plate(17., 22.);
+    test.key(Key::Escape, Modifiers::NONE);
+    test.key(Key::E, Modifiers::NONE);
+    test.click_text("Применить");
+    let mut model = test.app.part().unwrap().clone();
+    history::stage(
+        &mut model,
+        HistoryCommand::Add {
+            at: 1,
+            kind: FeatureKind::Box {
+                size: [1.; 3],
+                at: [10., 20., 2.],
+                mode: Mode::Intersect,
+            },
+        },
+    )
+    .unwrap();
+    assert!(model.evaluate().unwrap().volume() > 0.);
+    model.rollback = Some(1);
+    fs::write(&path, model.to_json().unwrap()).unwrap();
+    let original = fs::read(&path).unwrap();
+    test.app.set_recent_path(dir.path("recent.json"));
+    test.app.load_part(&path).unwrap();
+    test.idle();
+    test.click_text("01 Выдавить");
+    test.click_text("Редактировать эскиз");
+    test.key(Key::D, Modifiers::NONE);
+    test.click_sketch([8., 0.]);
+    test.click_text("=  Равная длина");
+    test.click_sketch([17., 11.]);
+    test.assert_vertex_plate(17., 17.);
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(!is_preview(&test));
+    assert!(test.full.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("нарушает полную историю"))
+    }));
+    assert_eq!(test.app.undo_count(), 0);
+    assert!(!test.app.has_unsaved_changes());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(
+        test.app.part().unwrap().to_value().unwrap(),
+        model.to_value().unwrap()
+    );
 }
