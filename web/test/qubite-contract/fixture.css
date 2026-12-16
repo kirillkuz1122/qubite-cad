@@ -1,0 +1,7 @@
+/* Layout of the test host, not replacements for Qubite design tokens or EdgeBack. */
+.fixture-frame { position: relative; }
+.fixture-main { position: relative; min-width: 0; min-height: 75vh; touch-action: pan-y; background: var(--q-bg); }
+.fixture-home { min-height: 70vh; padding: 1rem; }
+
+/* Sentinel: without the production CAD opt-out, this duration is non-zero. */
+.fixture-main .cad-workbench [data-field='status'] { transition: opacity 2s; }

@@ -1,0 +1,13 @@
+{
+  "name": "qubite-cad-host-contract-fixture",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@tanstack/react-router": "1.170.44",
+    "esbuild": "0.25.12",
+    "openapi-fetch": "0.17.0",
+    "playwright": "1.64.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

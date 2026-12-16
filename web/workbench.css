@@ -6,7 +6,7 @@
   --cad-line:var(--q-line-2,#38332d);--cad-grid:var(--q-line,rgba(243,237,227,.10));
   --cad-sky:var(--q-sky-ink,#71cfff);--cad-orange:var(--q-orange,#ff9852);
   --cad-error:var(--q-red-ink,#f08b85);--cad-accent-ink:var(--q-on-accent,#100f0d);
-  min-width:0;color:var(--cad-ink);color-scheme:dark;font:13px/1.35 Inter,system-ui,sans-serif;
+  min-width:0;color:var(--cad-ink);color-scheme:dark;font:13px/1.35 var(--q-text,Inter,system-ui,sans-serif);
 }
 [data-theme=light] .cad-host{
   --cad-bg:var(--q-bg,#f3eee5);--cad-canvas:var(--q-bg-2,#e9e2d6);
@@ -107,8 +107,11 @@
 
 /* Qubite can reduce motion independently of OS preference. The canvas only
    redraws on demand; this also keeps CSS additions from introducing motion. */
+[data-motion="less"] .cad-workbench *,
 [data-reduced-motion="true"] .cad-workbench *,
+[data-motion="less"] .cad-workbench *::before,
 [data-reduced-motion="true"] .cad-workbench *::before,
+[data-motion="less"] .cad-workbench *::after,
 [data-reduced-motion="true"] .cad-workbench *::after{
   animation:none!important;transition:none!important;scroll-behavior:auto!important;
 }
