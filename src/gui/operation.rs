@@ -272,6 +272,9 @@ impl QcApp {
                     CadError::InvalidParameter("Сначала создайте замкнутый контур в эскизе.".into())
                 })?;
                 if operation == StudioOperation::Revolve {
+                    session
+                        .check_dimension_input()
+                        .map_err(CadError::InvalidParameter)?;
                     let profile = session
                         .editor
                         .build_profile()
@@ -364,14 +367,10 @@ impl QcApp {
         if self.operation.is_some() {
             return;
         }
-        let Some((part, edit)) = self.part.as_ref().zip(
-            self.sketch
-                .as_ref()
-                .and_then(|session| session.saved_edit.as_ref()),
-        ) else {
+        let Some((part, session)) = self.part.as_ref().zip(self.sketch.as_ref()) else {
             return;
         };
-        let update = match edit.stage(part) {
+        let update = match session.saved_sketch_update(part) {
             Ok(update) => update,
             Err(err) => {
                 let message = err.to_string();

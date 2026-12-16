@@ -5,11 +5,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, bad,
-    constraints::{Constraint, MAX_CONSTRAINTS},
-    valid_coord,
+    constraints::{Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, span_matches, valid_span},
+    valid_coord, valid_radius,
 };
 use crate::error::CadError;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod edit;
+pub use edit::RelationEdit;
 
 pub const VERSION: u32 = 1;
 
@@ -43,74 +46,35 @@ pub enum Relation {
         id: RelationId,
         line: CurveId,
     },
-}
-
-/// Explicit native transaction. A generic feature update cannot substitute
-/// for it, and none of these intents are serialized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(feature = "gui")]
-pub(crate) enum RelationEdit {
-    AddHorizontal(CurveId),
-    AddVertical(CurveId),
-    Remove(RelationId),
-}
-
-#[cfg(feature = "gui")]
-impl RelationEdit {
-    /// Apply only the metadata decision to a draft. The caller must validate
-    /// the resulting geometry (or solve a preview) before committing.
-    pub(crate) fn apply(self, sketch: &mut ExactSketch) -> Result<RelationId, CadError> {
-        if let Self::Remove(target) = self {
-            let set = sketch
-                .relations
-                .as_mut()
-                .ok_or_else(|| bad("there are no saved relations to remove"))?;
-            let index = set
-                .items
-                .iter()
-                .position(|relation| relation.id() == target)
-                .ok_or_else(|| bad(format!("saved relation #{} does not exist", target.0)))?;
-            set.items.remove(index);
-            return Ok(target);
-        }
-        let mut set = sketch.relations.clone().unwrap_or(RelationSet {
-            version: VERSION,
-            next_relation_id: 1,
-            items: Vec::new(),
-        });
-        if set.items.len() >= MAX_CONSTRAINTS {
-            return Err(bad("the saved relation set is at its limit"));
-        }
-        let id = RelationId(set.next_relation_id);
-        let relation = match self {
-            Self::AddHorizontal(line) => Relation::Horizontal { id, line },
-            Self::AddVertical(line) => Relation::Vertical { id, line },
-            Self::Remove(_) => unreachable!(),
-        };
-        if let Some(existing) = set
-            .items
-            .iter()
-            .find(|existing| existing.equation() == relation.equation())
-        {
-            return Err(bad(format!(
-                "saved relation #{} already matches",
-                existing.id().0
-            )));
-        }
-        set.next_relation_id = set
-            .next_relation_id
-            .checked_add(1)
-            .ok_or_else(|| bad("saved relation IDs are exhausted"))?;
-        set.items.push(relation);
-        sketch.relations = Some(set);
-        Ok(id)
-    }
+    Dimension {
+        id: RelationId,
+        line: CurveId,
+        axis: Axis,
+        delta_mm: f64,
+    },
+    PointDimension {
+        id: RelationId,
+        start: PointId,
+        end: PointId,
+        axis: Axis,
+        delta_mm: f64,
+    },
+    Radius {
+        id: RelationId,
+        circle: CurveId,
+        mm: f64,
+    },
 }
 
 impl Relation {
     pub fn id(self) -> RelationId {
         match self {
-            Self::Fixed { id, .. } | Self::Horizontal { id, .. } | Self::Vertical { id, .. } => id,
+            Self::Fixed { id, .. }
+            | Self::Horizontal { id, .. }
+            | Self::Vertical { id, .. }
+            | Self::Dimension { id, .. }
+            | Self::PointDimension { id, .. }
+            | Self::Radius { id, .. } => id,
         }
     }
 
@@ -121,6 +85,29 @@ impl Relation {
             Self::Fixed { point, xy, .. } => Constraint::Fixed { point, xy },
             Self::Horizontal { line, .. } => Constraint::Horizontal { line },
             Self::Vertical { line, .. } => Constraint::Vertical { line },
+            Self::Dimension {
+                line,
+                axis,
+                delta_mm,
+                ..
+            } => Constraint::Dimension {
+                line,
+                axis,
+                delta_mm,
+            },
+            Self::PointDimension {
+                start,
+                end,
+                axis,
+                delta_mm,
+                ..
+            } => Constraint::PointDimension {
+                start,
+                end,
+                axis,
+                delta_mm,
+            },
+            Self::Radius { circle, mm, .. } => Constraint::Radius { circle, mm },
         }
     }
 }
@@ -144,31 +131,44 @@ pub(super) fn deserialize_present<'de, D: Deserializer<'de>>(
 }
 
 impl ExactSketch {
-    // Existing H/V relations bind a line and its endpoint identities, not
-    // whichever geometry a generic replacement puts under that curve ID.
+    // Preserve unordered H/V endpoints, ordered dimension endpoints, and
+    // circle centres. A generic edit must not silently retarget a driver.
     pub(crate) fn preserve_bound_line_endpoints(&self, replacement: &Self) -> Result<(), CadError> {
         let Some(relations) = &self.relations else {
             return Ok(());
         };
-        let endpoints = |sketch: &Self| {
+        let curves = |sketch: &Self| {
             std::iter::once(&sketch.outer)
                 .chain(&sketch.holes)
-                .flat_map(|loop_| &loop_.curves)
-                .filter_map(|curve| match *curve {
-                    Curve::Line { id, start, end } => Some((id, [start.min(end), start.max(end)])),
-                    _ => None,
-                })
+                .flat_map(|c| &c.curves)
+                .map(|&curve| (curve.id(), curve))
                 .collect::<BTreeMap<_, _>>()
         };
-        let old = endpoints(self);
-        let new = endpoints(replacement);
+        let old = curves(self);
+        let new = curves(replacement);
         for &relation in &relations.items {
-            let line = match relation.equation() {
-                Constraint::Horizontal { line } | Constraint::Vertical { line } => line,
-                Constraint::Fixed { .. } => continue,
+            let line = match relation {
+                Relation::Horizontal { line, .. }
+                | Relation::Vertical { line, .. }
+                | Relation::Dimension { line, .. } => line,
+                Relation::Fixed { .. } | Relation::PointDimension { .. } => continue,
+                Relation::Radius { circle, .. } => {
+                    if !matches!((old.get(&circle),new.get(&circle)),
+                        (Some(Curve::Circle {center:a,..}),Some(Curve::Circle {center:b,..})) if a==b)
+                    {
+                        return Err(bad(format!(
+                            "saved relation #{}: bound circle #{} centre cannot be replaced by a feature edit",
+                            relation.id().0,
+                            circle.0
+                        )));
+                    }
+                    continue;
+                }
             };
-            let existing = old.get(&line);
-            if existing.is_none() || existing != new.get(&line) {
+            if !matches!((old.get(&line),new.get(&line)),
+                (Some(Curve::Line{start:a,end:b,..}), Some(Curve::Line{start:c,end:d,..}))
+                if (a==c && b==d) || (!matches!(relation, Relation::Dimension{..}) && a==d && b==c))
+            {
                 return Err(bad(format!(
                     "saved relation #{}: bound line #{} endpoints cannot be replaced by a feature edit",
                     relation.id().0,
@@ -203,10 +203,10 @@ impl ExactSketch {
             return Err(bad("next_relation_id must be positive"));
         }
         let mut points = BTreeMap::new();
-        for anchor in &self.points {
+        for (index, anchor) in self.points.iter().enumerate() {
             if anchor.id.0 == 0
                 || !anchor.xy.into_iter().all(valid_coord)
-                || points.insert(anchor.id, anchor.xy).is_some()
+                || points.insert(anchor.id, (index, anchor.xy)).is_some()
             {
                 return Err(bad(
                     "saved relations require unique, valid point IDs/coordinates",
@@ -226,6 +226,15 @@ impl ExactSketch {
             }
         }
         let mut ids = BTreeSet::new();
+        // Verify structural independence separately from numeric satisfaction.
+        // Each fixed coordinate shares a single absolute reference. Insert
+        // dimension rows last so reordering a file cannot hide a redundant
+        // driver (e.g. another width on the opposite side of a rectangle).
+        let world = points.len();
+        let mut rank: [EqualityClasses; 2] =
+            std::array::from_fn(|_| EqualityClasses::new(world + 1));
+        let mut dimensions = Vec::new();
+        let mut radii = BTreeSet::new();
         for &relation in &relations.items {
             let id = relation.id();
             let issue = |message: String| bad(format!("saved relation #{}: {message}", id.0));
@@ -245,7 +254,10 @@ impl ExactSketch {
                     point,
                     xy: expected,
                 } => {
-                    let actual = xy(point)?;
+                    let (anchor, actual) = xy(point)?;
+                    for axis in &mut rank {
+                        axis.join([anchor, world]);
+                    }
                     if !expected.into_iter().all(valid_coord) {
                         return Err(issue(
                             "fixed target is not a valid literal coordinate".into(),
@@ -258,17 +270,51 @@ impl ExactSketch {
                         )));
                     }
                 }
+                equation @ (Constraint::Dimension { axis, delta_mm, .. }
+                | Constraint::PointDimension { axis, delta_mm, .. }) => {
+                    let [start, end] = equation
+                        .dimension_points(&curves)
+                        .map_err(|e| issue(e.to_string()))?;
+                    let (i, a) = xy(start)?;
+                    let (j, b) = xy(end)?;
+                    dimensions.push((id, axis, [i, j]));
+                    let (a, b) = (a[axis.index()], b[axis.index()]);
+                    if !valid_span(delta_mm) || !span_matches(a, b, delta_mm) {
+                        return Err(issue(format!(
+                            "points #{} and #{} require {axis:?} projection {delta_mm} mm; found {} mm",
+                            start.0,
+                            end.0,
+                            b - a
+                        )));
+                    }
+                }
+                Constraint::Radius { circle, mm } => {
+                    let Some(Curve::Circle { center, radius, .. }) = curves.get(&circle) else {
+                        return Err(issue(format!("curve #{} is not a circle", circle.0)));
+                    };
+                    xy(*center)?;
+                    if !radii.insert(circle) {
+                        return Err(issue(format!("duplicate radius on circle #{}", circle.0)));
+                    }
+                    if !valid_radius(mm) || *radius != mm {
+                        return Err(issue(format!(
+                            "circle #{} requires radius {mm} mm; found {radius} mm",
+                            circle.0
+                        )));
+                    }
+                }
                 equation @ (Constraint::Horizontal { line } | Constraint::Vertical { line }) => {
                     let Some(Curve::Line { start, end, .. }) = curves.get(&line) else {
                         return Err(issue(format!("curve #{} is not a straight line", line.0)));
                     };
-                    let start = xy(*start)?;
-                    let end = xy(*end)?;
+                    let (i, start) = xy(*start)?;
+                    let (j, end) = xy(*end)?;
                     let (axis, name) = if matches!(equation, Constraint::Horizontal { .. }) {
                         (1, "horizontal")
                     } else {
                         (0, "vertical")
                     };
+                    rank[axis].join([i, j]);
                     if start[axis] != end[axis] {
                         return Err(issue(format!(
                             "line #{} is not {name}: {} mm != {} mm",
@@ -276,6 +322,14 @@ impl ExactSketch {
                         )));
                     }
                 }
+            }
+        }
+        for (id, axis, pair) in dimensions {
+            if !rank[axis.index()].join(pair) {
+                return Err(bad(format!(
+                    "saved relation #{}: {axis:?} dimension already determined by other constraints",
+                    id.0
+                )));
             }
         }
         Ok(())

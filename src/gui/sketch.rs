@@ -3,6 +3,11 @@
 
 use super::*;
 
+#[path = "sketch_dimensions.rs"]
+mod dimensions;
+use dimensions::{DimensionDraft, DimensionTool};
+use std::sync::Arc as Shared;
+
 #[path = "sketch_edit.rs"]
 mod edit;
 #[path = "sketch_precision.rs"]
@@ -19,6 +24,8 @@ pub(super) use profile::SketchPlanePreset;
 pub enum SketchTool {
     /// Выделение и удаление сущностей.
     Select,
+    /// Управляющий размер существующей геометрии.
+    Dimension,
     /// Отрезок по двум точкам.
     Line,
     /// Прямоугольник по двум противоположным углам.
@@ -34,6 +41,7 @@ impl SketchTool {
     pub fn label(self) -> &'static str {
         match self {
             Self::Select => "Выделить",
+            Self::Dimension => "Размер",
             Self::Line => "Линия",
             Self::Rect => "Прямоугольник",
             Self::Circle => "Окружность",
@@ -45,6 +53,7 @@ impl SketchTool {
     pub fn shortcut(self) -> &'static str {
         match self {
             Self::Select => "V",
+            Self::Dimension => "D",
             Self::Line => "L",
             Self::Rect => "R",
             Self::Circle => "C",
@@ -57,6 +66,7 @@ impl SketchTool {
     fn step(self, pending: usize) -> &'static str {
         match (self, pending) {
             (Self::Select, _) => "Укажите элемент",
+            (Self::Dimension, _) => "Выберите отрезок или окружность",
             (Self::Line, 0) => "1/2 · Начало отрезка",
             (Self::Line, _) => "2/2 · Конец отрезка",
             (Self::Rect, 0) => "1/2 · Первый угол",
@@ -199,8 +209,16 @@ pub struct SketchEditor {
     pub mode: Mode,
     /// Последняя точка — опора для привязки к горизонтали/вертикали.
     last_point: Option<[f64; 2]>,
-    /// Стек снимков сущностей для внутреннего undo (Ctrl+Z).
-    history: Vec<Vec<SketchEntity>>,
+    // Undo must restore the equations and their solved coordinates together.
+    dimensions: Option<Shared<DimensionDraft>>,
+    history: Vec<SketchSnapshot>,
+    redo: Vec<SketchSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct SketchSnapshot {
+    entities: Vec<SketchEntity>,
+    dimensions: Option<Shared<DimensionDraft>>,
 }
 
 impl Default for SketchEditor {
@@ -220,12 +238,29 @@ impl SketchEditor {
             height: 5.0,
             mode: Mode::Add,
             last_point: None,
+            dimensions: None,
             history: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
+    fn snapshot(&self) -> SketchSnapshot {
+        SketchSnapshot {
+            entities: self.entities.clone(),
+            dimensions: self.dimensions.clone(),
+        }
+    }
+
+    fn restore_snapshot(&mut self, previous: SketchSnapshot) {
+        self.entities = previous.entities;
+        self.dimensions = previous.dimensions;
+        self.selected = None;
+        self.update_anchor();
+    }
+
     fn push_history(&mut self) {
-        self.history.push(self.entities.clone());
+        self.redo.clear();
+        self.history.push(self.snapshot());
         if self.history.len() > UNDO_LIMIT {
             let excess = self.history.len() - UNDO_LIMIT;
             self.history.drain(0..excess);
@@ -317,6 +352,7 @@ impl SketchEditor {
             return Err("Координаты должны быть числами в пределах ±1 000 000 мм".into());
         }
         match self.tool {
+            SketchTool::Dimension => Err("Укажите размер на холсте эскиза.".into()),
             SketchTool::Select => {
                 self.pending.clear();
                 Ok(())
@@ -415,9 +451,20 @@ impl SketchEditor {
             return true;
         }
         if let Some(previous) = self.history.pop() {
-            self.entities = previous;
-            self.selected = None;
-            self.update_anchor();
+            self.redo.push(self.snapshot());
+            self.restore_snapshot(previous);
+            return true;
+        }
+        false
+    }
+
+    /// Повторить действие с геометрией, включая сохранённые связи.
+    pub fn redo(&mut self) -> bool {
+        if self.pending.is_empty()
+            && let Some(next) = self.redo.pop()
+        {
+            self.history.push(self.snapshot());
+            self.restore_snapshot(next);
             return true;
         }
         false
@@ -435,6 +482,11 @@ impl SketchEditor {
     pub fn delete_entity(&mut self, index: usize) -> bool {
         if index >= self.entities.len() {
             self.selected = None;
+            return false;
+        }
+        // A freshly drawn profile identifies curves by insertion order.
+        // Never silently rebind a retained dimension to the next entity.
+        if self.protected_entity(index) {
             return false;
         }
         self.push_history();
@@ -622,6 +674,9 @@ impl SketchEditor {
     /// - незамкнутый контур, ветвление, несколько частей или окружность вне
     ///   контура → понятная ошибка.
     pub fn build_profile(&self) -> Result<ProfileResult, String> {
+        if self.dimensions.is_some() {
+            return Err("Вращение пока не сохраняет размеры эскиза. Выберите выдавливание.".into());
+        }
         let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
         let mut circles: Vec<([f64; 2], f64)> = Vec::new();
         for (index, entity) in self.entities.iter().enumerate() {
@@ -939,6 +994,7 @@ pub(crate) struct SketchSession {
     pub(super) plane: SketchPlanePreset,
     pub(super) saved_edit: Option<SavedSketchEdit>,
     precision: PrecisionInput,
+    dimensions: DimensionTool,
     snapping: bool,
     /// Смещение начала координат от центра холста в пикселях.
     pan: egui::Vec2,
@@ -961,6 +1017,7 @@ impl SketchSession {
             plane: SketchPlanePreset::default(),
             saved_edit: None,
             precision: PrecisionInput::default(),
+            dimensions: DimensionTool::default(),
             snapping: true,
             pan: egui::Vec2::ZERO,
             px_per_mm: 4.0,
@@ -983,6 +1040,7 @@ impl SketchSession {
     }
 
     pub(super) fn exact_profile(&self) -> Result<Profile, String> {
+        self.check_dimension_input()?;
         if self.saved_edit.is_some() {
             return Err("Для сохранённого профиля используйте предпросмотр правки.".into());
         }
@@ -992,7 +1050,10 @@ impl SketchSession {
     }
 
     fn snap_at(&self, world: [f64; 2], bypass: bool) -> Option<SnapResult> {
-        if !self.snapping || bypass || self.editor.tool == SketchTool::Select {
+        if !self.snapping
+            || bypass
+            || matches!(self.editor.tool, SketchTool::Select | SketchTool::Dimension)
+        {
             return None;
         }
         if point_distance(world, [0.0; 2]) * f64::from(self.px_per_mm) <= 7.0 {
@@ -1059,8 +1120,13 @@ impl SketchSession {
         if let Some((min_x, min_y, max_x, max_y)) = bounds {
             let width = (max_x - min_x).max(1e-3);
             let height = (max_y - min_y).max(1e-3);
-            let available_width = (rect.width() - 80.0).max(32.0) as f64;
-            let available_height = (rect.height() - 80.0).max(32.0) as f64;
+            let margin = if self.editor.dimensions.is_some() {
+                egui::vec2(252.0, 238.0)
+            } else {
+                egui::Vec2::splat(80.0)
+            };
+            let available_width = (rect.width() - margin.x).max(32.0) as f64;
+            let available_height = (rect.height() - margin.y).max(32.0) as f64;
             let scale = (available_width / width)
                 .min(available_height / height)
                 .clamp(Self::MIN_SCALE as f64, Self::MAX_SCALE as f64);
@@ -1257,6 +1323,11 @@ impl QcApp {
         if let Some(session) = self.sketch.as_mut()
             && let Some(edit) = session.saved_edit.as_mut()
         {
+            if session.editor.has_dimension_edits() {
+                return;
+            }
+            session.dimensions = DimensionTool::default();
+            session.editor.set_tool(SketchTool::Select);
             edit.toggle_alignment(persistent);
             session.editor.entities = edit.projected_entities();
             session.message = None;
@@ -1270,10 +1341,14 @@ impl QcApp {
         let Some(session) = self.sketch.as_mut() else {
             return action;
         };
+        if session.dimension_inspector_active() {
+            return session.dimension_inspector(ui, c);
+        }
         if let Some(edit) = session.saved_edit.as_mut() {
             let (action, changed) = edit.inspector(ui, c, session.message.as_deref());
             if changed {
                 session.editor.entities = edit.projected_entities();
+                session.editor.redo.clear();
                 session.message = None;
             }
             return action;
@@ -1294,6 +1369,16 @@ impl QcApp {
         ui.checkbox(&mut session.snapping, "Привязки")
             .on_hover_text("Начало координат, точки, центры, горизонталь/вертикаль и шаг 1 мм. Alt временно отключает.");
         ui.weak(session.editor.tool.step(session.editor.pending.len()));
+        if !session.editor.entities.is_empty() {
+            if ui
+                .button("Размер на эскизе  D")
+                .on_hover_text("Проставьте размеры уже нарисованных линий и окружностей.")
+                .clicked()
+            {
+                session.choose_tool(SketchTool::Dimension);
+            }
+            session.constraint_badge(ui, c);
+        }
         session.precision_ui(ui, c);
         ui.separator();
         let (lines, circles, arcs) = session.editor.counts();
@@ -1322,7 +1407,7 @@ impl QcApp {
                         });
                     }
                     if let Some(index) = delete {
-                        session.editor.delete_entity(index);
+                        session.try_delete_entity(index);
                     }
                 });
         }
@@ -1372,7 +1457,7 @@ impl QcApp {
         });
         ui.add_space(8.0);
         ui.weak("Alt — временно без привязок. Ctrl+Z отменяет последнее действие в эскизе.");
-        ui.weak("V выбор · L линия · R прямоугольник · C окружность · A дуга · P точный ввод.");
+        ui.weak("V выбор · L линия · R прямоугольник · C окружность · A дуга · D размер · P точный ввод.");
         action
     }
 
@@ -1395,7 +1480,10 @@ impl QcApp {
             session.fit(rect);
         }
 
-        if keys_active && session.saved_edit.is_some() && !ui.ctx().egui_wants_keyboard_input() {
+        let tool_keys = keys_active
+            && !session.dimension_keys(ui.ctx(), rect)
+            && !ui.ctx().egui_wants_keyboard_input();
+        if tool_keys && session.saved_edit.is_some() {
             if ui.input(|input| input.key_pressed(egui::Key::F)) {
                 session.fit(rect);
             } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -1415,17 +1503,16 @@ impl QcApp {
             }
         }
 
-        // Клавиатура: инструменты, Esc/Delete/Ctrl+Z, F — вписать, Enter — готово.
-        if keys_active && session.saved_edit.is_none() && !ui.ctx().egui_wants_keyboard_input() {
-            let (pressed, ctrl) = ui.ctx().input(|input| {
-                let keys: Vec<egui::Key> = [
+        // Sketch-local undo/redo has already been consumed by dimension_keys.
+        if tool_keys && session.saved_edit.is_none() {
+            let pressed = ui.ctx().input(|input| {
+                [
                     egui::Key::L,
                     egui::Key::R,
                     egui::Key::C,
                     egui::Key::A,
                     egui::Key::V,
                     egui::Key::P,
-                    egui::Key::Z,
                     egui::Key::F,
                     egui::Key::Escape,
                     egui::Key::Delete,
@@ -1433,44 +1520,35 @@ impl QcApp {
                     egui::Key::E,
                 ]
                 .into_iter()
-                .filter(|&key| input.key_pressed(key))
-                .collect();
-                let ctrl = input.modifiers.ctrl || input.modifiers.command;
-                let keys = if input.modifiers.alt || input.modifiers.shift {
-                    Vec::new()
-                } else if ctrl {
-                    keys.into_iter()
-                        .filter(|key| *key == egui::Key::Z)
-                        .collect()
-                } else {
-                    keys
-                };
-                (keys, ctrl)
+                .filter(|&key| input.modifiers == egui::Modifiers::NONE && input.key_pressed(key))
+                .collect::<Vec<_>>()
             });
             for key in pressed {
                 match key {
-                    egui::Key::L => session.editor.set_tool(SketchTool::Line),
-                    egui::Key::R => session.editor.set_tool(SketchTool::Rect),
-                    egui::Key::C => session.editor.set_tool(SketchTool::Circle),
-                    egui::Key::A => session.editor.set_tool(SketchTool::Arc),
-                    egui::Key::V => session.editor.set_tool(SketchTool::Select),
-                    egui::Key::P if session.editor.tool != SketchTool::Select => {
+                    egui::Key::L => session.choose_tool(SketchTool::Line),
+                    egui::Key::R => session.choose_tool(SketchTool::Rect),
+                    egui::Key::C => session.choose_tool(SketchTool::Circle),
+                    egui::Key::A => session.choose_tool(SketchTool::Arc),
+                    egui::Key::V => session.choose_tool(SketchTool::Select),
+                    egui::Key::P
+                        if !matches!(
+                            session.editor.tool,
+                            SketchTool::Select | SketchTool::Dimension
+                        ) =>
+                    {
                         session.precision.open = true;
                         session.precision.focus_next = true;
                         ui.ctx().request_repaint();
                     }
-                    egui::Key::Z if ctrl => {
-                        session.editor.undo();
-                        session.message = None;
-                    }
-                    egui::Key::Z => {}
                     egui::Key::F => session.fit(rect),
                     egui::Key::Escape => {
                         session.editor.escape();
                         session.message = None;
                     }
                     egui::Key::Delete => {
-                        session.editor.delete_selected();
+                        if let Some(index) = session.editor.selected {
+                            session.try_delete_entity(index);
+                        }
                     }
                     egui::Key::Enter | egui::Key::E => action = PanelAction::SketchDone,
                     _ => {}
@@ -1509,7 +1587,13 @@ impl QcApp {
             && let Some(pos) = response.interact_pointer_pos()
         {
             let world = session.to_world(rect, pos);
-            if let Some(edit) = session.saved_edit.as_mut() {
+            if session.dimension_click(
+                rect,
+                pos,
+                response.double_clicked() || response.triple_clicked(),
+            ) {
+                // Dimension labels take priority over underlying drawing tools.
+            } else if let Some(edit) = session.saved_edit.as_mut() {
                 let tolerance = SNAP_TOLERANCE_PX / f64::from(session.px_per_mm);
                 if edit.alignment_open() {
                     if edit.pick_line(world, tolerance) {
@@ -1560,7 +1644,9 @@ impl QcApp {
             draw_sketch_axes(&painter, rect, &session, c);
         }
         draw_sketch_entities(&painter, rect, &session, hover_snap, cursor_world, c);
-        if let Some(edit) = &session.saved_edit {
+        if let Some(edit) = &session.saved_edit
+            && !session.dimension_inspector_active()
+        {
             if edit.alignment_open() {
                 if let Some(line) = edit.alignment_overlay() {
                     line.draw(&painter, |point| session.to_screen(rect, point), c);
@@ -1577,7 +1663,9 @@ impl QcApp {
                 );
             }
         }
+        session.draw_dimensions(&painter, rect, hover_pos, c);
         draw_sketch_overlay(&painter, rect, &session, cursor_world, hover_snap, c);
+        session.dimension_field(ui, rect, keys_active, c);
 
         self.sketch = Some(session);
         action
@@ -1729,9 +1817,16 @@ fn draw_sketch_entities(
     let preview_color = c.accent.gamma_multiply(0.58);
     let point_color = c.text;
 
+    let locked = session.locked_curves();
     for (index, entity) in session.editor.entities.iter().enumerate() {
         let selected = session.editor.selected == Some(index);
-        let color = if selected { selected_color } else { normal };
+        let color = if selected {
+            selected_color
+        } else if locked(index) {
+            c.text
+        } else {
+            normal
+        };
         let stroke = egui::Stroke::new(if selected { 3.0 } else { 2.0 }, color);
         match entity {
             SketchEntity::Line { p0, p1 } => {
@@ -1870,7 +1965,7 @@ fn draw_sketch_entities(
                 }
                 _ => {}
             },
-            SketchTool::Select => {}
+            SketchTool::Select | SketchTool::Dimension => {}
         }
     }
 
@@ -1933,15 +2028,19 @@ fn draw_sketch_overlay(
 ) {
     let [u, v] = session.displayed_axes();
     let step = grid_step(session.px_per_mm);
-    let status = format!(
+    let mut status = format!(
         "ЭСКИЗ  ·  {}  ·  {}  ·  шаг вида {step} мм",
         session.displayed_plane(),
-        if session.saved_edit.is_some() {
+        if session.saved_edit.is_some() && session.editor.tool != SketchTool::Dimension {
             "ПРАВКА"
         } else {
             session.editor.tool.label()
         },
     );
+    if let Some(caption) = session.constraint_caption() {
+        status.push_str("  ·  ");
+        status.push_str(&caption);
+    }
     let aligning = session
         .saved_edit
         .as_ref()
@@ -1950,7 +2049,9 @@ fn draw_sketch_overlay(
         .saved_edit
         .as_ref()
         .is_some_and(SavedSketchEdit::persist_relation_open);
-    let mut detail = if persistent {
+    let mut detail = if let Some(hint) = session.dimension_hint() {
+        hint
+    } else if persistent {
         "ЛКМ выбирает отрезок · Черновик связи H/V".into()
     } else if aligning {
         "ЛКМ выбирает отрезок · Разовое выравнивание".into()
@@ -1992,18 +2093,20 @@ fn draw_sketch_overlay(
             c.error,
         );
     }
-    let hints = if session
+    let hints = if session.dimension_inspector_active() {
+        "ЛКМ выбрать  ·  двойной щелчок по размеру: изменить  ·  Esc назад"
+    } else if session
         .saved_edit
         .as_ref()
         .is_some_and(SavedSketchEdit::auxiliary_open)
     {
         "F вписать  ·  Esc к числовой правке"
     } else if session.saved_edit.is_some() {
-        "F вписать  ·  Enter предпросмотр правки  ·  Esc отменить"
+        "D размер  ·  Enter предпросмотр правки  ·  Esc отменить"
     } else if rect.width() >= 500.0 {
-        "ЛКМ точка  ·  СКМ/ПКМ пан  ·  колесо зум  ·  F вписать  ·  P точный ввод  ·  Enter предпросмотр"
+        "ЛКМ точка  ·  СКМ/ПКМ пан  ·  колесо зум  ·  D размер  ·  P точный ввод  ·  Enter предпросмотр"
     } else {
-        "F вписать  ·  P точный ввод  ·  Enter предпросмотр"
+        "D размер  ·  P точный ввод  ·  Enter предпросмотр"
     };
     painter.text(
         rect.left_bottom() + egui::vec2(12.0, -9.0),

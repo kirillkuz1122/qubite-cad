@@ -167,7 +167,7 @@ impl Control {
 pub(in crate::gui) struct SavedSketchEdit {
     feature_id: u32,
     feature_name: String,
-    base: ExactSketch,
+    pub(super) base: ExactSketch,
     pub(in crate::gui) plane_label: &'static str,
     pub(in crate::gui) axes: [&'static str; 2],
     controls: Vec<Control>,
@@ -183,7 +183,13 @@ pub(in crate::gui) struct SavedSketchUpdate {
     feature_id: u32,
     kind: FeatureKind,
     source: Option<serde_json::Value>,
-    relation_edit: Option<RelationEdit>,
+    intent: ChangeIntent,
+}
+
+enum ChangeIntent {
+    Numbers,
+    Relation(RelationEdit),
+    Dimensions(Vec<RelationEdit>),
 }
 
 fn location_of(part: &Part, id: u32) -> Result<usize, CadError> {
@@ -202,34 +208,42 @@ impl SavedSketchUpdate {
     }
 
     pub(in crate::gui) fn preview_title(&self) -> &'static str {
-        match self.relation_edit {
-            Some(RelationEdit::Remove(_)) => "Предпросмотр удаления связи",
-            Some(_) => "Предпросмотр сохранения связи",
-            None => "Предпросмотр правки",
+        match self.intent {
+            ChangeIntent::Dimensions(_) => "Предпросмотр размеров",
+            ChangeIntent::Relation(RelationEdit::Remove(_)) => "Предпросмотр удаления связи",
+            ChangeIntent::Relation(_) => "Предпросмотр сохранения связи",
+            ChangeIntent::Numbers => "Предпросмотр правки",
         }
     }
 
     pub(in crate::gui) fn apply_label(&self) -> &'static str {
-        match self.relation_edit {
-            Some(RelationEdit::Remove(_)) => "Удалить связь",
-            Some(_) => "Сохранить связь",
-            None => "Применить к эскизу",
+        match self.intent {
+            ChangeIntent::Dimensions(_) => "Применить размеры",
+            ChangeIntent::Relation(RelationEdit::Remove(_)) => "Удалить связь",
+            ChangeIntent::Relation(_) => "Сохранить связь",
+            ChangeIntent::Numbers => "Применить к эскизу",
         }
     }
 
     pub(in crate::gui) fn candidate(&self, part: &Part) -> Result<(Part, usize), CadError> {
         let index = location_of(part, self.feature_id)?;
         let mut candidate = part.clone();
-        if let Some(edit) = self.relation_edit {
-            history::stage_relation_edit(&mut candidate, index, self.kind.clone(), edit)?;
-        } else {
-            history::stage(
-                &mut candidate,
-                HistoryCommand::Update {
-                    position: index,
-                    kind: self.kind.clone(),
-                },
-            )?;
+        match &self.intent {
+            ChangeIntent::Dimensions(edits) => {
+                history::stage_relation_edits(&mut candidate, index, self.kind.clone(), edits)?;
+            }
+            ChangeIntent::Relation(edit) => {
+                history::stage_relation_edit(&mut candidate, index, self.kind.clone(), *edit)?;
+            }
+            ChangeIntent::Numbers => {
+                history::stage(
+                    &mut candidate,
+                    HistoryCommand::Update {
+                        position: index,
+                        kind: self.kind.clone(),
+                    },
+                )?;
+            }
         }
         // Normal history Update clears formula sources by design. Restore the
         // edited feature's complete canonical source, including new literals.
@@ -381,7 +395,7 @@ impl SavedSketchEdit {
         self.relation_notice = None;
     }
 
-    fn has_pending_numbers(&self) -> bool {
+    pub(super) fn has_pending_numbers(&self) -> bool {
         self.controls
             .iter()
             .flat_map(Control::fields)
@@ -404,7 +418,18 @@ impl SavedSketchEdit {
         }
     }
 
-    fn formula_locks(&self) -> Vec<AxisLock> {
+    pub(super) fn formula_radii(&self) -> Vec<CurveId> {
+        self.controls
+            .iter()
+            .flat_map(Control::fields)
+            .filter_map(|field| match (&field.input, field.address) {
+                (NumberInput::Expression(_), NumberAddress::Radius { id, .. }) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn formula_locks(&self) -> Vec<AxisLock> {
         self.controls
             .iter()
             .flat_map(Control::fields)
@@ -567,7 +592,11 @@ impl SavedSketchEdit {
         Some((position, format!("№{}", id.0)))
     }
 
-    pub(in crate::gui) fn stage(&self, part: &Part) -> Result<SavedSketchUpdate, CadError> {
+    fn stage(
+        &self,
+        part: &Part,
+        dimensions: Option<&DimensionDraft>,
+    ) -> Result<SavedSketchUpdate, CadError> {
         let index = location_of(part, self.feature_id)?;
         let feature = &part.features[index];
         let mut kind = feature.kind.clone();
@@ -582,6 +611,20 @@ impl SavedSketchEdit {
             return Err(invalid(
                 "Профиль изменился. Откройте редактирование заново.",
             ));
+        }
+        if let Some(dimensions) = dimensions.filter(|draft| !draft.edits.is_empty()) {
+            if self.auxiliary_open() || self.has_pending_numbers() {
+                return Err(invalid("Сначала примените или отмените другую правку."));
+            }
+            **sketch = dimensions.sketch.clone();
+            return Ok(SavedSketchUpdate {
+                feature_id: self.feature_id,
+                kind,
+                intent: ChangeIntent::Dimensions(dimensions.edits.clone()),
+                // The multi-edit history transaction replays the solver and
+                // preserves canonical formula sources itself.
+                source: None,
+            });
         }
         let projection = self
             .alignment
@@ -635,7 +678,7 @@ impl SavedSketchEdit {
         Ok(SavedSketchUpdate {
             feature_id: self.feature_id,
             kind,
-            relation_edit,
+            intent: relation_edit.map_or(ChangeIntent::Numbers, ChangeIntent::Relation),
             source: part
                 .feature_expression_source(self.feature_id)
                 .is_some()
@@ -725,6 +768,37 @@ impl SavedSketchEdit {
                             for relation in &relations.items[rows] {
                                 let id = relation.id();
                                 let description = match relation {
+                                    Relation::Dimension {
+                                        line,
+                                        axis,
+                                        delta_mm,
+                                        ..
+                                    } => {
+                                        let axis = self.axes[usize::from(*axis == Axis::Y)];
+                                        format!(
+                                            "Размер №{} по {axis}: {} мм",
+                                            line.0,
+                                            delta_mm.abs()
+                                        )
+                                    }
+                                    Relation::PointDimension {
+                                        start,
+                                        end,
+                                        axis,
+                                        delta_mm,
+                                        ..
+                                    } => {
+                                        let axis = self.axes[usize::from(*axis == Axis::Y)];
+                                        format!(
+                                            "№{} и №{} по {axis}: {} мм",
+                                            start.0,
+                                            end.0,
+                                            delta_mm.abs()
+                                        )
+                                    }
+                                    Relation::Radius { circle, mm, .. } => {
+                                        format!("Окружность №{}: Ø {} мм", circle.0, 2.0 * mm)
+                                    }
                                     Relation::Fixed { point, .. } => {
                                         format!("Фиксированная точка №{}", point.0)
                                     }
@@ -835,6 +909,20 @@ impl SavedSketchEdit {
     }
 }
 
+impl SketchSession {
+    pub(in crate::gui) fn saved_sketch_update(
+        &self,
+        part: &Part,
+    ) -> Result<SavedSketchUpdate, CadError> {
+        self.check_dimension_input().map_err(invalid)?;
+        let edit = self
+            .saved_edit
+            .as_ref()
+            .ok_or_else(|| invalid("Откройте сохранённый эскиз."))?;
+        edit.stage(part, self.editor.dimensions.as_deref())
+    }
+}
+
 impl QcApp {
     pub(in crate::gui) fn start_saved_sketch_edit(&mut self) {
         if self.sketch.is_some() || self.operation.is_some() {
@@ -878,6 +966,7 @@ impl QcApp {
             session.editor.set_tool(SketchTool::Select);
             session.editor.entities = edit.projected_entities();
             session.saved_edit = Some(edit);
+            session.restore_saved_dimensions();
         }
         self.status =
             Status::Ok("Редактирование сохранённого эскиза: изменения пока не применены".into());

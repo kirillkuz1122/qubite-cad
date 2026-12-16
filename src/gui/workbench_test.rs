@@ -1310,3 +1310,6 @@ mod alignment;
 
 #[path = "sketch_edit/relations_test.rs"]
 mod relation_authoring;
+
+#[path = "sketch_dimensions/test.rs"]
+mod dimensions;

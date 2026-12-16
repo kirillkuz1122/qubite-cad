@@ -112,7 +112,10 @@ impl QcApp {
             return false;
         }
         if self.editing_saved_sketch() {
-            return matches!(command, PaletteCommand::Fit);
+            return matches!(
+                command,
+                PaletteCommand::Fit | PaletteCommand::SketchTool(SketchTool::Dimension)
+            );
         }
         let sketching = self.sketch.is_some();
         let body = self.solid().is_some() && self.failed_at.is_none();
