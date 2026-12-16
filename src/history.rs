@@ -155,6 +155,106 @@ pub(crate) fn stage(part: &mut Part, command: HistoryCommand) -> Result<Option<u
     Ok(focus_id)
 }
 
+/// Replay the exact user intents against a copy of the saved feature, never
+/// accepting a caller-supplied replacement topology, formula or coordinate.
+/// The result is a *candidate*: evaluate all active dependencies before
+/// committing it to the document or replacing a file.
+pub fn preview_relation_edits(
+    part: &Part,
+    position: usize,
+    edits: &[crate::exact_sketch::relations::RelationEdit],
+) -> Result<Part, CadError> {
+    use crate::exact_sketch::Curve;
+    use crate::exact_sketch::constraints::{Axis, AxisLock};
+    use crate::part::Profile;
+
+    let mut candidate = part.clone();
+    let feature = feature_at_mut(&mut candidate, position)?;
+    let id = feature.id;
+    if !feature.enabled || position >= part.built_count() || edits.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "sketch edits require an active feature and at least one operation".into(),
+        ));
+    }
+    let FeatureKind::Extrude {
+        profile: Profile::SketchV1 { sketch },
+        ..
+    } = &mut feature.kind
+    else {
+        return Err(CadError::InvalidParameter(
+            "sketch edits require a saved exact extrusion".into(),
+        ));
+    };
+
+    let mut locks = Vec::new();
+    let mut formula_radii = Vec::new();
+    let has_source = part.feature_expression_source(id).is_some();
+    if has_source {
+        let source = part.feature_value_preserving_expressions(&part.features[position]);
+        let raw = &source["profile"]["sketch"];
+        for (i, point) in sketch.points.iter().enumerate() {
+            for (index, axis) in [Axis::X, Axis::Y].into_iter().enumerate() {
+                if raw["points"][i]["xy"][index].is_string() {
+                    locks.push(AxisLock {
+                        point: point.id,
+                        axis,
+                        mm: point.xy[index],
+                    });
+                }
+            }
+        }
+        let loops = std::iter::once((&sketch.outer, &raw["outer"])).chain(
+            sketch
+                .holes
+                .iter()
+                .enumerate()
+                .map(|(i, h)| (h, &raw["holes"][i])),
+        );
+        for (contour, json) in loops {
+            for (i, curve) in contour.curves.iter().enumerate() {
+                if let Curve::Circle { id, .. } = curve
+                    && json["curves"][i]["radius"].is_string()
+                {
+                    formula_radii.push(*id);
+                }
+            }
+        }
+    }
+    **sketch = sketch.solve_relation_edits_with_radii(edits, &locks, &formula_radii)?;
+    validate_kind(&feature.kind)?;
+    if has_source {
+        // Restore expressions over the new numeric fields and relation set,
+        // not over the old profile. Re-evaluate to guard against stale input.
+        let rebound = candidate.feature_value_preserving_expressions(&candidate.features[position]);
+        let preview = candidate.features[position].kind.clone();
+        candidate.set_feature_expression_source(id, rebound);
+        candidate.resolve_expressions()?;
+        if candidate.features[position].kind != preview {
+            return Err(CadError::InvalidParameter(
+                "the source formulas no longer match the sketch preview".into(),
+            ));
+        }
+    }
+    Ok(candidate)
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn stage_relation_edits(
+    part: &mut Part,
+    position: usize,
+    kind: FeatureKind,
+    edits: &[crate::exact_sketch::relations::RelationEdit],
+) -> Result<(), CadError> {
+    let candidate = preview_relation_edits(part, position, edits)?;
+    if candidate.features[position].kind != kind {
+        return Err(CadError::InvalidParameter(
+            "sketch changed since dimension preview; reopen it before applying".into(),
+        ));
+    }
+    *part = candidate;
+    Ok(())
+}
+
 /// Stage a single explicit saved relation change. Unlike a generic update,
 /// removal permits a metadata delta but no geometry movement. Creation can
 /// move existing numeric anchors, not replace the topology or operation.
@@ -168,6 +268,12 @@ pub(crate) fn stage_relation_edit(
     use crate::exact_sketch::relations::RelationEdit;
     use crate::part::Profile;
 
+    if !matches!(
+        edit,
+        RelationEdit::AddHorizontal(_) | RelationEdit::AddVertical(_) | RelationEdit::Remove(_)
+    ) {
+        return stage_relation_edits(part, position, kind, &[edit]);
+    }
     let feature = feature_at_mut(part, position)?;
     let mut expected = feature.kind.clone();
     let FeatureKind::Extrude {

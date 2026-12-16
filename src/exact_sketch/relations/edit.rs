@@ -1,0 +1,306 @@
+//! Transactional, explicit editing of saved sketch relations. File loading
+//! and ordinary history/parameter evaluation never invoke these operations.
+
+use super::*;
+use crate::exact_sketch::constraints::AxisLock;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RelationEdit {
+    AddHorizontal(CurveId),
+    AddVertical(CurveId),
+    /// Anchor the current coordinates (never silently move to the origin).
+    AddFixed(PointId),
+    /// Positive magnitude; use the current projection's direction.
+    AddDimension {
+        line: CurveId,
+        axis: Axis,
+        mm: f64,
+    },
+    /// Project between two anchors, e.g. from a corner to a bore centre.
+    AddPointDimension {
+        start: PointId,
+        end: PointId,
+        axis: Axis,
+        mm: f64,
+    },
+    /// Literal radius, not diameter.
+    AddRadius {
+        circle: CurveId,
+        mm: f64,
+    },
+    /// Preserve the original target, axis, sign and relation ID.
+    SetDimension {
+        id: RelationId,
+        mm: f64,
+    },
+    Remove(RelationId),
+}
+
+impl RelationEdit {
+    /// Apply only metadata to a draft. Historical H/V alignment can also
+    /// supply transient endpoint locks before projecting this draft.
+    pub(crate) fn apply(self, sketch: &mut ExactSketch) -> Result<RelationId, CadError> {
+        if let Self::Remove(target) | Self::SetDimension { id: target, .. } = self {
+            let set = sketch
+                .relations
+                .as_mut()
+                .ok_or_else(|| bad("no saved relations"))?;
+            let index = set
+                .items
+                .iter()
+                .position(|relation| relation.id() == target)
+                .ok_or_else(|| bad(format!("saved relation #{} does not exist", target.0)))?;
+            if let Self::SetDimension { mm, .. } = self {
+                match &mut set.items[index] {
+                    Relation::Dimension { delta_mm, .. }
+                    | Relation::PointDimension { delta_mm, .. } => {
+                        *delta_mm = magnitude(mm)?.copysign(*delta_mm)
+                    }
+                    Relation::Radius { mm: radius, .. } if valid_radius(mm) => *radius = mm,
+                    Relation::Radius { .. } => return Err(bad("invalid circle radius")),
+                    _ => return Err(bad(format!("relation #{} is not a dimension", target.0))),
+                }
+            } else {
+                set.items.remove(index);
+            }
+            return Ok(target);
+        }
+        let id = RelationId(
+            sketch
+                .relations
+                .as_ref()
+                .map_or(1, |set| set.next_relation_id),
+        );
+        let next =
+            id.0.checked_add(1)
+                .ok_or_else(|| bad("saved relation IDs are exhausted"))?;
+        let relation = match self {
+            Self::AddHorizontal(line) => Relation::Horizontal { id, line },
+            Self::AddVertical(line) => Relation::Vertical { id, line },
+            Self::AddFixed(point) => Relation::Fixed {
+                id,
+                point,
+                xy: sketch.position(point)?,
+            },
+            Self::AddDimension { line, axis, mm } => {
+                let delta = sketch.projection(line, axis)?;
+                if !valid_span(delta) {
+                    return Err(bad(
+                        "the line projection is too small to infer its direction",
+                    ));
+                }
+                Relation::Dimension {
+                    id,
+                    line,
+                    axis,
+                    delta_mm: magnitude(mm)?.copysign(delta),
+                }
+            }
+            Self::AddPointDimension {
+                start,
+                end,
+                axis,
+                mm,
+            } => {
+                let delta =
+                    sketch.position(end)?[axis.index()] - sketch.position(start)?[axis.index()];
+                if !valid_span(delta) {
+                    return Err(bad(
+                        "the point projection is too small to infer its direction",
+                    ));
+                }
+                Relation::PointDimension {
+                    id,
+                    start,
+                    end,
+                    axis,
+                    delta_mm: magnitude(mm)?.copysign(delta),
+                }
+            }
+            Self::AddRadius { circle, mm } => {
+                if !valid_radius(mm) {
+                    return Err(bad("invalid circle radius"));
+                }
+                Relation::Radius { id, circle, mm }
+            }
+            Self::Remove(_) | Self::SetDimension { .. } => unreachable!(),
+        };
+        let set = sketch.relations.get_or_insert_with(|| RelationSet {
+            version: VERSION,
+            next_relation_id: 1,
+            items: Vec::new(),
+        });
+        if set.items.len() >= MAX_CONSTRAINTS {
+            return Err(bad("the saved relation set is at its limit"));
+        }
+        if let Some(existing) = set
+            .items
+            .iter()
+            .find(|existing| existing.equation() == relation.equation())
+        {
+            return Err(bad(format!(
+                "saved relation #{} already matches",
+                existing.id().0
+            )));
+        }
+        set.next_relation_id = next;
+        set.items.push(relation);
+        Ok(id)
+    }
+}
+
+fn magnitude(mm: f64) -> Result<f64, CadError> {
+    if mm > 0.0 && valid_span(mm) {
+        Ok(mm)
+    } else {
+        Err(bad(
+            "a dimension must be a positive, finite distance in the supported range",
+        ))
+    }
+}
+
+impl ExactSketch {
+    fn position(&self, id: PointId) -> Result<[f64; 2], CadError> {
+        self.points
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.xy)
+            .ok_or_else(|| bad(format!("point #{} does not exist", id.0)))
+    }
+
+    fn projection(&self, line: CurveId, axis: Axis) -> Result<f64, CadError> {
+        let Some(Curve::Line { start, end, .. }) = std::iter::once(&self.outer)
+            .chain(&self.holes)
+            .flat_map(|c| &c.curves)
+            .find(|curve| curve.id() == line)
+        else {
+            return Err(bad(format!("curve #{} is not a straight line", line.0)));
+        };
+        Ok(self.position(*end)?[axis.index()] - self.position(*start)?[axis.index()])
+    }
+
+    /// Suggestions for a UI to offer visibly, never to apply on read. No
+    /// tolerance snapping, no off-origin anchors, no resurrection of removed
+    /// constraints, and no orientation assumptions for oblique segments.
+    pub fn suggest_axis_relations(&self, anchor_origin: bool) -> Vec<RelationEdit> {
+        if self.relations.is_some() {
+            return Vec::new();
+        }
+        let coords: BTreeMap<_, _> = self.points.iter().map(|p| (p.id, p.xy)).collect();
+        let mut edits = Vec::new();
+        for &curve in std::iter::once(&self.outer)
+            .chain(&self.holes)
+            .flat_map(|c| &c.curves)
+        {
+            if let Curve::Line { id, start, end } = curve
+                && let (Some(a), Some(b)) = (coords.get(&start), coords.get(&end))
+            {
+                if a[1] == b[1] && a[0] != b[0] {
+                    edits.push(RelationEdit::AddHorizontal(id));
+                } else if a[0] == b[0] && a[1] != b[1] {
+                    edits.push(RelationEdit::AddVertical(id));
+                }
+            }
+        }
+        if anchor_origin && let Some(p) = self.points.iter().find(|p| p.xy == [0.0, 0.0]) {
+            edits.push(RelationEdit::AddFixed(p.id));
+        }
+        edits
+    }
+
+    pub fn solve_relation_edit(
+        &self,
+        edit: RelationEdit,
+        locks: &[AxisLock],
+    ) -> Result<Self, CadError> {
+        self.solve_relation_edits(&[edit], locks)
+    }
+
+    pub fn solve_relation_edits(
+        &self,
+        edits: &[RelationEdit],
+        locks: &[AxisLock],
+    ) -> Result<Self, CadError> {
+        self.solve_relation_edits_with_radii(edits, locks, &[])
+    }
+
+    /// Each operation sees the previous result, including the current
+    /// coordinates when a point is pinned. The entire batch is atomic.
+    pub fn solve_relation_edits_with_radii(
+        &self,
+        edits: &[RelationEdit],
+        locks: &[AxisLock],
+        formula_radii: &[CurveId],
+    ) -> Result<Self, CadError> {
+        if edits.len() > MAX_CONSTRAINTS {
+            return Err(bad("too many sketch edits"));
+        }
+        if locks.is_empty() && formula_radii.is_empty() {
+            self.validate_relations()?;
+        } else {
+            self.constraint_state_with_radii(locks, formula_radii)?;
+        }
+        let mut draft = self.clone();
+        for &edit in edits {
+            // Only offer a new driver if its row adds independent rank.
+            // Editing a previously accepted driver uses SetDimension.
+            let moves = match edit {
+                RelationEdit::AddDimension { line, axis, .. } => {
+                    let (_, state) = draft.solve_saved(locks, formula_radii)?;
+                    if !state.can_dimension(line, axis) {
+                        return Err(bad(format!(
+                            "projection of line #{} is already determined or unavailable",
+                            line.0
+                        )));
+                    }
+                    true
+                }
+                RelationEdit::AddPointDimension {
+                    start, end, axis, ..
+                } => {
+                    let (_, state) = draft.solve_saved(locks, formula_radii)?;
+                    if !state.can_dimension_points(start, end, axis) {
+                        return Err(bad(format!(
+                            "projection of points #{} and #{} is already determined or unavailable",
+                            start.0, end.0
+                        )));
+                    }
+                    true
+                }
+                RelationEdit::AddRadius { circle, .. } => {
+                    if formula_radii.contains(&circle)
+                        || draft
+                            .relations
+                            .iter()
+                            .flat_map(|s| &s.items)
+                            .any(|r| matches!(r, Relation::Radius {circle:id,..} if *id == circle))
+                    {
+                        return Err(bad(format!(
+                            "radius of circle #{} is already determined",
+                            circle.0
+                        )));
+                    }
+                    true
+                }
+                RelationEdit::SetDimension { id, .. } => {
+                    if draft.relations.iter().flat_map(|s| &s.items).any(|r|
+                        matches!(r, Relation::Radius {id: target,circle,..} if *target==id && formula_radii.contains(circle))) {
+                        return Err(bad("cannot override a formula radius"));
+                    }
+                    true
+                }
+                RelationEdit::AddHorizontal(line) => draft.projection(line, Axis::Y)? != 0.0,
+                RelationEdit::AddVertical(line) => draft.projection(line, Axis::X)? != 0.0,
+                RelationEdit::AddFixed(_) | RelationEdit::Remove(_) => false,
+            };
+            edit.apply(&mut draft)?;
+            if moves {
+                draft = draft.solve_saved(locks, formula_radii)?.0.sketch;
+            }
+        }
+        // Stationary metadata edits (including a large run of inferred
+        // exact H/V edges) need no projection; still validate all references.
+        draft.resolve()?;
+        Ok(draft)
+    }
+}

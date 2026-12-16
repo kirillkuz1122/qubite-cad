@@ -1,46 +1,75 @@
-//! Exact linear positional constraints for an existing SketchV1 wire layout.
-//!
-//! The legacy sketched-solid solver uses the same fixed and coordinate-difference
-//! equations, but also has nonlinear distance equations. Here, coordinates are
-//! assigned by equality classes: no iteration, rank tolerance, or nonconvergence
-//! is used to classify a contradiction. This module does not change file formats.
+//! Direct linear constraints for SketchV1. Equality classes carry the exact
+//! H/V identities. Signed, local-axis dimensions connect those classes by
+//! offsets. Each connected component has just one translation variable,
+//! removed by a fixed coordinate or a formula. No iterative rank estimate.
 
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::{Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, valid_coord};
+use super::{
+    Anchor, Curve, CurveId, ExactSketch, JOIN_TOL_MM, MAX_COORD_MM, MAX_CURVES, MAX_HOLES,
+    MAX_POINTS, PointId, bad, valid_coord, valid_radius,
+};
 use crate::error::CadError;
 
 /// Upper bound for a single solve; redundant equations are allowed.
 pub const MAX_CONSTRAINTS: usize = 2048;
 
-/// A positional equation (coordinates in sketch-local mm).
+/// Coordinates and distances are in sketch-local mm.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Constraint {
-    /// Set both coordinates of the named anchor to explicit values.
-    Fixed { point: PointId, xy: [f64; 2] },
-    /// A named straight line's two endpoint Y coordinates are identical.
-    Horizontal { line: CurveId },
-    /// A named straight line's two endpoint X coordinates are identical.
-    Vertical { line: CurveId },
+    Fixed {
+        point: PointId,
+        xy: [f64; 2],
+    },
+    Horizontal {
+        line: CurveId,
+    },
+    Vertical {
+        line: CurveId,
+    },
+    /// end[axis] - start[axis]. Not the length of a sloping line.
+    Dimension {
+        line: CurveId,
+        axis: Axis,
+        delta_mm: f64,
+    },
+    PointDimension {
+        start: PointId,
+        end: PointId,
+        axis: Axis,
+        delta_mm: f64,
+    },
+    Radius {
+        circle: CurveId,
+        mm: f64,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Axis {
     X,
     Y,
 }
 
+impl Axis {
+    pub(super) fn index(self) -> usize {
+        usize::from(self == Self::Y)
+    }
+}
+
 /// A transient formula-controlled coordinate. It is intentionally not a
 /// saved relation or a user-visible degree of freedom.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct AxisLock {
+pub struct AxisLock {
     pub point: PointId,
     pub axis: Axis,
     pub mm: f64,
 }
 
-/// Positional degrees of freedom of the anchors, not a count of curve radii,
-/// plane frame variables, or constraints inferred from the outline's shape.
+/// Positional degrees of freedom of the anchors. For the whole sketch,
+/// including independent circle radii, use ExactSketch::constraint_state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintStatus {
     FullyConstrained,
@@ -49,10 +78,51 @@ pub enum ConstraintStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Solution {
-    /// A validated SketchV1 profile. Curve/point/loop IDs, plane and radii are
-    /// unchanged; only anchor positions can differ.
+    /// IDs, topology and plane are unchanged.
     pub sketch: ExactSketch,
     pub status: ConstraintStatus,
+}
+
+/// Report for the authored constraints and transient formula locks, not
+/// inferred coincidences. A known length doesn't make the line stationary.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ConstraintState {
+    pub degrees_of_freedom: usize,
+    pub locked_points: BTreeSet<PointId>,
+    pub locked_curves: BTreeSet<CurveId>,
+    lines: BTreeMap<CurveId, [PointId; 2]>,
+    point_state: BTreeMap<PointId, PointState>,
+    available_radii: BTreeSet<CurveId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PointState {
+    xy: [f64; 2],
+    // None is the single absolute world frame. Otherwise all coordinates
+    // with a given component ID share one unrestricted translation.
+    free_component: [Option<usize>; 2],
+}
+
+impl ConstraintState {
+    /// False for a projection already implied by the other equations,
+    /// zero projections with no direction, and unsupported targets.
+    pub fn can_dimension(&self, line: CurveId, axis: Axis) -> bool {
+        self.lines
+            .get(&line)
+            .is_some_and(|&[a, b]| self.can_dimension_points(a, b, axis))
+    }
+
+    pub fn can_dimension_points(&self, start: PointId, end: PointId, axis: Axis) -> bool {
+        let (Some(a), Some(b)) = (self.point_state.get(&start), self.point_state.get(&end)) else {
+            return false;
+        };
+        let i = axis.index();
+        a.free_component[i] != b.free_component[i] && valid_span(b.xy[i] - a.xy[i])
+    }
+
+    pub fn can_dimension_radius(&self, circle: CurveId) -> bool {
+        self.available_radii.contains(&circle)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,18 +139,21 @@ pub enum ConstraintError {
         second: PointId,
         second_mm: f64,
     },
+    #[error(
+        "contradictory {axis:?} dimension between {points:?}: required {delta_mm} mm, got {actual_mm} mm"
+    )]
+    ContradictoryDimension {
+        points: [PointId; 2],
+        axis: Axis,
+        delta_mm: f64,
+        actual_mm: f64,
+    },
     #[error("equations are consistent, but resulting profile is invalid: {0}")]
     InvalidProfile(#[source] CadError),
 }
 
-/// Solve fixed positions and horizontal/vertical straight lines without
-/// mutating the input, even on failure.
-///
-/// Each free coordinate class takes the mean of its input coordinates
-/// (least movement in squared distance), using deterministic point-ID order.
-/// Every member receives the same floating-point value; incompatible explicit
-/// fixes are rejected rather than being averaged with tolerance. ExactSketch's
-/// normal geometry checks validate the projected coordinates before return.
+/// Solve without mutating the input. Free components minimize squared
+/// displacement of their members; fixed coordinates are never averaged.
 pub fn solve(
     sketch: &ExactSketch,
     constraints: &[Constraint],
@@ -93,10 +166,88 @@ pub(crate) fn solve_with_axis_locks(
     constraints: &[Constraint],
     locked: &[AxisLock],
 ) -> Result<Solution, ConstraintError> {
+    solve_system(sketch, constraints, locked, &[]).map(|(solution, _)| solution)
+}
+
+impl ExactSketch {
+    pub fn constraint_state(&self, locks: &[AxisLock]) -> Result<ConstraintState, CadError> {
+        self.constraint_state_with_radii(locks, &[])
+    }
+
+    pub fn constraint_state_with_radii(
+        &self,
+        locks: &[AxisLock],
+        formula_radii: &[CurveId],
+    ) -> Result<ConstraintState, CadError> {
+        self.validate_relations()?;
+        let (solution, state) = self.solve_saved(locks, formula_radii)?;
+        if solution.sketch != *self {
+            return Err(bad("formula coordinates no longer match this sketch"));
+        }
+        Ok(state)
+    }
+
+    pub(super) fn solve_saved(
+        &self,
+        locks: &[AxisLock],
+        formula_radii: &[CurveId],
+    ) -> Result<(Solution, ConstraintState), CadError> {
+        let equations: Vec<_> = self
+            .relations
+            .iter()
+            .flat_map(|set| &set.items)
+            .map(|r| r.equation())
+            .collect();
+        solve_system(self, &equations, locks, formula_radii).map_err(|e| bad(e.to_string()))
+    }
+}
+
+pub(super) fn valid_span(delta: f64) -> bool {
+    (JOIN_TOL_MM..=2.0 * MAX_COORD_MM).contains(&delta.abs())
+}
+
+/// Subtracting large, nonzero endpoints can lose low bits. Permit only a
+/// few floating-point roundoff units, not a modelling or join tolerance.
+pub(super) fn span_matches(start: f64, end: f64, delta: f64) -> bool {
+    let scale = start.abs().max(end.abs()).max(delta.abs()).max(1.0);
+    ((end - start) - delta).abs() <= 8.0 * f64::EPSILON * scale
+}
+
+fn line_points(
+    curves: &BTreeMap<CurveId, Curve>,
+    line: CurveId,
+) -> Result<[PointId; 2], ConstraintError> {
+    if let Some(&Curve::Line { start, end, .. }) = curves.get(&line) {
+        Ok([start, end])
+    } else {
+        Err(invalid(format!("curve #{} is not a straight line", line.0)))
+    }
+}
+
+impl Constraint {
+    pub(super) fn dimension_points(
+        self,
+        curves: &BTreeMap<CurveId, Curve>,
+    ) -> Result<[PointId; 2], ConstraintError> {
+        match self {
+            Self::Dimension { line, .. } => line_points(curves, line),
+            Self::PointDimension { start, end, .. } => Ok([start, end]),
+            _ => Err(invalid("expected a projected dimension")),
+        }
+    }
+}
+
+fn solve_system(
+    sketch: &ExactSketch,
+    constraints: &[Constraint],
+    locked: &[AxisLock],
+    formula_radii: &[CurveId],
+) -> Result<(Solution, ConstraintState), ConstraintError> {
     if sketch.points.len() > MAX_POINTS
         || sketch.holes.len() > MAX_HOLES
         || constraints.len() > MAX_CONSTRAINTS
         || locked.len() > MAX_POINTS * 2
+        || formula_radii.len() > MAX_CURVES
         || std::iter::once(&sketch.outer)
             .chain(&sketch.holes)
             .map(|c| c.curves.len())
@@ -139,16 +290,23 @@ pub(crate) fn solve_with_axis_locks(
             )));
         }
     }
-    let [mut x, mut y] = std::array::from_fn(|_| EqualityClasses::new(sketch.points.len()));
-    let mut fixes = [Vec::new(), Vec::new()];
+    let mut axes: [AxisSystem; 2] = std::array::from_fn(|_| AxisSystem::new(sketch.points.len()));
+    let mut radii = BTreeMap::new();
+    for &circle in formula_radii {
+        let Some(Curve::Circle { radius, .. }) = curves.get(&circle) else {
+            return Err(invalid(format!("{circle:?} is not a circle")));
+        };
+        radii.insert(circle, *radius);
+    }
     for &AxisLock { point, axis, mm } in locked {
         if !valid_coord(mm) {
             return Err(invalid(format!(
                 "axis lock for {point:?} has invalid coordinates"
             )));
         }
-        let axis = usize::from(axis == Axis::Y);
-        fixes[axis].push((point, point_index(point)?, mm));
+        axes[axis.index()]
+            .fixed
+            .push((point, point_index(point)?, mm));
     }
     for &constraint in constraints {
         match constraint {
@@ -160,52 +318,92 @@ pub(crate) fn solve_with_axis_locks(
                     )));
                 }
                 for (axis, coordinate) in xy.into_iter().enumerate() {
-                    fixes[axis].push((point, index, coordinate));
+                    axes[axis].fixed.push((point, index, coordinate));
                 }
             }
             Constraint::Horizontal { line } | Constraint::Vertical { line } => {
-                let Some(Curve::Line { start, end, .. }) = curves.get(&line) else {
-                    return Err(invalid(format!("curve {line:?} is not a straight line")));
-                };
-                let pair = [point_index(*start)?, point_index(*end)?];
-                if matches!(constraint, Constraint::Horizontal { .. }) {
-                    y.join(pair);
-                } else {
-                    x.join(pair);
+                let [a, b] = line_points(&curves, line)?;
+                let axis = usize::from(matches!(constraint, Constraint::Horizontal { .. }));
+                axes[axis].equal.join([point_index(a)?, point_index(b)?]);
+            }
+            Constraint::Dimension { axis, delta_mm, .. }
+            | Constraint::PointDimension { axis, delta_mm, .. } => {
+                let [start, end] = constraint.dimension_points(&curves)?;
+                if !valid_span(delta_mm) || start == end {
+                    return Err(invalid("invalid projected distance"));
+                }
+                axes[axis.index()].spans.push(Span {
+                    pair: [point_index(start)?, point_index(end)?],
+                    delta: delta_mm,
+                });
+            }
+            Constraint::Radius { circle, mm } => {
+                if !valid_radius(mm) || !matches!(curves.get(&circle), Some(Curve::Circle { .. })) {
+                    return Err(invalid(format!("invalid radius or circle {circle:?}")));
+                }
+                if radii.insert(circle, mm).is_some_and(|prior| prior != mm) {
+                    return Err(invalid(format!("conflicting radius on {circle:?}")));
                 }
             }
         }
     }
-
+    let [x, y] = axes;
+    let values = [
+        x.project(Axis::X, &sketch.points, &points)?,
+        y.project(Axis::Y, &sketch.points, &points)?,
+    ];
+    let degrees_of_freedom = values.iter().map(|v| v.free).sum();
+    let mut state = ConstraintState {
+        degrees_of_freedom,
+        ..Default::default()
+    };
     let mut projected = sketch.clone();
-    let mut degrees_of_freedom = 0;
-    for (axis_index, (axis, mut classes)) in [(Axis::X, x), (Axis::Y, y)].into_iter().enumerate() {
-        let mut groups = vec![Group::default(); sketch.points.len()];
-        for &(point, index, mm) in &fixes[axis_index] {
-            let group = &mut groups[classes.root(index)];
-            if let Some((first, first_mm)) = group.fixed {
-                if first_mm != mm {
-                    return Err(ConstraintError::Contradictory {
-                        axis,
-                        first,
-                        first_mm,
-                        second: point,
-                        second_mm: mm,
-                    });
-                }
-            } else {
-                group.fixed = Some((point, mm));
+    for (index, point) in projected.points.iter_mut().enumerate() {
+        point.xy = std::array::from_fn(|a| values[a].coordinates[index]);
+        let free_component = std::array::from_fn(|a| {
+            (!values[a].locked[index]).then_some(values[a].components[index])
+        });
+        state.point_state.insert(
+            point.id,
+            PointState {
+                xy: point.xy,
+                free_component,
+            },
+        );
+        if values.iter().all(|v| v.locked[index]) {
+            state.locked_points.insert(point.id);
+        }
+    }
+    for curve in std::iter::once(&mut projected.outer)
+        .chain(&mut projected.holes)
+        .flat_map(|c| &mut c.curves)
+    {
+        let locked = match curve {
+            Curve::Line { id, start, end } => {
+                state.lines.insert(*id, [*start, *end]);
+                state.locked_points.contains(start) && state.locked_points.contains(end)
             }
-        }
-        for &index in points.values() {
-            groups[classes.root(index)].sample(sketch.points[index].xy[axis_index]);
-        }
-        degrees_of_freedom += groups
-            .iter()
-            .filter(|g| g.count > 0 && g.fixed.is_none())
-            .count();
-        for (index, point) in projected.points.iter_mut().enumerate() {
-            point.xy[axis_index] = groups[classes.root(index)].value();
+            Curve::Arc {
+                start,
+                through,
+                end,
+                ..
+            } => [*start, *through, *end]
+                .iter()
+                .all(|p| state.locked_points.contains(p)),
+            Curve::Circle { id, center, radius } => {
+                if let Some(&mm) = radii.get(id) {
+                    *radius = mm;
+                    state.locked_points.contains(center)
+                } else {
+                    state.degrees_of_freedom += 1;
+                    state.available_radii.insert(*id);
+                    false
+                }
+            }
+        };
+        if locked {
+            state.locked_curves.insert(curve.id());
         }
     }
     projected
@@ -216,53 +414,179 @@ pub(crate) fn solve_with_axis_locks(
     } else {
         ConstraintStatus::UnderConstrained { degrees_of_freedom }
     };
-    Ok(Solution {
-        sketch: projected,
-        status,
-    })
+    Ok((
+        Solution {
+            sketch: projected,
+            status,
+        },
+        state,
+    ))
 }
 
 fn invalid(message: impl Into<String>) -> ConstraintError {
     ConstraintError::InvalidInput(message.into())
 }
 
+#[derive(Clone, Copy)]
+struct Span {
+    pair: [usize; 2],
+    delta: f64,
+}
+
+struct AxisSystem {
+    equal: EqualityClasses,
+    fixed: Vec<(PointId, usize, f64)>,
+    spans: Vec<Span>,
+}
+
+struct Projection {
+    coordinates: Vec<f64>,
+    components: Vec<usize>,
+    locked: Vec<bool>,
+    free: usize,
+}
+
+impl AxisSystem {
+    fn new(count: usize) -> Self {
+        Self {
+            equal: EqualityClasses::new(count),
+            fixed: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    /// Work on the quotient graph of equal coordinates. Traverse from
+    /// fixed groups first, so an absolute fixed value is never reconstructed
+    /// by subtracting (and re-adding) a floating-point chain of offsets.
+    fn project(
+        mut self,
+        axis: Axis,
+        points: &[Anchor],
+        by_id: &BTreeMap<PointId, usize>,
+    ) -> Result<Projection, ConstraintError> {
+        let n = points.len();
+        let group: Vec<_> = (0..n).map(|i| self.equal.root(i)).collect();
+        let mut fixed = vec![None; n];
+        for (point, index, mm) in self.fixed {
+            let slot = &mut fixed[group[index]];
+            if let Some((first, first_mm)) = *slot {
+                if first_mm != mm {
+                    return Err(ConstraintError::Contradictory {
+                        axis,
+                        first,
+                        first_mm,
+                        second: point,
+                        second_mm: mm,
+                    });
+                }
+            } else {
+                *slot = Some((point, mm));
+            }
+        }
+        self.spans
+            .sort_unstable_by_key(|s| s.pair.map(|i| points[i].id));
+        let mut graph = vec![Vec::new(); n];
+        for span in &self.spans {
+            let [a, b] = span.pair.map(|i| group[i]);
+            graph[a].push((b, span.delta));
+            graph[b].push((a, -span.delta));
+        }
+        let roots = || by_id.values().map(|&i| group[i]);
+        let mut component = vec![usize::MAX; n];
+        let mut position = vec![0.0; n];
+        let mut free = 0;
+        for seed in roots().filter(|&g| fixed[g].is_some()).chain(roots()) {
+            if component[seed] != usize::MAX {
+                continue;
+            }
+            component[seed] = seed;
+            free += usize::from(fixed[seed].is_none());
+            position[seed] = fixed[seed].map_or(0.0, |(_, mm)| mm);
+            let mut queue = VecDeque::from([seed]);
+            while let Some(g) = queue.pop_front() {
+                for &(next, offset) in &graph[g] {
+                    if component[next] != usize::MAX {
+                        continue;
+                    }
+                    component[next] = seed;
+                    position[next] = fixed[next].map_or(position[g] + offset, |(_, mm)| mm);
+                    queue.push_back(next);
+                }
+            }
+        }
+        // Keep already-satisfied components byte-stable, even after a
+        // decimal dimension has been saved and reopened far from zero.
+        let components: Vec<_> = group.iter().map(|&g| component[g]).collect();
+        let locked: Vec<_> = components.iter().map(|&g| fixed[g].is_some()).collect();
+        let input = |i: usize| points[i].xy[axis.index()];
+        let mut translations = vec![Mean::default(); n];
+        let mut unchanged = vec![true; n];
+        for &i in by_id.values() {
+            let root = components[i];
+            let g = group[i];
+            unchanged[root] &=
+                input(i) == input(g) && fixed[g].is_none_or(|(_, mm)| mm == input(i));
+            translations[root].sample(input(i) - position[g]);
+        }
+        for span in &self.spans {
+            let [a, b] = span.pair;
+            unchanged[components[a]] &= span_matches(input(a), input(b), span.delta);
+        }
+        let coordinates: Vec<_> = (0..n)
+            .map(|i| {
+                let root = components[i];
+                if unchanged[root] {
+                    input(i)
+                } else if locked[i] {
+                    position[group[i]]
+                } else {
+                    position[group[i]] + translations[root].value()
+                }
+            })
+            .collect();
+        // Cross edges close cycles; a second pinned group has the same
+        // effect. Never overwrite a conflicting target or average it away.
+        for span in self.spans {
+            let [a, b] = span.pair.map(|i| coordinates[i]);
+            if !span_matches(a, b, span.delta) {
+                return Err(ConstraintError::ContradictoryDimension {
+                    axis,
+                    points: span.pair.map(|i| points[i].id),
+                    delta_mm: span.delta,
+                    actual_mm: b - a,
+                });
+            }
+        }
+        Ok(Projection {
+            coordinates,
+            components,
+            locked,
+            free,
+        })
+    }
+}
+
 #[derive(Default, Clone, Copy)]
-struct Group {
-    fixed: Option<(PointId, f64)>,
-    first: f64,
-    same: bool,
+struct Mean {
     sum: f64,
     count: usize,
 }
 
-impl Group {
+impl Mean {
     fn sample(&mut self, value: f64) {
-        if self.count == 0 {
-            self.first = value;
-            self.same = true;
-        } else {
-            self.same &= self.first == value;
-        }
         self.count += 1;
         self.sum += value;
     }
 
     fn value(self) -> f64 {
-        if let Some((_, mm)) = self.fixed {
-            mm
-        } else if self.same {
-            // Avoid rounding a class already satisfied in the input.
-            self.first
-        } else {
-            self.sum / self.count as f64
-        }
+        self.sum / self.count as f64
     }
 }
 
-struct EqualityClasses(Vec<usize>);
+pub(super) struct EqualityClasses(Vec<usize>);
 
 impl EqualityClasses {
-    fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize) -> Self {
         Self((0..count).collect())
     }
 
@@ -274,8 +598,9 @@ impl EqualityClasses {
         point
     }
 
-    fn join(&mut self, pair: [usize; 2]) {
+    pub(super) fn join(&mut self, pair: [usize; 2]) -> bool {
         let [a, b] = pair.map(|point| self.root(point));
         self.0[a.max(b)] = a.min(b);
+        a != b
     }
 }

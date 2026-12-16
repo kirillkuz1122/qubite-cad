@@ -243,6 +243,7 @@ impl PaletteCommand {
             Self::Operation(operation) => operation.keywords().to_string(),
             Self::SketchTool(tool) => match tool {
                 SketchTool::Select => "select выбрать выделение",
+                SketchTool::Dimension => "dimension d размер диаметр закрепить точку связи",
                 SketchTool::Line => "line отрезок линия",
                 SketchTool::Rect => "rect rectangle прямоугольник",
                 SketchTool::Circle => "circle окружность",
@@ -291,6 +292,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand::CheckPrint,
     PaletteCommand::Templates,
     PaletteCommand::SketchTool(SketchTool::Select),
+    PaletteCommand::SketchTool(SketchTool::Dimension),
     PaletteCommand::SketchTool(SketchTool::Line),
     PaletteCommand::SketchTool(SketchTool::Rect),
     PaletteCommand::SketchTool(SketchTool::Circle),
@@ -3733,7 +3735,7 @@ impl QcApp {
             PanelAction::CancelOperation => self.cancel_studio_operation(),
             PanelAction::SetSketchTool(tool) => {
                 if let Some(session) = self.sketch.as_mut() {
-                    session.editor.set_tool(tool);
+                    session.choose_tool(tool);
                 }
             }
             PanelAction::ShowMeasure => {

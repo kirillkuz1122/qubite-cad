@@ -72,7 +72,10 @@ impl SketchEditor {
         if !self.pending.is_empty() {
             return Err("Завершите текущий элемент или нажмите Esc перед построением".into());
         }
-        let sketch = exact_sketch_from_entities(&self.entities, plane.plane())?;
+        let mut sketch = exact_sketch_from_entities(&self.entities, plane.plane())?;
+        if let Some(draft) = &self.dimensions {
+            draft.attach(&mut sketch)?;
+        }
         Ok(ProfileResult {
             profile: Profile::SketchV1 {
                 sketch: Box::new(sketch),
@@ -135,7 +138,7 @@ fn intern(points: &mut Vec<Anchor>, xy: [f64; 2]) -> Result<PointId, String> {
     Ok(id)
 }
 
-fn exact_sketch_from_entities(
+pub(super) fn exact_sketch_from_entities(
     entities: &[SketchEntity],
     plane: SketchPlane,
 ) -> Result<ExactSketch, String> {

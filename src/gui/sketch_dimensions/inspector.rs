@@ -1,0 +1,239 @@
+//! Human-readable constraints and controls, including a fallback target list
+//! for densely annotated sketches and an explicit pin/unpin tool.
+
+use super::*;
+use workbench::StudioColors;
+
+impl SketchSession {
+    pub(in crate::gui::sketch) fn dimension_hint(&self) -> Option<String> {
+        if !self.dimension_inspector_active() {
+            return None;
+        }
+        Some(match &self.dimensions.phase {
+            Phase::Pick if self.editor.tool != SketchTool::Dimension => {
+                "D продолжить · Enter проверить в 3D".into()
+            }
+            Phase::Pick => "Отрезок, окружность или две точки".into(),
+            Phase::FirstPoint(_) => "Укажите вторую точку".into(),
+            Phase::Place(Reference::Curve(id))
+                if self
+                    .model()
+                    .is_some_and(|m| matches!(m.curves[id], Curve::Line { .. })) =>
+            {
+                "Укажите место размера или параллельный отрезок".into()
+            }
+            Phase::Place(_) => "Щёлкните, где поставить размер".into(),
+            Phase::Fix => "Укажите точку фиксации · повторно: снять".into(),
+            Phase::Input(input) => format!(
+                "{} · Enter подтвердить",
+                input.target.title(self.displayed_axes())
+            ),
+        })
+    }
+
+    pub(in crate::gui::sketch) fn constraint_caption(&self) -> Option<String> {
+        let model = self.visible_model()?;
+        if model.ids.len() != self.editor.entities.len() || !self.editor.pending.is_empty() {
+            return None;
+        }
+        Some(match model.state.degrees_of_freedom {
+            0 => "Эскиз полностью определён".to_string(),
+            n => format!("Степеней свободы: {n}"),
+        })
+    }
+
+    pub(in crate::gui::sketch) fn constraint_badge(&self, ui: &mut egui::Ui, c: StudioColors) {
+        if let Some(text) = self.constraint_caption() {
+            let model = self.model().unwrap();
+            let color = if model.state.degrees_of_freedom == 0 {
+                c.success
+            } else {
+                c.accent
+            };
+            ui.colored_label(color,egui::RichText::new(text).strong())
+                .on_hover_text("Учитываются положение и размеры. Заданные длины сами по себе не фиксируют положение детали.");
+        }
+    }
+
+    pub(in crate::gui::sketch) fn dimension_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: StudioColors,
+    ) -> PanelAction {
+        self.dimensions.hovered = None;
+        let mut action = PanelAction::None;
+        let active = self.editor.tool == SketchTool::Dimension;
+        let saved = self.saved_edit.is_some();
+        workbench::eyebrow(
+            ui,
+            if saved {
+                "ИСТОРИЯ  /  ЭСКИЗ"
+            } else {
+                "ЭСКИЗ  /  СВЯЗИ"
+            },
+            c,
+        );
+        ui.heading("Размер эскиза");
+        self.constraint_badge(ui, c);
+        if let Some(hint) = self.dimension_hint() {
+            ui.label(hint);
+        }
+        if self.dimensions.can_infer {
+            let mut auto = !self.dimensions.manual_only;
+            let hint = "Вместе с первым размером сохранить горизонтали и вертикали прямых отрезков. Закрепить точку (0; 0), если она есть.";
+            if ui
+                .checkbox(&mut auto, "Автосвязи H/V и начало")
+                .on_hover_text(hint)
+                .changed()
+            {
+                self.dimensions.manual_only = !auto;
+                self.cancel_placement();
+                self.message = self.prepare_dimensions().err();
+            }
+            if auto {
+                ui.weak("Применятся вместе с первым размером или фиксацией.");
+            }
+        }
+        let existing = match &self.dimensions.phase {
+            Phase::Input(field) => field.existing,
+            _ => None,
+        };
+        if matches!(self.dimensions.phase, Phase::Input(_)) {
+            ui.weak("Введите значение на холсте. Можно 12,5 или 50/4. Сохранится число в мм.");
+            ui.horizontal_wrapped(|ui| {
+                if workbench::accent_button(ui, "Задать размер", c).clicked() {
+                    self.accept_input();
+                    if self.message.is_none() {
+                        self.fitted = false;
+                    }
+                }
+                if ui.button("Отменить ввод").clicked() {
+                    self.cancel_placement();
+                }
+                if let Some(id) = existing
+                    && ui.button("Удалить размер").clicked()
+                {
+                    self.remove_dimension(id);
+                }
+            });
+        } else if !active {
+            if ui.button("Продолжить размеры  D").clicked() {
+                self.choose_tool(SketchTool::Dimension);
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let fix = matches!(self.dimensions.phase,Phase::Fix);
+                if ui.selectable_label(fix,"Закрепить точку").on_hover_text(
+                    "Закрепить в текущем положении. Чтобы снять фиксацию, щёлкните отмеченную точку ещё раз.").clicked() {
+                    self.cancel_placement();
+                    if !fix {self.dimensions.phase=Phase::Fix;}
+                }
+                if ui.button("К выбору  Esc").clicked() {
+                    self.choose_tool(SketchTool::Select);
+                }
+            });
+            if let Some(draft) = self.model() {
+                if draft.state.degrees_of_freedom > 0 && draft.state.locked_points.is_empty() {
+                    ui.weak("Положение свободно. Закрепите точку, чтобы задать опору.");
+                } else if matches!(
+                    self.dimensions.phase,
+                    Phase::Pick | Phase::FirstPoint(_) | Phase::Place(_)
+                ) {
+                    ui.weak("Две точки: вынесите размер вверх или вбок, чтобы выбрать ось. Окружность: щёлкните обод для Ø.");
+                }
+            }
+        }
+        if let Some(error) = &self.message {
+            ui.colored_label(c.error, error);
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.editor.history.is_empty(),
+                    egui::Button::new("Отменить  Ctrl+Z"),
+                )
+                .clicked()
+            {
+                self.sketch_history(false);
+            }
+            if ui
+                .add_enabled(!self.editor.redo.is_empty(), egui::Button::new("Повторить"))
+                .clicked()
+            {
+                self.sketch_history(true);
+            }
+        });
+        let ready =
+            self.check_dimension_input().is_ok() && (!saved || self.editor.has_dimension_edits());
+        if ready
+            && workbench::accent_button(
+                ui,
+                if saved {
+                    "К предпросмотру правки"
+                } else {
+                    "К предпросмотру"
+                },
+                c,
+            )
+            .clicked()
+        {
+            action = if saved {
+                PanelAction::PreviewSavedSketch
+            } else {
+                PanelAction::SketchDone
+            };
+        }
+        if saved && ui.button("Отменить правку").clicked() {
+            action = PanelAction::SketchCancel;
+        }
+        if let Some(model) = self.model() {
+            let drivers: Vec<_> = model.drivers().collect();
+            if !drivers.is_empty() {
+                ui.add_space(5.0);
+                workbench::eyebrow(ui, "УПРАВЛЯЮЩИЕ РАЗМЕРЫ", c);
+                ui.weak("Двойной щелчок по размеру на чертеже меняет значение.");
+                egui::ScrollArea::vertical()
+                    .id_salt("qc-dimension-list")
+                    .max_height(232.0)
+                    .show_rows(ui, 25.0, drivers.len(), |ui, rows| {
+                        for driver in &drivers[rows] {
+                            let label = format!(
+                                "№{} · {} · {} мм",
+                                driver.id.0,
+                                driver.target.title(self.displayed_axes()),
+                                driver.mm
+                            );
+                            let row = ui.selectable_label(existing == Some(driver.id), label);
+                            if row.hovered() {
+                                self.dimensions.hovered = Some(driver.id);
+                            }
+                            if row.clicked() {
+                                let offset = self
+                                    .model()
+                                    .unwrap()
+                                    .offsets
+                                    .get(&driver.id)
+                                    .map(|offset| *offset * self.px_per_mm)
+                                    .unwrap_or_else(|| {
+                                        self.default_offset(ui.max_rect(), driver.target)
+                                    });
+                                self.edit_label(*driver, offset);
+                            }
+                        }
+                    });
+            }
+        }
+        if !saved && self.editor.dimensions.is_some() {
+            egui::CollapsingHeader::new("Связи контура").show(ui, |ui| {
+                ui.weak("Снимите связи перед удалением рёбер. Форма останется прежней.");
+                if ui.button("Снять все связи и размеры").clicked() {
+                    self.editor.push_history();
+                    self.editor.dimensions = None;
+                    self.choose_tool(SketchTool::Select);
+                }
+            });
+        }
+        action
+    }
+}

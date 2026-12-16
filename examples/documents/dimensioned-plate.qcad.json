@@ -1,0 +1,78 @@
+{
+  "format": "qubite-cad-document",
+  "schema_version": 1,
+  "name": "Пластина с управляющими размерами",
+  "units": "mm",
+  "root": 1,
+  "next_component_id": 2,
+  "next_instance_id": 1,
+  "components": [
+    {
+      "id": 1,
+      "name": "Монтажная пластина",
+      "body": {
+        "kind": "part",
+        "part": {
+          "schema_version": 2,
+          "name": "Монтажная пластина",
+          "units": "mm",
+          "next_feature_id": 2,
+          "features": [
+            {
+              "id": 1,
+              "name": "Пластина с двумя отверстиями",
+              "type": "extrude",
+              "height": 4.0,
+              "mode": "add",
+              "profile": {
+                "type": "sketch_v1",
+                "sketch": {
+                  "points": [
+                    {"id": 1, "xy": [0.0, 0.0]},
+                    {"id": 2, "xy": [60.0, 0.0]},
+                    {"id": 3, "xy": [60.0, 32.0]},
+                    {"id": 4, "xy": [0.0, 32.0]},
+                    {"id": 5, "xy": [8.0, 16.0]},
+                    {"id": 6, "xy": [52.0, 16.0]}
+                  ],
+                  "outer": {
+                    "id": 1,
+                    "curves": [
+                      {"id": 1, "type": "line", "start": 1, "end": 2},
+                      {"id": 2, "type": "line", "start": 2, "end": 3},
+                      {"id": 3, "type": "line", "start": 3, "end": 4},
+                      {"id": 4, "type": "line", "start": 4, "end": 1}
+                    ]
+                  },
+                  "holes": [
+                    {"id": 2, "curves": [{"id": 5, "type": "circle", "center": 5, "radius": 2.5}]},
+                    {"id": 3, "curves": [{"id": 6, "type": "circle", "center": 6, "radius": 2.5}]}
+                  ],
+                  "relations": {
+                    "version": 1,
+                    "next_relation_id": 14,
+                    "items": [
+                      {"id": 1, "type": "horizontal", "line": 1},
+                      {"id": 2, "type": "vertical", "line": 2},
+                      {"id": 3, "type": "horizontal", "line": 3},
+                      {"id": 4, "type": "vertical", "line": 4},
+                      {"id": 5, "type": "fixed", "point": 1, "xy": [0.0, 0.0]},
+                      {"id": 6, "type": "dimension", "line": 1, "axis": "x", "delta_mm": 60.0},
+                      {"id": 7, "type": "dimension", "line": 2, "axis": "y", "delta_mm": 32.0},
+                      {"id": 8, "type": "point_dimension", "start": 1, "end": 5, "axis": "x", "delta_mm": 8.0},
+                      {"id": 9, "type": "point_dimension", "start": 1, "end": 5, "axis": "y", "delta_mm": 16.0},
+                      {"id": 10, "type": "radius", "circle": 5, "mm": 2.5},
+                      {"id": 11, "type": "point_dimension", "start": 2, "end": 6, "axis": "x", "delta_mm": -8.0},
+                      {"id": 12, "type": "point_dimension", "start": 2, "end": 6, "axis": "y", "delta_mm": 16.0},
+                      {"id": 13, "type": "radius", "circle": 6, "mm": 2.5}
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -309,6 +309,7 @@ const PRINT_OUTPUT: &[PaletteCommand] = &[
 pub(super) fn sketch_tool_icon(tool: SketchTool) -> Icon {
     match tool {
         SketchTool::Select => Icon::ScanLine,
+        SketchTool::Dimension => Icon::Ruler,
         SketchTool::Line => Icon::Minus,
         SketchTool::Rect => Icon::Square,
         SketchTool::Circle => Icon::Circle,
@@ -376,6 +377,25 @@ impl QcApp {
                             .map_or((false, false, false, false), |edit| edit.alignment_state());
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
+                                if ribbon_button(
+                                    ui,
+                                    Icon::Ruler,
+                                    "Размер",
+                                    "D · поставить или изменить размер на эскизе",
+                                    self.sketch()
+                                        .is_some_and(|s| s.tool == SketchTool::Dimension),
+                                    true,
+                                    c,
+                                )
+                                .clicked()
+                                    && let Some(session) = &mut self.sketch
+                                {
+                                    session.choose_tool(SketchTool::Dimension);
+                                }
+                                let has_lines = has_lines
+                                    && !self
+                                        .sketch()
+                                        .is_some_and(SketchEditor::has_dimension_edits);
                                 if has_lines
                                     && ribbon_button(
                                         ui,
@@ -448,6 +468,7 @@ impl QcApp {
                                     SketchTool::Rect,
                                     SketchTool::Circle,
                                     SketchTool::Arc,
+                                    SketchTool::Dimension,
                                 ] {
                                     let hint = format!("{} {}", tool.label(), tool.shortcut());
                                     if ribbon_button(
@@ -462,8 +483,7 @@ impl QcApp {
                                     .clicked()
                                         && let Some(sketch) = self.sketch.as_mut()
                                     {
-                                        sketch.editor.set_tool(tool);
-                                        sketch.message = None;
+                                        sketch.choose_tool(tool);
                                     }
                                 }
                             });
@@ -492,7 +512,7 @@ impl QcApp {
                                 .clicked()
                                     && let Some(sketch) = self.sketch.as_mut()
                                 {
-                                    sketch.editor.undo();
+                                    sketch.sketch_history(false);
                                 }
                             });
                             eyebrow(ui, "КОНТУР → ТЕЛО", c);
@@ -685,8 +705,13 @@ impl QcApp {
                             select_body = true;
                         }
                         if sketching {
-                            icon_button(ui, Icon::SquarePen, "Текущий эскиз", true, c)
-                                .on_hover_text("Незавершённый контур в редакторе.");
+                            ui.horizontal(|ui| {
+                                icon_button(ui, Icon::SquarePen, "Текущий эскиз", true, c)
+                                    .on_hover_text("Контур в редакторе. D — задать размер.");
+                                if let Some(session) = self.sketch.as_ref() {
+                                    session.sketch_tree_status(ui, c);
+                                }
+                            });
                         }
                         if let Some(part) = self.part.as_ref() {
                             egui::CollapsingHeader::new(format!(

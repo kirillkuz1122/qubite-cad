@@ -1,0 +1,619 @@
+//! Real input and CAD transactions. No direct calls to dimension mutators.
+use super::*;
+use crate::exact_sketch::{Curve, ExactSketch};
+
+const FIELD: &str = "qc-dimension-value";
+const LOCKED: &str = "Эскиз полностью определён";
+
+fn exact(part: &Part) -> &ExactSketch {
+    match &part.features[0].kind {
+        FeatureKind::Extrude {
+            profile: Profile::SketchV1 { sketch },
+            ..
+        } => sketch,
+        _ => panic!("expected a persisted SketchV1 extrusion"),
+    }
+}
+
+fn is_preview(test: &WorkbenchTest) -> bool {
+    test.app
+        .operation
+        .as_ref()
+        .and_then(OperationDraft::preview_mesh)
+        .is_some()
+}
+
+impl WorkbenchTest {
+    fn begin_plate(&mut self) {
+        self.click_text("Создать эскиз");
+        self.key(Key::R, Modifiers::NONE);
+        self.click_sketch([0.35, -0.45]);
+        self.click_sketch([37.3, 22.4]);
+        assert_eq!(self.app.sketch().unwrap().entities.len(), 4);
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 2"));
+        assert!(!self.contains(LOCKED));
+    }
+
+    fn submit_mm(&mut self, text: &str) {
+        assert!(
+            self.ctx
+                .memory(|memory| memory.has_focus(egui::Id::unique(FIELD))),
+            "value must be focused automatically; status: {:?}, error: {:?}",
+            self.app.status(),
+            self.app.sketch.as_ref().and_then(|s| s.message.as_deref())
+        );
+        self.pass(vec![Event::Text(text.to_string())]);
+        self.key(Key::Enter, Modifiers::NONE);
+    }
+
+    fn place_dimension(&mut self, pick: [f64; 2], label: [f64; 2], value: &str) {
+        self.click_sketch(pick);
+        self.click_sketch(label);
+        self.submit_mm(value);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .is_some_and(|s| s.message.is_none()),
+            "{}",
+            self.app
+                .sketch
+                .as_ref()
+                .and_then(|s| s.message.as_deref())
+                .unwrap_or("unexpected preview")
+        );
+        assert!(self.app.operation.is_none());
+    }
+
+    fn plate_points(&self, width: f64, height: f64) {
+        let points = [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]];
+        let entities = &self.app.sketch().unwrap().entities;
+        for i in 0..4 {
+            assert_eq!(
+                entities[i],
+                SketchEntity::Line {
+                    p0: points[i],
+                    p1: points[(i + 1) % 4]
+                }
+            );
+        }
+    }
+
+    fn edit_by_label(&mut self, text: &str) {
+        let at = self
+            .text_point(text)
+            .unwrap_or_else(|| panic!("missing visible dimension {text}"));
+        self.click(at);
+        self.click(at);
+        assert!(
+            self.ctx
+                .memory(|memory| memory.has_focus(egui::Id::unique(FIELD))),
+            "double click should open {text}"
+        );
+    }
+
+    fn save_and_reopen_plate(&mut self, dir: &Path) -> PathBuf {
+        let path = dir.join("driving-plate.json");
+        self.app.set_recent_path(dir.join("dimension-recent.json"));
+        self.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(self.app.dialog, Dialog::SaveAs);
+        self.app.save_as_path = path.display().to_string();
+        self.click_text("Сохранить");
+        let mut reopened = QcApp::new(None);
+        reopened.set_recent_path(dir.join("restarted-recents.json"));
+        reopened.load_part(&path).unwrap();
+        self.app = reopened;
+        self.idle();
+        self.click_text("01 Выдавить");
+        self.click_text("Редактировать эскиз");
+        assert!(self.app.editing_saved_sketch());
+        path
+    }
+
+    fn driving_plate(&mut self, dir: &Path, screenshots: bool) {
+        let shots = screenshots.then_some(dir);
+        self.begin_plate();
+        self.shot(shots, "01-rough-rectangle");
+        self.click_sketch([18.0, 0.0]);
+        self.click_sketch([18.0, -13.0]);
+        self.shot(shots, "02-dimension-inline");
+        self.submit_mm("48");
+        assert!(self.contains("48 мм"));
+        assert!(self.contains("Степеней свободы: 1"));
+        self.plate_points(48., 22.);
+        self.shot(shots, "03-width-propagated");
+        self.place_dimension([48., 11.], [64., 11.], "56/2");
+        self.plate_points(48., 28.);
+        assert!(self.contains(LOCKED));
+        self.shot(shots, "04-fully-constrained");
+        self.key(Key::Z, Modifiers::COMMAND);
+        self.plate_points(48., 22.);
+        assert!(self.contains("Степеней свободы: 1"));
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.plate_points(48., 28.);
+        assert!(self.contains(LOCKED));
+
+        // Opposite side already follows the lower edge. A redundant driver
+        // would overconstrain the sketch, not make it more precise.
+        self.click_sketch([24., 28.]);
+        self.click_sketch([24., 40.]);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|s| s.contains("уже следует"))
+        );
+        self.plate_points(48., 28.);
+        assert!(!self.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
+        self.key(Key::Escape, Modifiers::NONE);
+        self.edit_by_label("48 мм");
+        self.submit_mm("0");
+        self.plate_points(48., 28.);
+        assert!(self.app.operation.is_none());
+        self.submit_mm("50,5");
+        self.plate_points(50.5, 28.);
+        assert!(self.contains("50.5 мм"));
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self), "{:?}", self.app.status());
+        self.shot(shots, "05-occt-preview");
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - 50.5 * 28.0 * 5.0).abs() < 1.0e-6);
+        let path = self.save_and_reopen_plate(dir);
+        let before = self.app.part().unwrap().to_value().unwrap();
+        let original_bytes = fs::read(&path).unwrap();
+        let sketch = exact(self.app.part().unwrap());
+        assert_eq!(sketch.constraint_state(&[]).unwrap().degrees_of_freedom, 0);
+        assert_eq!(sketch.relations.as_ref().unwrap().items.len(), 7);
+        assert!(self.contains("28 мм") && self.contains("50.5 мм"));
+        self.shot(shots, "06-reopened-drivers");
+        self.edit_by_label("50.5 мм");
+        self.submit_mm("60");
+        self.plate_points(60., 28.);
+        self.click_text("28 мм");
+        self.submit_mm("32");
+        self.plate_points(60., 32.);
+        self.key(Key::Z, Modifiers::COMMAND);
+        self.plate_points(60., 28.);
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.plate_points(60., 32.);
+        assert!(self.contains(LOCKED));
+        self.shot(shots, "07-batch-reedit");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self), "{:?}", self.app.status());
+        assert!(self.contains("Предпросмотр размеров"));
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self), "explicit confirmation is required");
+        self.click_text("Применить размеры");
+        assert!((self.app.volume().unwrap() - 60.0 * 32.0 * 5.0).abs() < 1.0e-6);
+        let after = self.app.part().unwrap().to_value().unwrap();
+        assert_ne!(after, before);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), before);
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), after);
+        self.key(Key::S, Modifiers::COMMAND);
+        let final_part = Part::from_file(&path).unwrap();
+        assert_eq!(final_part.to_value().unwrap(), after);
+        assert_eq!(
+            exact(&final_part)
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+        assert_eq!(
+            exact(&final_part).relations.as_ref().unwrap().items.len(),
+            7
+        );
+    }
+
+    fn driving_bore(&mut self, dir: &Path, screenshots: bool) {
+        let shots = screenshots.then_some(dir);
+        self.begin_plate();
+        self.place_dimension([18., 0.], [18., -14.], "48");
+        self.place_dimension([48., 11.], [65., 11.], "28");
+        self.key(Key::C, Modifiers::NONE);
+        self.click_sketch([32., 9.]);
+        self.click_sketch([35., 9.]);
+        assert_eq!(self.app.sketch().unwrap().entities.len(), 5);
+        assert!(!self.contains(LOCKED));
+        self.click_text("Размер");
+        assert!(self.contains("Степеней свободы: 3"));
+        self.click_sketch([48., 0.]);
+        self.place_dimension([32., 9.], [40., -6.], "12");
+        assert!(self.contains("Степеней свободы: 2"));
+        self.click_sketch([48., 0.]);
+        self.place_dimension([36., 9.], [54., 5.], "10");
+        self.place_dimension([39., 10.], [20., 18.], "8");
+        assert!(self.contains("Ø 8 мм"));
+        assert!(self.contains(LOCKED));
+        assert_eq!(
+            self.app.sketch().unwrap().entities[4],
+            SketchEntity::Circle {
+                center: [36., 10.],
+                radius: 4.
+            }
+        );
+        self.shot(shots, "08-hole-centre-and-diameter");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        let path = self.save_and_reopen_plate(dir);
+        let bytes = fs::read(&path).unwrap();
+        let volume = self.app.volume().unwrap();
+        assert!((volume - (48.0 * 28.0 - 16.0 * std::f64::consts::PI) * 5.0).abs() < 1.0e-6);
+        self.edit_by_label("Ø 8 мм");
+        self.submit_mm("50");
+        assert!(self.app.sketch.as_ref().unwrap().message.is_some());
+        assert_eq!(
+            self.app.sketch().unwrap().entities[4],
+            SketchEntity::Circle {
+                center: [36., 10.],
+                radius: 4.
+            }
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(self.app.volume().unwrap(), volume);
+        assert!(!self.app.has_unsaved_changes());
+        self.key(Key::Escape, Modifiers::NONE);
+        self.click_text("48 мм");
+        self.submit_mm("60");
+        self.plate_points(60., 28.);
+        assert_eq!(
+            self.app.sketch().unwrap().entities[4],
+            SketchEntity::Circle {
+                center: [48., 10.],
+                radius: 4.
+            }
+        );
+        self.shot(shots, "09-inset-maintained");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить размеры");
+        self.key(Key::S, Modifiers::COMMAND);
+        let final_part = Part::from_file(&path).unwrap();
+        assert!(
+            (final_part.evaluate().unwrap().volume()
+                - (60.0 * 28.0 - 16.0 * std::f64::consts::PI) * 5.0)
+                .abs()
+                < 1.0e-6
+        );
+        assert!(matches!(
+            exact(&final_part).holes[0].curves[0],
+            Curve::Circle { radius: 4.0, .. }
+        ));
+        if screenshots {
+            self.app.export_step(&dir.join("inset-plate.step")).unwrap();
+            self.app.export_stl(&dir.join("inset-plate.stl")).unwrap();
+            self.shot(shots, "10-occt-rebuilt-solid");
+        }
+    }
+}
+
+#[test]
+fn workbench_dimensions_drive_rough_rectangle_and_survive_restart() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1200, 850, None).driving_plate(&dir.0, false);
+}
+
+#[test]
+fn workbench_dimensions_hold_bore_inset_and_diameter_through_resizing() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1200, 850, None).driving_bore(&dir.0, false);
+}
+
+#[test]
+fn workbench_dimensions_do_not_claim_a_floating_profile_is_locked() {
+    let mut test = WorkbenchTest::new(1100, 780, None);
+    test.click_text("Создать эскиз");
+    test.key(Key::R, Modifiers::NONE);
+    test.click_sketch([-17., -9.]);
+    test.click_sketch([17., 9.]);
+    test.key(Key::D, Modifiers::NONE);
+    assert!(test.contains("Степеней свободы: 4"));
+    test.place_dimension([0., -9.], [0., -20.], "34");
+    test.place_dimension([17., 0.], [32., 0.], "18");
+    assert!(test.contains("Степеней свободы: 2"));
+    assert!(!test.contains(LOCKED));
+    test.click_text("Закрепить точку");
+    test.click_sketch([-17., -9.]);
+    assert!(test.contains(LOCKED));
+    test.click_text("Закрепить точку");
+    test.click_sketch([-17., -9.]);
+    assert!(test.contains("Степеней свободы: 2"));
+    test.key(Key::Z, Modifiers::COMMAND);
+    assert!(test.contains(LOCKED));
+}
+
+#[test]
+#[ignore = "explicit native egui/WGPU proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_dimensions_visual_proof() {
+    let dir = PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").expect("output path"));
+    let plate = dir.join("plate");
+    let bore = dir.join("bore");
+    fs::create_dir_all(&plate).unwrap();
+    fs::create_dir_all(&bore).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).driving_plate(&plate, true);
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).driving_bore(&bore, true);
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).freehand_dimensions(Some(&dir));
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).sample_dimensions(&dir, Some(&dir));
+}
+impl WorkbenchTest {
+    fn freehand_dimensions(&mut self, shots: Option<&Path>) {
+        self.click_text("Создать эскиз");
+        self.key(Key::L, Modifiers::NONE);
+        // Six independent picks of a hand-placed L contour. Two lines are
+        // drawn backwards relative to the final contour's traversal.
+        for (a, b) in [
+            ([0.2, -0.2], [39.8, 0.4]),
+            ([39.7, 9.8], [40., 0.]),
+            ([40., 10.], [20.2, 10.3]),
+            ([19.8, 28.1], [20., 10.]),
+            ([20., 28.], [0.2, 27.7]),
+            ([0., 28.], [0., 0.]),
+        ] {
+            self.click_sketch(a);
+            self.click_sketch(b);
+        }
+        assert_eq!(self.app.sketch().unwrap().entities.len(), 6);
+        self.key(Key::D, Modifiers::NONE);
+        assert!(
+            self.contains("Степеней свободы: 4"),
+            "{:?}",
+            self.app.sketch.as_ref().unwrap().message
+        );
+        self.shot(shots, "11-hand-drawn");
+        self.place_dimension([20., 0.], [20., -12.], "50");
+        self.place_dimension([0., 14.], [-16., 14.], "32");
+        assert!(self.contains("Степеней свободы: 2"));
+        self.click_sketch([27., 0.]);
+        self.place_dimension([32., 10.], [64., 5.], "12");
+        assert!(self.contains("Степеней свободы: 1"));
+        self.place_dimension([11., 32.], [10., 45.], "16");
+        assert!(self.contains(LOCKED));
+        self.key(Key::F, Modifiers::NONE);
+        self.shot(shots, "12-hand-drawn-solved");
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        let sketch = exact(self.app.part().unwrap());
+        assert_eq!(sketch.outer.curves.len(), 6);
+        assert_eq!(sketch.constraint_state(&[]).unwrap().locked_curves.len(), 6);
+        assert!(
+            (self.app.volume().unwrap() - (50.0 * 12.0 + (32.0 - 12.0) * 16.0) * 5.0).abs()
+                < 1.0e-6
+        );
+        self.shot(shots, "13-hand-drawn-solid");
+    }
+
+    fn sample_dimensions(&mut self, dir: &Path, shots: Option<&Path>) {
+        let path = dir.join("editable-example.qcad.json");
+        fs::write(
+            &path,
+            include_str!("../../../examples/documents/dimensioned-plate.qcad.json"),
+        )
+        .unwrap();
+        self.app.set_recent_path(dir.join("example-recent.json"));
+        self.app.load_part(&path).unwrap();
+        self.idle();
+        self.click_text(&format!(
+            "01 {}",
+            workbench::short_label("Пластина с двумя отверстиями", 20)
+        ));
+        self.click_text("Редактировать эскиз");
+        self.shot(shots, "14-example-open");
+        self.edit_by_label("60 мм");
+        self.submit_mm("84");
+        assert!(self.contains(LOCKED));
+        self.key(Key::F, Modifiers::NONE);
+        self.shot(shots, "15-example-width-edited");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить размеры");
+        self.key(Key::S, Modifiers::COMMAND);
+        let actual: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual["root"], 1);
+        let model = exact(self.app.part().unwrap());
+        assert!(model.points.iter().any(|p| p.xy == [76.0, 16.0]));
+        assert!(model.points.iter().any(|p| p.xy == [8.0, 16.0]));
+        self.shot(shots, "16-example-applied");
+    }
+}
+
+#[test]
+fn workbench_dimensions_preserve_reversed_freehand_lines_and_parallel_spans() {
+    WorkbenchTest::new(1280, 850, None).freehand_dimensions(None);
+}
+
+#[test]
+fn workbench_dimensions_packaged_two_bore_sample_keeps_both_insets() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1280, 850, None).sample_dimensions(&dir.0, None);
+}
+
+#[test]
+fn workbench_dimensions_allow_typing_immediately_and_cancel_inference() {
+    let mut test = WorkbenchTest::new(1080, 740, None);
+    test.begin_plate();
+    test.click_text("Автосвязи H/V и начало");
+    assert!(test.contains("Степеней свободы: 8"));
+    test.click_text("Автосвязи H/V и начало");
+    test.click_sketch([18., 0.]);
+    test.pass(vec![Event::Text("54".into())]);
+    test.key(Key::Enter, Modifiers::NONE);
+    test.plate_points(54., 22.);
+    test.key(Key::Z, Modifiers::COMMAND);
+    test.plate_points(37., 22.);
+    test.key(Key::Escape, Modifiers::NONE);
+    test.key(Key::E, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    assert!(
+        exact(test.app.part().unwrap()).relations.is_none(),
+        "unaccepted inference must not persist"
+    );
+}
+
+#[test]
+fn workbench_dimensions_reopen_legacy_bare_profile_then_stage_multiple_drivers() {
+    let dir = GuardFixture::new();
+    let mut test = WorkbenchTest::new(1230, 830, None);
+    test.begin_plate();
+    test.key(Key::Escape, Modifiers::NONE);
+    test.key(Key::E, Modifiers::NONE);
+    test.click_text("Применить");
+    let path = test.save_and_reopen_plate(&dir.0);
+    let original = fs::read(&path).unwrap();
+    assert!(exact(test.app.part().unwrap()).relations.is_none());
+    test.click_text("Размер");
+    test.place_dimension([18., 0.], [18., -1.8], "46");
+    test.place_dimension([46., 11.], [50., 11.], "24");
+    assert!(test.contains(LOCKED));
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(is_preview(&test));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    test.click_text("Применить размеры");
+    assert_eq!(
+        exact(test.app.part().unwrap())
+            .constraint_state(&[])
+            .unwrap()
+            .degrees_of_freedom,
+        0
+    );
+    assert!((test.app.volume().unwrap() - 46.0 * 24.0 * 5.0).abs() < 1.0e-6);
+}
+
+fn formula_document(dir: &GuardFixture, dependent: bool) -> PathBuf {
+    let mut document: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/persisted-linear-relations.qcad.json"
+    ))
+    .unwrap();
+    let features = &mut document["components"][0]["body"]["part"]["features"];
+    features[0]["name"] = serde_json::json!("Контур");
+    features[0]["profile"]["sketch"]["holes"][0]["curves"][0]["radius"] =
+        serde_json::json!("thick/2");
+    if dependent {
+        features.as_array_mut().unwrap().push(serde_json::json!({
+            "id":63,"name":"Зависимое пересечение","type":"box",
+            "size":[1.,1.,1.],"at":[17.,0.,3.],"mode":"intersect"
+        }));
+    }
+    let path = dir.path("formula.qcad.json");
+    fs::write(&path, document.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn workbench_dimensions_preserve_formulas_and_stable_nonsequential_ids() {
+    let dir = GuardFixture::new();
+    let path = formula_document(&dir, false);
+    let mut test = WorkbenchTest::new(1230, 850, None);
+    test.app.set_recent_path(dir.path("formula-recent.json"));
+    test.app.load_part(&path).unwrap();
+    test.idle();
+    test.open_history_sketch();
+    test.key(Key::D, Modifiers::NONE);
+    test.click_sketch([10.25, 0.]);
+    test.click_sketch([13., 8.]);
+    assert!(
+        test.app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .is_some_and(|s| s.contains("формулой"))
+    );
+    test.place_dimension([0., -12.], [0., -15.], "48");
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить размеры");
+    test.key(Key::S, Modifiers::COMMAND);
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let feature = &doc["components"][0]["body"]["part"]["features"][0];
+    assert_eq!(feature["id"], 52);
+    assert_eq!(feature["height"], "thick");
+    let sketch = &feature["profile"]["sketch"];
+    assert_eq!(sketch["points"][1]["xy"][1], "-12+drift");
+    assert_eq!(sketch["points"][2]["xy"][0], 28.0);
+    assert_eq!(sketch["holes"][0]["curves"][0]["radius"], "thick/2");
+    assert_eq!(sketch["relations"]["items"][3]["line"], 71);
+    assert_eq!(sketch["relations"]["items"][3]["id"], 27);
+}
+
+#[test]
+fn workbench_dimensions_failed_downstream_rebuild_cannot_replace_part() {
+    let dir = GuardFixture::new();
+    let path = formula_document(&dir, true);
+    let original = fs::read(&path).unwrap();
+    let mut test = WorkbenchTest::new(1230, 850, None);
+    test.app.set_recent_path(dir.path("dependent-recent.json"));
+    test.app.load_part(&path).unwrap();
+    let before = test.app.part().unwrap().to_value().unwrap();
+    test.idle();
+    test.open_history_sketch();
+    test.key(Key::D, Modifiers::NONE);
+    test.place_dimension([0., -12.], [0., -15.], "32");
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(test.app.operation.is_some());
+    assert!(!is_preview(&test));
+    assert!(!test.contains("Применить размеры"));
+    test.key(Key::Enter, Modifiers::NONE);
+    test.click_text("Назад к эскизу");
+    test.click_text("Отменить правку");
+    assert_eq!(test.app.part().unwrap().to_value().unwrap(), before);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(!test.app.has_unsaved_changes());
+}
+
+#[test]
+fn workbench_dimensions_reversed_picks_reuse_driver_and_removal_can_be_undone() {
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.begin_plate();
+    test.place_dimension([18., 0.], [18., -14.], "48");
+    // Same driver, picked by endpoints, in the opposite order.
+    test.click_sketch([48., 0.]);
+    test.place_dimension([0., 0.], [25., -8.], "46");
+    test.plate_points(46., 22.);
+    assert!(test.contains("Степеней свободы: 1"));
+    assert!(!test.contains("48 мм"));
+    test.click_text("46 мм");
+    test.click_text("Удалить размер");
+    test.plate_points(46., 22.);
+    assert!(test.contains("Степеней свободы: 2"));
+    assert!(!test.contains("46 мм"));
+    test.key(Key::Z, Modifiers::COMMAND);
+    assert!(test.contains("46 мм"));
+    assert!(test.contains("Степеней свободы: 1"));
+    // A legacy polygon cannot represent driving dimensions. Never flatten
+    // a constrained profile silently.
+    assert!(test.app.sketch().unwrap().build_profile().is_err());
+    test.key(Key::E, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    let sketch = exact(test.app.part().unwrap());
+    assert_eq!(sketch.relations.as_ref().unwrap().items.len(), 6);
+}
+
+#[test]
+fn workbench_dimensions_explicitly_disabled_inference_adds_only_the_selected_projection() {
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.begin_plate();
+    test.click_text("Автосвязи H/V и начало");
+    assert!(test.contains("Степеней свободы: 8"));
+    test.place_dimension([18., 0.], [18., -14.], "46");
+    assert!(test.contains("Степеней свободы: 7"));
+    assert!(!test.contains(LOCKED));
+    test.key(Key::E, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    let sketch = exact(test.app.part().unwrap());
+    assert_eq!(sketch.relations.as_ref().unwrap().items.len(), 1);
+    assert_eq!(sketch.constraint_state(&[]).unwrap().degrees_of_freedom, 7);
+}
