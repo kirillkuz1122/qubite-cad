@@ -161,9 +161,13 @@ try {
   assert.equal(nativeHole.id,1);
   assert.equal(nativeHole.center,1);
   async function openFixture(name, content){
+    const opening=page.waitForResponse(r=>r.url()===target.href&&r.request().method()==='POST'&&
+      r.request().postDataJSON()?.action?.id==='document.open');
     await page.locator('input[type=file]').setInputFiles({
       name,mimeType:'application/json',buffer:Buffer.from(JSON.stringify(content)),
     });
+    const response=await (await opening).json();
+    assert.equal(response.error,undefined);
     await page.getByText('Проект открыт.').waitFor();
   }
   await openFixture('desktop-circle-part.json',desktopPart);
@@ -208,8 +212,8 @@ try {
   parametric.parameters={hole_radius:5};
   parametric.features[0].profile.sketch.holes[0].curves[0].radius='hole_radius';
   await openFixture('desktop-expression.json',parametric);
-  assert.ok(await draw.isDisabled());
   await page.getByText('Эта операция содержит формулы.',{exact:false}).waitFor();
+  assert.ok(await draw.isDisabled());
   const formulaDoc=JSON.parse((await download('Сохранить JSON')).toString());
   const fromFormula=formulaDoc.components[0].body.part;
   assert.equal(fromFormula.features[0].profile.sketch.holes[0].curves[0].radius,'hole_radius');
@@ -236,11 +240,44 @@ try {
   });
   await page.getByText('Проект содержит данные, которые веб-редактор не может сохранить без потерь.').waitFor();
   assert.equal(JSON.parse((await download('Сохранить JSON')).toString()).components[0].body.part.features[0].profile.sketch.holes[0].curves[0].radius,'hole_radius','failed import leaves previous project unchanged');
+  const curvedPart=JSON.parse(await fs.readFile(new URL('./fixtures/desktop-arc-part.json',import.meta.url),'utf8'));
+  await openFixture('desktop-arc-part.json',curvedPart);
+  await page.getByText('Эскиз с дугами доступен только для просмотра.',{exact:false}).waitFor();
+  await page.waitForFunction(()=>Number(document.querySelector('canvas').dataset.rendered)>12);
+  assert.ok(await draw.isDisabled());
+  assert.equal(await plane.isVisible(),false);
+  const curvedPng=PNG.sync.read(await page.locator('canvas').screenshot()).data;
+  let curvedPixels=0;
+  for(let i=0;i<curvedPng.length;i+=4)
+    if(curvedPng[i+2]>100&&curvedPng[i+1]>60&&curvedPng[i+2]>curvedPng[i])curvedPixels++;
+  assert.ok(curvedPixels>1500,'real WebGL draws the curved profile');
+  const exportedArc=await download('Скачать STL');
+  const arcCylinder=cylinderEvidence(exportedArc,20,-Math.sqrt(500),30);
+  assert.ok(arcCylinder.onCylinder>10,'tessellation lies on the real cylindrical surface');
+  assert.ok(Math.abs(arcCylinder.vol-5047.706475521559)<10,'curve volume remains within mesh tolerance');
+  const curvedDoc=JSON.parse((await download('Сохранить JSON')).toString());
+  const reopenedArc=curvedDoc.components[0].body.part;
+  assert.deepEqual(reopenedArc.features[0].profile,curvedPart.features[0].profile);
+  assert.equal(reopenedArc.features[0].height,'thickness');
+  assert.deepEqual(reopenedArc.parameters,curvedPart.parameters);
+  await openFixture('browser-curved.qcad.json',curvedDoc);
+  await page.getByText('Эскиз с дугами доступен только для просмотра.',{exact:false}).waitFor();
+  assert.ok(await draw.isDisabled());
+  const staleArc=structuredClone(curvedDoc);
+  staleArc.components[0].body.part.features[0].profile.sketch.relations.items[3].mm=29;
+  const refusal=await send({id:'document.open'},JSON.stringify(staleArc));
+  assert.ok(refusal.error);
+  assert.equal(refusal.document,undefined);
+  await page.locator('input[type=file]').setInputFiles({
+    name:'stale-arc.qcad.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(staleArc)),
+  });
+  await page.getByRole('status').filter({hasText:'Проект CAD не читается.'}).waitFor();
+  assert.deepEqual(JSON.parse((await download('Сохранить JSON')).toString()),curvedDoc);
   assert.ok(!page.url().includes(token));
   assert.equal(await page.locator('meta[name=qubite-local]').count(),0);
   assert.deepEqual(failures,[]);assert.deepEqual(outside,[]);assert.deepEqual(consoleErrors,[]);
   console.log(JSON.stringify({browser:useFirefox?'Firefox':'Chromium',drawingMm:[50,30],solidMm:[50,30,12],
-    canonicalRoundTrip:true,exactHoleVolumeMm3:vol,formulaPreserved:true,desktopPartExchange:true,exchangedStlVolumeMm3:exchangedCylinder.vol,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
+    canonicalRoundTrip:true,exactHoleVolumeMm3:vol,formulaPreserved:true,desktopPartExchange:true,exchangedStlVolumeMm3:exchangedCylinder.vol,curvedProfileReadOnly:true,curvedMeshVolumeMm3:arcCylinder.vol,curvedPixels,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
 }finally{
   await browser?.close();
   if(server.exitCode===null){server.kill();await once(server,'exit');}

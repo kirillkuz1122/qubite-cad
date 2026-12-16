@@ -1,10 +1,14 @@
 //! Bounded, one-shot native CAD worker. Transport and permissions belong to the host.
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::io::{self, Read};
 
+use cadrum::DVec2;
 use qubite_cad::{
     command_catalog::CommandId,
     document::{ComponentKind, Document},
-    exact_sketch::{Anchor, Contour, Curve, CurveId, ExactSketch, LoopId, PointId, SketchPlane},
+    exact_sketch::{
+        Anchor, Contour, Curve, CurveId, ExactCurve, ExactSketch, LoopId, PointId, SketchPlane,
+    },
     io::tessellate_mesh,
     part::{Feature, FeatureKind, Mode, Part, Profile},
 };
@@ -14,6 +18,9 @@ use serde_json::{Value, json};
 const MAX_REQUEST: usize = 96 * 1024;
 const MAX_FEATURES: usize = 24;
 const MAX_PART_PARAMETERS: usize = 16;
+const MAX_OPEN_ARCS: usize = 4;
+const MAX_OPEN_ARC_RELATIONS: usize = 32;
+const ARC_SWEEP_MARGIN_RAD: f64 = 0.002;
 const XY_PLANE: SketchPlane = SketchPlane {
     origin: [0.0; 3],
     normal: [0.0, 0.0, 1.0],
@@ -24,6 +31,9 @@ const TOPOLOGY_EDIT_BLOCK: &str =
 const MAX_TRIANGLES: usize = 40_000;
 const RELATION_EDIT_BLOCK: &str = "Этот эскиз содержит сохранённые связи. Для него доступен только просмотр; правка в настольной версии.";
 const EXPRESSION_EDIT_BLOCK: &str = "Эта операция содержит формулы. Их можно просмотреть, но редактирование в веб-версии пока недоступно.";
+const ARC_EDIT_BLOCK: &str =
+    "Эскиз с дугами доступен только для просмотра. Редактируйте его в настольной версии.";
+const ARC_OPEN_LIMIT: &str = "Вне допуска веб-просмотра: поддерживается одно выдавливание XY с небольшим контуром из отрезков и малых дуг без отверстий.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,11 +80,27 @@ fn checked_part(doc: &Document) -> Result<&Part> {
     if doc.components().len() != 1 {
         return Err("Web worker принимает одну деталь, не сборку.".into());
     }
-    let ComponentKind::Part { part, .. } = &component.body else {
+    let ComponentKind::Part {
+        part,
+        parameter_bindings,
+    } = &component.body
+    else {
         return Err("Сборка пока не поддерживается.".into());
     };
     if part.features.is_empty() || part.features.len() > MAX_FEATURES || part.rollback.is_some() {
         return Err("История вне допуска web worker или перемотана.".into());
+    }
+    if part.features.iter().any(|f| has_arc(&f.kind)) {
+        // A distinct open-only admission class, not a widening of
+        // bounded_sketch / editable_exact or the solid.extrude command.
+        if !doc.parameters().is_empty()
+            || !parameter_bindings.is_empty()
+            || part.parameters.len() > MAX_PART_PARAMETERS
+            || !matches!(part.features.as_slice(), [f] if f.enabled && bounded_curved_extrusion(&f.kind))
+        {
+            return Err(ARC_OPEN_LIMIT.into());
+        }
+        return Ok(part);
     }
     if !doc.parameters().is_empty()
         || (!part.parameters.is_empty()
@@ -136,6 +162,95 @@ fn bounded_sketch(sketch: &ExactSketch) -> bool {
                 Curve::Line { .. } => true,
                 Curve::Arc { .. } => false,
             })
+}
+
+fn has_arc(kind: &FeatureKind) -> bool {
+    let FeatureKind::Extrude {
+        profile: Profile::SketchV1 { sketch },
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    std::iter::once(&sketch.outer)
+        .chain(&sketch.holes)
+        .flat_map(|contour| &contour.curves)
+        .any(|curve| matches!(curve, Curve::Arc { .. }))
+}
+
+fn bounded_curved_extrusion(kind: &FeatureKind) -> bool {
+    let FeatureKind::Extrude {
+        profile: Profile::SketchV1 { sketch },
+        height,
+        symmetric: false,
+        on_plane: None,
+        at,
+        mode: Mode::Add,
+    } = kind
+    else {
+        return false;
+    };
+    if *at != [0.0; 3]
+        || !extent_ok(*height)
+        || !(sketch.plane.is_none() || sketch.plane == Some(XY_PLANE))
+        || !(3..=16).contains(&sketch.points.len())
+        || !sketch.points.iter().all(|p| coords_ok(&p.xy))
+        || !(2..=12).contains(&sketch.outer.curves.len())
+        || !sketch.holes.is_empty()
+        || sketch
+            .relations
+            .as_ref()
+            .is_some_and(|set| set.items.len() > MAX_OPEN_ARC_RELATIONS)
+        || !(1..=MAX_OPEN_ARCS).contains(
+            &sketch
+                .outer
+                .curves
+                .iter()
+                .filter(|curve| matches!(curve, Curve::Arc { .. }))
+                .count(),
+        )
+    {
+        return false;
+    }
+    // Validate actual analytic geometry before OCCT tessellation. The three
+    // stored points do not necessarily enclose all extrema of the arc.
+    sketch.resolve().is_ok_and(|resolved| {
+        resolved.outer.curves.iter().all(|c| match c.geometry {
+            ExactCurve::Line { start, end } => start.distance(end) >= 0.25,
+            ExactCurve::Arc {
+                start,
+                through,
+                end,
+                center,
+                radius,
+                sweep_rad,
+            } => {
+                extent_ok(radius)
+                    && (ARC_SWEEP_MARGIN_RAD..=PI - ARC_SWEEP_MARGIN_RAD).contains(&sweep_rad.abs())
+                    && start.distance(through) >= 0.25
+                    && through.distance(end) >= 0.25
+                    && swept_extrema_fit(start, center, radius, sweep_rad)
+            }
+            ExactCurve::Circle { .. } => false,
+        })
+    })
+}
+
+fn swept_extrema_fit(start: DVec2, center: DVec2, radius: f64, sweep_rad: f64) -> bool {
+    let radial = start - center;
+    let start_angle = radial.y.atan2(radial.x);
+    [
+        (0.0, DVec2::X),
+        (FRAC_PI_2, DVec2::Y),
+        (PI, -DVec2::X),
+        (-FRAC_PI_2, -DVec2::Y),
+    ]
+    .into_iter()
+    .all(|(angle, axis)| {
+        let delta = ((angle - start_angle) * sweep_rad.signum()).rem_euclid(TAU);
+        delta > sweep_rad.abs() + 16.0 * f64::EPSILON
+            || coords_ok(&(center + radius * axis).to_array())
+    })
 }
 
 fn rect_sketch(x: f64, y: f64, circle: Option<[f64; 3]>) -> ExactSketch {
@@ -359,6 +474,9 @@ fn revise(doc: Option<Document>, mut kind: FeatureKind, id: Option<u32>) -> Resu
                 .iter_mut()
                 .find(|f| f.id == id)
                 .ok_or("Операция не найдена в текущем документе.")?;
+            if has_arc(&f.kind) {
+                return Err(ARC_EDIT_BLOCK.into());
+            }
             if f.kind.saved_sketch_relations().is_some() {
                 return Err(RELATION_EDIT_BLOCK.into());
             }
@@ -408,6 +526,7 @@ fn describe(doc: &Document) -> Result<Value> {
         .map(|f| {
             let has_formula = part.feature_expression_source(f.id).is_some();
             let has_relations = f.kind.saved_sketch_relations().is_some();
+            let has_arc = has_arc(&f.kind);
             let exact = f.enabled.then(|| editable_exact(&f.kind)).flatten();
             let rectangle = f
                 .enabled
@@ -425,10 +544,12 @@ fn describe(doc: &Document) -> Result<Value> {
                 "preserve_topology": preserve_topology,
                 "id": f.id, "name":f.name.as_deref().unwrap_or(f.kind.display_name()),
                 "kind": f.kind.type_name(),
-                "rectangle": if has_formula || has_relations { None } else { rectangle },
+                "rectangle": if has_arc || has_formula || has_relations { None } else { rectangle },
                 "exact": exact.is_some(),
                 "circle": exact.and_then(|(_, circle)| circle),
-                "edit_blocked": if has_relations {
+                "edit_blocked": if has_arc {
+                    Some(ARC_EDIT_BLOCK)
+                } else if has_relations {
                     Some(RELATION_EDIT_BLOCK)
                 } else if has_formula && rectangle.is_some() {
                     Some(EXPRESSION_EDIT_BLOCK)
@@ -716,6 +837,219 @@ mod tests {
                 [index][key] = json!(value);
             assert!(open(&stale.to_string()).is_err());
         }
+    }
+
+    const CURVED: &str = include_str!("../web/test/fixtures/desktop-arc-part.json");
+
+    fn open_curved(document: &str) -> Result<Value> {
+        handle(Request {
+            version: 1,
+            action: Action::Open,
+            document: Some(document.into()),
+            feature_id: None,
+        })
+    }
+
+    #[test]
+    fn curved_documents_round_trip_without_converting_the_native_arc() {
+        let reply = open_curved(CURVED).unwrap();
+        assert_eq!(reply["history"][0]["id"], 15);
+        assert!(reply["history"][0]["rectangle"].is_null());
+        assert_eq!(reply["history"][0]["edit_blocked"], ARC_EDIT_BLOCK);
+        let n = reply["mesh"]["indices"].as_array().unwrap().len() / 3;
+        assert!((12..=MAX_TRIANGLES).contains(&n));
+        let saved = reply["document"].as_str().unwrap();
+        assert_eq!(open_curved(saved).unwrap(), reply);
+        let original: Value = serde_json::from_str(CURVED).unwrap();
+        let output: Value = serde_json::from_str(saved).unwrap();
+        let feature = output.pointer(MAIN_FEATURE).unwrap();
+        assert_eq!(feature["profile"], original["features"][0]["profile"]);
+        assert_eq!(feature["height"], "thickness");
+        assert_eq!(
+            output["components"][0]["body"]["part"]["parameters"],
+            original["parameters"]
+        );
+        assert_eq!(
+            output["components"][0]["body"]["part"]["next_feature_id"],
+            16
+        );
+
+        // Reopen the browser JSON with the native document loader, evaluate
+        // the whole part and prove the STEP still carries a 30 mm surface.
+        let native = Document::from_json(saved)
+            .unwrap()
+            .editable_root_part()
+            .unwrap();
+        let solid = native.evaluate().unwrap();
+        let want = 5047.706475521559;
+        assert!((solid.volume() - want).abs() < 1e-6);
+        let dir = std::env::temp_dir().join(format!("web-curved-step-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arched.step");
+        qubite_cad::io::export_step(&solid, &path).unwrap();
+        let step = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            step.lines()
+                .any(|l| l.contains("CYLINDRICAL_SURFACE") && l.contains("30."))
+        );
+        let bodies = qubite_cad::io::read_step(&mut std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!((bodies[0].volume() - want).abs() < 1e-5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn curved_view_cannot_author_or_replace_either_arc_profile() {
+        let mut raw: Value = serde_json::from_str(CURVED).unwrap();
+        for driver in [true, false] {
+            if !driver {
+                raw["features"][0]["profile"]["sketch"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("relations");
+            }
+            let source = raw.to_string();
+            let reply = open_curved(&source).unwrap();
+            assert!(reply["history"][0]["rectangle"].is_null());
+            assert_eq!(reply["history"][0]["edit_blocked"], ARC_EDIT_BLOCK);
+
+            let replace = Request {
+                version: 1,
+                action: Action::Extrude {
+                    profile: ProfileInput::SketchV1 {
+                        sketch: Box::new(rect_sketch(40., 24., None)),
+                    },
+                    height: 7.,
+                },
+                document: Some(source),
+                feature_id: Some(15),
+            };
+            assert_eq!(handle(replace).unwrap_err(), ARC_EDIT_BLOCK);
+            let mut draft = raw["features"][0]["profile"]["sketch"].clone();
+            draft["points"][3]["xy"][1] = json!(-20.);
+            let create = Request {
+                version: 1,
+                action: Action::Extrude {
+                    profile: ProfileInput::SketchV1 {
+                        sketch: serde_json::from_value(draft).unwrap(),
+                    },
+                    height: 7.,
+                },
+                document: None,
+                feature_id: None,
+            };
+            assert!(handle(create).is_err());
+        }
+    }
+
+    #[test]
+    fn curved_view_rejects_stale_bad_geometry_and_over_budget_profiles() {
+        let good: Value = serde_json::from_str(CURVED).unwrap();
+        let invalid = |f: fn(&mut Value)| {
+            let mut case = good.clone();
+            f(&mut case);
+            assert!(open_curved(&case.to_string()).is_err(), "{case}");
+        };
+        invalid(|v| {
+            v["features"][0]["profile"]["sketch"]["relations"]["items"][3]["mm"] = json!(29.0)
+        });
+        invalid(|v| {
+            v["features"][0]["profile"]["sketch"]["relations"]["items"][3]["side"] = json!("right")
+        });
+        invalid(|v| {
+            v["features"][0]["profile"]["sketch"]["relations"]["items"][3]["arc"] = json!(203)
+        });
+        invalid(|v| {
+            v["features"][0]["profile"]["sketch"]["outer"]["curves"][0]["through"] = json!(99)
+        });
+        invalid(|v| {
+            let sketch = &mut v["features"][0]["profile"]["sketch"];
+            sketch["relations"]["items"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+        });
+        invalid(|v| {
+            let sketch = &mut v["features"][0]["profile"]["sketch"];
+            sketch.as_object_mut().unwrap().remove("relations");
+            sketch["points"][1]["xy"] = json!([20., 0.]);
+        });
+        invalid(|v| {
+            let sketch = &mut v["features"][0]["profile"]["sketch"];
+            sketch.as_object_mut().unwrap().remove("relations");
+            sketch["points"][1]["xy"] = json!([20., 30.]);
+        });
+        invalid(|v| v["features"][0]["at"] = json!([1., 0., 0.]));
+        invalid(|v| v["features"][0]["on_plane"] = json!("xz"));
+        invalid(|v| v["features"][0]["symmetric"] = json!(true));
+        invalid(|v| v["features"][0]["opaque_metadata"] = json!({"keep": true}));
+        invalid(|v| {
+            v["features"].as_array_mut().unwrap().push(json!({
+                "type":"box","id":31,"size":[10.,10.,10.]
+            }))
+        });
+
+        // All sampled points are in bounds; the clockwise arc's unsampled
+        // apex is not. Mirroring/reversing must not bypass the sweep check.
+        let mut boundary = good.clone();
+        let s = &mut boundary["features"][0]["profile"]["sketch"];
+        s.as_object_mut().unwrap().remove("relations");
+        let peak = 800.0_f64.sqrt() - 500.0_f64.sqrt();
+        s["points"][0]["xy"] = json!([0., 493.]);
+        s["points"][1]["xy"] = json!([10., 493. + peak]);
+        s["points"][2]["xy"] = json!([40., 493.]);
+        s["points"][3]["xy"] = json!([40., 473.]);
+        s["points"][4]["xy"] = json!([0., 473.]);
+        assert!(
+            Part::from_json(&boundary.to_string())
+                .unwrap()
+                .evaluate()
+                .is_ok()
+        );
+        assert_eq!(
+            open_curved(&boundary.to_string()).unwrap_err(),
+            ARC_OPEN_LIMIT
+        );
+        let s = &mut boundary["features"][0]["profile"]["sketch"];
+        s["outer"]["curves"].as_array_mut().unwrap().reverse();
+        for curve in s["outer"]["curves"].as_array_mut().unwrap() {
+            let start = curve["start"].clone();
+            curve["start"] = curve["end"].clone();
+            curve["end"] = start;
+        }
+        assert!(
+            Part::from_json(&boundary.to_string())
+                .unwrap()
+                .evaluate()
+                .is_ok()
+        );
+        assert_eq!(
+            open_curved(&boundary.to_string()).unwrap_err(),
+            ARC_OPEN_LIMIT
+        );
+        for p in boundary["features"][0]["profile"]["sketch"]["points"]
+            .as_array_mut()
+            .unwrap()
+        {
+            p["xy"][1] = json!(-p["xy"][1].as_f64().unwrap());
+        }
+        assert!(
+            Part::from_json(&boundary.to_string())
+                .unwrap()
+                .evaluate()
+                .is_ok()
+        );
+        assert_eq!(
+            open_curved(&boundary.to_string()).unwrap_err(),
+            ARC_OPEN_LIMIT
+        );
+        for p in boundary["features"][0]["profile"]["sketch"]["points"]
+            .as_array_mut()
+            .unwrap()
+        {
+            p["xy"][1] = json!(p["xy"][1].as_f64().unwrap() + 1.);
+        }
+        assert!(open_curved(&boundary.to_string()).is_ok());
     }
 
     #[test]
