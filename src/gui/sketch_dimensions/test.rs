@@ -337,6 +337,9 @@ fn workbench_dimensions_visual_proof() {
     let dir = PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").expect("output path"));
     let plate = dir.join("plate");
     let bore = dir.join("bore");
+    let skew = dir.join("skew");
+    fs::create_dir_all(&skew).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).square_rough_outline(&skew, true);
     fs::create_dir_all(&plate).unwrap();
     fs::create_dir_all(&bore).unwrap();
     WorkbenchTest::new(1366, 840, Some(Proof::new())).driving_plate(&plate, true);
@@ -616,4 +619,112 @@ fn workbench_dimensions_explicitly_disabled_inference_adds_only_the_selected_pro
     let sketch = exact(test.app.part().unwrap());
     assert_eq!(sketch.relations.as_ref().unwrap().items.len(), 1);
     assert_eq!(sketch.constraint_state(&[]).unwrap().degrees_of_freedom, 7);
+}
+
+impl WorkbenchTest {
+    fn square_rough_outline(&mut self, dir: &Path, proof: bool) {
+        let shots = proof.then_some(dir);
+        self.click_text("Создать эскиз");
+        self.key(Key::L, Modifiers::NONE);
+        let raw = [[0., 0.], [36., 4.], [42., 24.], [5., 20.]];
+        for i in 0..4 {
+            self.click_sketch(raw[i]);
+            self.click_sketch(raw[(i + 1) % 4]);
+        }
+        self.key(Key::D, Modifiers::NONE);
+        // Only the origin was inferred. The four skew lines must stay skew
+        // until the user constrains them, independent of the active zoom.
+        assert!(self.contains("Степеней свободы: 6"));
+        self.shot(shots, "01-rough-skew");
+        self.click_sketch([18., 2.]);
+        self.shot(shots, "02-selected-line");
+        self.click_text("Горизонталь");
+        assert!(self.contains("Степеней свободы: 5"));
+        for (at, title) in [
+            ([39., 12.], "Вертикаль"),
+            ([22., 22.], "Горизонталь"),
+            ([2.5, 11.], "Вертикаль"),
+        ] {
+            self.click_sketch(at);
+            self.click_text(title);
+        }
+        self.plate_points(39., 22.);
+        assert!(self.contains("Степеней свободы: 2"));
+        self.shot(shots, "03-straightened");
+        self.place_dimension([18., 0.], [18., -12.], "52");
+        self.place_dimension([52., 11.], [65., 11.], "30");
+        self.plate_points(52., 30.);
+        assert!(self.contains(LOCKED));
+        self.shot(shots, "04-fully-defined");
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - 52. * 30. * 5.).abs() < 1e-6);
+        let path = self.save_and_reopen_plate(dir);
+        let original = fs::read(&path).unwrap();
+        assert_eq!(
+            exact(self.app.part().unwrap())
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains(LOCKED));
+        self.click_sketch([20., 30.]);
+        self.click_text("Снять горизонталь");
+        self.plate_points(52., 30.);
+        assert!(self.contains("Степеней свободы: 1"));
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains(LOCKED));
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert!(self.contains("Степеней свободы: 1"));
+        self.click_sketch([20., 30.]);
+        self.click_text("Горизонталь");
+        self.click_text("52 мм");
+        self.submit_mm("60");
+        self.plate_points(60., 30.);
+        assert!(self.contains(LOCKED));
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        self.click_text("Применить размеры");
+        self.key(Key::S, Modifiers::COMMAND);
+        let saved = Part::from_file(&path).unwrap();
+        assert_eq!(
+            exact(&saved)
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+        assert_eq!(exact(&saved).relations.as_ref().unwrap().items.len(), 7);
+        assert!((saved.evaluate().unwrap().volume() - 60. * 30. * 5.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn workbench_dimensions_manual_axes_solve_skew_sides_before_the_first_extrusion() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1200, 850, None).square_rough_outline(&dir.0, false);
+}
+
+#[test]
+fn workbench_dimensions_manual_axis_cannot_override_a_driver() {
+    let mut test = WorkbenchTest::new(1200, 850, None);
+    test.begin_plate();
+    test.click_text("Автосвязи H/V и начало");
+    test.place_dimension([18., 0.], [18., -14.], "46");
+    let original = test.app.sketch().unwrap().entities.clone();
+    test.click_sketch([18., 0.]);
+    test.click_text("Вертикаль");
+    assert!(test.app.sketch.as_ref().unwrap().message.is_some());
+    assert_eq!(test.app.sketch().unwrap().entities, original);
+    assert!(test.contains("Степеней свободы: 7"));
+    assert!(!test.contains(LOCKED));
+    test.click_text("Горизонталь");
+    assert!(test.contains("Степеней свободы: 6"));
+    test.key(Key::Z, Modifiers::COMMAND);
+    assert!(test.contains("Степеней свободы: 7"));
+    assert_eq!(test.app.sketch().unwrap().entities, original);
 }

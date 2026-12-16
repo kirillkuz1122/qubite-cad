@@ -34,23 +34,23 @@ impl DimensionDraft {
             .map(|(id, _)| id)
     }
 
+    /// The projection which an axis relation holds at zero, not the axis
+    /// along the line. A horizontal line has zero local Y difference.
+    pub(super) fn zero_projection(&self, id: CurveId) -> Option<(Axis, RelationId)> {
+        self.relations()
+            .iter()
+            .find_map(|relation| match *relation {
+                Relation::Horizontal { id: key, line } if id == line => Some((Axis::Y, key)),
+                Relation::Vertical { id: key, line } if id == line => Some((Axis::X, key)),
+                _ => None,
+            })
+    }
+
     // Two parallel H/V edges define the same projected span as their
     // respective start points, provided both keep their orientation.
     fn parallel_span(&self, a: CurveId, b: CurveId) -> Option<Reference> {
-        if a == b {
-            return None;
-        }
-        let orientation = |id| {
-            self.relations()
-                .iter()
-                .find_map(|relation| match *relation {
-                    Relation::Horizontal { line, .. } if id == line => Some(Axis::Y),
-                    Relation::Vertical { line, .. } if id == line => Some(Axis::X),
-                    _ => None,
-                })
-        };
-        let axis = orientation(a)?;
-        if orientation(b) != Some(axis) {
+        let (axis, _) = self.zero_projection(a)?;
+        if a == b || self.zero_projection(b)?.0 != axis {
             return None;
         }
         let [start, _] = self.endpoints(Target::Span(a, axis));

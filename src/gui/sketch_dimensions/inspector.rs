@@ -20,7 +20,7 @@ impl SketchSession {
                     .model()
                     .is_some_and(|m| matches!(m.curves[id], Curve::Line { .. })) =>
             {
-                "Укажите место размера или параллельный отрезок".into()
+                "Поставьте размер, выберите параллель или связь справа".into()
             }
             Phase::Place(_) => "Щёлкните, где поставить размер".into(),
             Phase::Fix => "Укажите точку фиксации · повторно: снять".into(),
@@ -55,6 +55,71 @@ impl SketchSession {
         }
     }
 
+    /// The selected edge can take a geometric relation instead of a
+    /// dimension. Never infer intent from a small angle in a rough sketch.
+    fn axis_choices(&mut self, ui: &mut egui::Ui, c: StudioColors) {
+        let Phase::Place(Reference::Curve(line)) = self.dimensions.phase else {
+            return;
+        };
+        let Some(model) = self.model() else { return };
+        if !matches!(model.curves[&line], Curve::Line { .. }) {
+            return;
+        }
+        let current = model.zero_projection(line);
+        let mut chosen = None;
+        let options = [
+            (
+                Axis::Y,
+                "Горизонталь",
+                "Снять горизонталь",
+                RelationEdit::AddHorizontal(line),
+                0.0,
+            ),
+            (
+                Axis::X,
+                "Вертикаль",
+                "Снять вертикаль",
+                RelationEdit::AddVertical(line),
+                std::f32::consts::FRAC_PI_2,
+            ),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for (axis, title, remove, edit, rotation) in options {
+                if current.is_some_and(|(active, _)| active != axis) {
+                    continue;
+                }
+                let (label, command, hint) = if let Some((_, id)) = current {
+                    (
+                        remove,
+                        RelationEdit::Remove(id),
+                        "Снять только эту связь без сдвига точек.",
+                    )
+                } else {
+                    (
+                        title,
+                        edit,
+                        "Выровнять отрезок и сохранить связь со смежными точками.",
+                    )
+                };
+                let icon = studio_icons::Icon::Minus
+                    .image(ui, 14.0, c.text)
+                    .rotate(rotation, egui::Vec2::splat(0.5));
+                if ui
+                    .add(egui::Button::image_and_text(icon, label))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    chosen = Some(command);
+                }
+            }
+        });
+        if let Some(edit) = chosen
+            && let Err(error) = self.solve_dimension(edit, None)
+        {
+            self.message = Some(error);
+        }
+    }
+
     pub(in crate::gui::sketch) fn dimension_inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -80,7 +145,7 @@ impl SketchSession {
         }
         if self.dimensions.can_infer {
             let mut auto = !self.dimensions.manual_only;
-            let hint = "Вместе с первым размером сохранить горизонтали и вертикали прямых отрезков. Закрепить точку (0; 0), если она есть.";
+            let hint = "Вместе с первой правкой сохранить горизонтали и вертикали прямых отрезков. Закрепить точку (0; 0), если она есть.";
             if ui
                 .checkbox(&mut auto, "Автосвязи H/V и начало")
                 .on_hover_text(hint)
@@ -91,7 +156,7 @@ impl SketchSession {
                 self.message = self.prepare_dimensions().err();
             }
             if auto {
-                ui.weak("Применятся вместе с первым размером или фиксацией.");
+                ui.weak("Применятся с первым размером, связью или фиксацией.");
             }
         }
         let existing = match &self.dimensions.phase {
@@ -121,6 +186,7 @@ impl SketchSession {
                 self.choose_tool(SketchTool::Dimension);
             }
         } else {
+            self.axis_choices(ui, c);
             ui.horizontal_wrapped(|ui| {
                 let fix = matches!(self.dimensions.phase,Phase::Fix);
                 if ui.selectable_label(fix,"Закрепить точку").on_hover_text(
