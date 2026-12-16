@@ -28,11 +28,20 @@ pub(super) struct DimensionDraft {
     ids: Vec<CurveId>,
     curves: BTreeMap<CurveId, Curve>,
     points: BTreeMap<PointId, [f64; 2]>,
+    arcs: BTreeMap<CurveId, ArcDraft>,
     // Sheet layout is separate from engineering data. Reopen lays out the
     // dimensions outside the profile again at the current display scale.
     // Offsets are mm in screen-oriented X/Y, tangent/normal for Length,
     // or a radial distance from the Angle vertex.
     offsets: BTreeMap<RelationId, Placement>,
+}
+
+#[derive(Debug)]
+struct ArcDraft {
+    geometry: DraftArc,
+    // The cached exact value is used to seed input, not rounded paint data.
+    exact_radius: f64,
+    through: [f64; 2],
 }
 
 impl DimensionDraft {
@@ -57,12 +66,39 @@ impl DimensionDraft {
         if saved.is_none() {
             ids.sort_unstable();
         }
+        let points: BTreeMap<_, _> = sketch.points.iter().map(|p| (p.id, p.xy)).collect();
+        let arcs = curves
+            .iter()
+            .filter_map(|curve| {
+                let Curve::Arc {
+                    id,
+                    start,
+                    through,
+                    end,
+                } = *curve
+                else {
+                    return None;
+                };
+                let through = points[&through];
+                let geometry = arc_geometry(points[&start], through, points[&end]).ok()?;
+                let exact_radius = sketch.arc_radius_mm(id).ok()?;
+                Some((
+                    id,
+                    ArcDraft {
+                        geometry,
+                        exact_radius,
+                        through,
+                    },
+                ))
+            })
+            .collect();
         Ok(Self {
             center: std::array::from_fn(|i| {
                 sketch.points.iter().map(|p| p.xy[i]).sum::<f64>()
                     / sketch.points.len().max(1) as f64
             }),
-            points: sketch.points.iter().map(|p| (p.id, p.xy)).collect(),
+            points,
+            arcs,
             curves: curves
                 .into_iter()
                 .map(|curve| (curve.id(), curve))
@@ -194,6 +230,13 @@ impl DimensionDraft {
                         value: signed_deg.abs(),
                     })
                 }
+                Relation::ArcRadius { id, arc, mm, .. } => {
+                    self.arcs.contains_key(&arc).then_some(Driver {
+                        target: Target::ArcRadius(arc),
+                        id,
+                        value: mm,
+                    })
+                }
                 Relation::Radius { id, circle, mm } => Some(Driver {
                     target: Target::Diameter(circle),
                     id,
@@ -224,6 +267,7 @@ impl DimensionDraft {
             Target::Span(line, axis) => self.state.can_dimension(line, axis),
             Target::Points(start, end, axis) => self.state.can_dimension_points(start, end, axis),
             Target::Diameter(circle) => self.state.can_dimension_radius(circle),
+            Target::ArcRadius(arc) => self.state.can_dimension_arc_radius(arc),
             Target::Length(line) => self.state.can_dimension_length(line),
             Target::Angle(corner) => self.state.can_dimension_angle(corner),
         }
@@ -231,6 +275,7 @@ impl DimensionDraft {
 
     fn measure(&self, target: Target) -> f64 {
         match target {
+            Target::ArcRadius(arc) => self.arcs[&arc].exact_radius,
             Target::Angle(corner) => self
                 .sketch
                 .corner_degrees(corner)
@@ -257,7 +302,7 @@ impl DimensionDraft {
     fn endpoints(&self, target: Target) -> [PointId; 2] {
         match target {
             Target::Points(a, b, _) => [a, b],
-            Target::Angle(_) => unreachable!("a corner has three anchors"),
+            Target::Angle(_) | Target::ArcRadius(_) => unreachable!("requires its own annotation"),
             Target::Span(id, _) | Target::Diameter(id) | Target::Length(id) => {
                 match self.curves[&id] {
                     Curve::Line { start, end, .. } => [start, end],
@@ -266,6 +311,22 @@ impl DimensionDraft {
                 }
             }
         }
+    }
+
+    fn radius_blocker(&self, arc: CurveId) -> &'static str {
+        if self.arcs[&arc].geometry.sweep.abs() >= std::f64::consts::PI {
+            return "Радиус большой дуги можно измерить, но пока нельзя задать. R управляет только малой дугой.";
+        }
+        let Curve::Arc { start, end, .. } = self.curves[&arc] else {
+            unreachable!("arc radius requires an arc")
+        };
+        if ![start, end]
+            .into_iter()
+            .all(|p| self.state.locked_points.contains(&p))
+        {
+            return "Сначала закрепите оба конца дуги фиксацией или осевыми размерами. Привязка к сетке не закрепляет точку.";
+        }
+        "Для R нужна малая дуга с жёстко закреплёнными концами и независимой точкой на дуге. Проверьте связи и формулы точки."
     }
 
     /// Unit screen tangent, independent of pan and uniform zoom. Stable
@@ -333,13 +394,14 @@ enum Target {
     Angle(StraightCorner),
     Points(PointId, PointId, Axis),
     Diameter(CurveId),
+    ArcRadius(CurveId),
 }
 
 impl Target {
     fn axis(self) -> Option<Axis> {
         match self {
             Self::Span(_, a) | Self::Points(_, _, a) => Some(a),
-            Self::Diameter(_) | Self::Length(_) | Self::Angle(_) => None,
+            Self::Diameter(_) | Self::ArcRadius(_) | Self::Length(_) | Self::Angle(_) => None,
         }
     }
     fn title(self, axes: [&str; 2]) -> String {
@@ -348,6 +410,7 @@ impl Target {
                 format!("Размер по {}", axes[usize::from(axis == Axis::Y)])
             }
             Self::Diameter(_) => "Диаметр".into(),
+            Self::ArcRadius(_) => "Радиус дуги".into(),
             Self::Length(_) => "Длина отрезка".into(),
             Self::Angle(_) => "Угол между отрезками".into(),
         }
@@ -391,6 +454,7 @@ impl Target {
                 mm,
             },
             Self::Diameter(circle) => RelationEdit::AddRadius { circle, mm },
+            Self::ArcRadius(arc) => RelationEdit::AddArcRadius { arc, mm },
             Self::Angle(_) => unreachable!("angles are not linear dimensions"),
         }
     }

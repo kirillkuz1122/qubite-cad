@@ -1,8 +1,8 @@
 //! Direct linear constraints for SketchV1. Equality classes carry the exact
 //! H/V identities. Signed, local-axis dimensions connect those classes by
 //! offsets. Each connected component has just one translation variable,
-//! removed by a fixed coordinate or a formula. Optional length and angle
-//! rows are solved only in the remaining free variables.
+//! removed by a fixed coordinate or a formula. True lengths, adjacent
+//! angles and limited arc radii are solved in the remaining free variables.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -59,6 +59,11 @@ pub enum Constraint {
         circle: CurveId,
         mm: f64,
     },
+    ArcRadius {
+        arc: CurveId,
+        mm: f64,
+        side: super::ArcSide,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +113,7 @@ pub struct ConstraintState {
     lines: BTreeMap<CurveId, [PointId; 2]>,
     point_state: BTreeMap<PointId, PointState>,
     available_radii: BTreeSet<CurveId>,
+    available_arc_radii: BTreeSet<CurveId>,
     mobility: nonlinear::Mobility,
 }
 
@@ -202,6 +208,12 @@ impl ConstraintState {
     pub fn can_dimension_radius(&self, circle: CurveId) -> bool {
         self.available_radii.contains(&circle)
     }
+
+    /// A new driving radius is supported only on a regular minor arc with
+    /// a hard-pinned chord and no shared/free formula-driven through point.
+    pub fn can_dimension_arc_radius(&self, arc: CurveId) -> bool {
+        self.available_arc_radii.contains(&arc)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -259,12 +271,16 @@ pub enum ConstraintError {
     },
     #[error("corner angle on {sides:?} is already determined by other constraints")]
     DependentAngle { sides: [CurveId; 2] },
-    #[error("length and angle constraints exceed the supported number or connected size")]
+    #[error("nonlinear constraints exceed the supported number or connected size")]
     NonlinearLimit,
     #[error("length and angle constraints are dependent or singular at this configuration")]
     SingularAngle,
     #[error("could not solve the corner angle on {sides:?} in this configuration")]
     AngleDidNotConverge { sides: [CurveId; 2] },
+    #[error("unsupported driving radius of arc #{}: {reason}", arc.0)]
+    ArcRadiusUnsupported { arc: CurveId, reason: &'static str },
+    #[error("could not solve the radius of arc #{} in its original minor branch", arc.0)]
+    ArcRadiusDidNotConverge { arc: CurveId },
     #[error("equations are consistent, but resulting profile is invalid: {0}")]
     InvalidProfile(#[source] CadError),
 }
@@ -416,17 +432,9 @@ fn solve_system(
         };
         radii.insert(circle, *radius);
     }
-    for &AxisLock { point, axis, mm } in locked {
-        if !valid_coord(mm) {
-            return Err(invalid(format!(
-                "axis lock for {point:?} has invalid coordinates"
-            )));
-        }
-        axes[axis.index()]
-            .fixed
-            .push((point, point_index(point)?, mm));
-    }
+    let formula_points: BTreeSet<_> = locked.iter().map(|lock| lock.point).collect();
     let mut nonlinear_rows = Vec::new();
+    let mut arc_radii = BTreeSet::new();
     for &constraint in constraints {
         match constraint {
             Constraint::Fixed { point, xy } => {
@@ -479,6 +487,22 @@ fn solve_system(
                     signed_deg,
                 });
             }
+            Constraint::ArcRadius { arc, mm, side } => {
+                let refused = |reason| ConstraintError::ArcRadiusUnsupported { arc, reason };
+                let [a, t, b] = super::arcs::isolated_anchors(&curves, arc).map_err(refused)?;
+                if formula_points.contains(&t) {
+                    return Err(refused("the through point contains a formula coordinate"));
+                }
+                if !arc_radii.insert(arc) {
+                    return Err(refused("the arc already has a driving radius"));
+                }
+                nonlinear_rows.push(nonlinear::Equation::ArcRadius {
+                    arc,
+                    points: [point_index(a)?, point_index(t)?, point_index(b)?],
+                    mm,
+                    side,
+                });
+            }
             Constraint::Radius { circle, mm } => {
                 if !valid_radius(mm) || !matches!(curves.get(&circle), Some(Curve::Circle { .. })) {
                     return Err(invalid(format!("invalid radius or circle {circle:?}")));
@@ -488,6 +512,25 @@ fn solve_system(
                 }
             }
         }
+    }
+    // Availability and persisted validity are based on durable X/Y rows.
+    // Formula locks and temporary alignment pins cannot by themselves
+    // supply the chord anchors that must also be present when reloading.
+    let hard_groups = if curves.values().any(|c| matches!(c, Curve::Arc { .. })) {
+        let [x, y] = axes.each_mut().map(AxisSystem::structural_components);
+        x.into_iter().zip(y).map(|(x, y)| [x, y]).collect()
+    } else {
+        Vec::new()
+    };
+    for &AxisLock { point, axis, mm } in locked {
+        if !valid_coord(mm) {
+            return Err(invalid(format!(
+                "axis lock for {point:?} has invalid coordinates"
+            )));
+        }
+        axes[axis.index()]
+            .fixed
+            .push((point, point_index(point)?, mm));
     }
     let [x, y] = axes;
     let values = [
@@ -522,6 +565,23 @@ fn solve_system(
                 // Impose the new hard X/Y rows only if their seed still
                 // lies on the same regular branch of each saved corner.
                 return Err(ConstraintError::AngleBranch { sides });
+            }
+            if let nonlinear::Equation::ArcRadius {
+                arc, points, side, ..
+            } = row
+            {
+                let before = points.map(|p| sketch.points[p].xy);
+                let after = points.map(|p| xy[p]);
+                let refused = |reason| ConstraintError::ArcRadiusUnsupported { arc, reason };
+                super::arcs::check_chart(after, &hard_groups, points).map_err(refused)?;
+                if before[0] != after[0] || before[2] != after[2] {
+                    return Err(refused("unassign the radius before moving the fixed chord"));
+                }
+                if super::arcs::sample(before, side).is_none() {
+                    return Err(refused(
+                        "the original minor arc branch is unstable or has changed",
+                    ));
+                }
             }
         }
         let result = nonlinear::run(&mut xy, &groups, &nonlinear_rows, nonlinear::Mode::Solve)?;
@@ -579,13 +639,40 @@ fn solve_system(
                 state.locked_points.contains(start) && state.locked_points.contains(end)
             }
             Curve::Arc {
+                id,
                 start,
                 through,
                 end,
-                ..
-            } => [*start, *through, *end]
-                .iter()
-                .all(|p| state.locked_points.contains(p)),
+            } => {
+                if !arc_radii.contains(id)
+                    && !formula_points.contains(through)
+                    && let Ok(anchors) = super::arcs::isolated_anchors(&curves, *id)
+                    && let [Ok(a), Ok(t), Ok(b)] = anchors.map(point_index)
+                    && let Some((xy, sample)) = {
+                        let xy = [a, t, b].map(|i| state.point_state[&sketch.points[i].id].xy);
+                        super::arcs::sample(xy, super::arcs::side(xy)).map(|sample| (xy, sample))
+                    }
+                    && super::arcs::check_chart(xy, &hard_groups, [a, t, b]).is_ok()
+                    && super::arcs::valid_target(xy, sample.mm)
+                    && state
+                        .mobility
+                        .permits(
+                            sample
+                                .gradient
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(axis, v)| {
+                                    free_components(t)[axis]
+                                        .map(|group| (nonlinear::Variable::new(axis, group), v))
+                                }),
+                        )
+                {
+                    state.available_arc_radii.insert(*id);
+                }
+                [*start, *through, *end]
+                    .iter()
+                    .all(|p| state.locked_points.contains(p))
+            }
             Curve::Circle { id, center, radius } => {
                 if let Some(&mm) = radii.get(id) {
                     *radius = mm;
@@ -648,6 +735,30 @@ impl AxisSystem {
             fixed: Vec::new(),
             spans: Vec::new(),
         }
+    }
+
+    // Non-projecting structural chart used for the restricted arc scope.
+    // The IDs of components need not match the numeric projection chart;
+    // only same/different group and absolute anchoring are relevant.
+    fn structural_components(&mut self) -> Vec<Option<usize>> {
+        let n = self.equal.0.len();
+        let mut chart = EqualityClasses::new(n + 1);
+        for i in 0..n {
+            chart.join([i, self.equal.root(i)]);
+        }
+        for span in &self.spans {
+            chart.join(span.pair);
+        }
+        for &(_, i, _) in &self.fixed {
+            chart.join([i, n]);
+        }
+        let fixed = chart.root(n);
+        (0..n)
+            .map(|i| {
+                let g = chart.root(i);
+                (g != fixed).then_some(g)
+            })
+            .collect()
     }
 
     /// Work on the quotient graph of equal coordinates. Traverse from

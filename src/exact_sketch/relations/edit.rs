@@ -39,7 +39,12 @@ pub enum RelationEdit {
         circle: CurveId,
         mm: f64,
     },
-    /// Preserve the original target, axis, sign and relation ID.
+    /// Radius (not diameter) on the current regular minor arc branch.
+    AddArcRadius {
+        arc: CurveId,
+        mm: f64,
+    },
+    /// Preserve the original target, axis, branch, sign and relation ID.
     SetDimension {
         id: RelationId,
         mm: f64,
@@ -79,6 +84,8 @@ impl RelationEdit {
                     Relation::Length { .. } => return Err(bad("invalid straight-line length")),
                     Relation::Radius { mm: radius, .. } if valid_radius(mm) => *radius = mm,
                     Relation::Radius { .. } => return Err(bad("invalid circle radius")),
+                    Relation::ArcRadius { mm: radius, .. } if valid_radius(mm) => *radius = mm,
+                    Relation::ArcRadius { .. } => return Err(bad("invalid arc radius")),
                     _ => return Err(bad(format!("relation #{} is not a dimension", target.0))),
                 }
             } else if let Self::SetAngle { deg, .. } = self {
@@ -167,6 +174,17 @@ impl RelationEdit {
                     return Err(bad("invalid circle radius"));
                 }
                 Relation::Radius { id, circle, mm }
+            }
+            Self::AddArcRadius { arc, mm } => {
+                if !valid_radius(mm) {
+                    return Err(bad("invalid arc radius"));
+                }
+                let points = sketch.arc_positions(arc)?;
+                let side = arcs::side(points);
+                if arcs::sample(points, side).is_none() {
+                    return Err(bad("the arc is not a regular minor arc"));
+                }
+                Relation::ArcRadius { id, arc, mm, side }
             }
             Self::Remove(_) | Self::SetDimension { .. } | Self::SetAngle { .. } => unreachable!(),
         };
@@ -343,6 +361,9 @@ impl ExactSketch {
                     true
                 }
                 RelationEdit::SetAngle { .. } => true,
+                // Let the existing hard chart and rank checks report why a
+                // new radius is unavailable (free chord, shared through, etc.).
+                RelationEdit::AddArcRadius { .. } => true,
                 RelationEdit::AddRadius { circle, .. } => {
                     if formula_radii.contains(&circle)
                         || draft

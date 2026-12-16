@@ -1,10 +1,10 @@
-//! Bounded solve for true lengths and adjacent angles in the affine chart
-//! left by exact X/Y constraints. Each free (axis, component) has only one
-//! unknown. Length and angle rows share the same weighted QR and rank logic.
+//! Bounded solve in the affine chart left by exact X/Y constraints.
+//! True lengths, adjacent angles and pinned-chord arc radii share the same
+//! weighted QR and rank logic. Each free (axis, component) is one unknown.
 
 use std::collections::BTreeMap;
 
-use super::super::{MIN_LENGTH, angles};
+use super::super::{ArcSide, MIN_LENGTH, angles, arcs};
 use super::{ConstraintError, CurveId, EqualityClasses, MAX_COORD_MM, valid_coord};
 
 /// Additional bounds only for the nonlinear path, not for existing sketches.
@@ -47,11 +47,17 @@ pub(in crate::exact_sketch) enum Equation {
         points: [usize; 3],
         signed_deg: f64,
     },
+    ArcRadius {
+        arc: CurveId,
+        points: [usize; 3],
+        mm: f64,
+        side: ArcSide,
+    },
 }
 
 impl Equation {
-    fn is_angle(self) -> bool {
-        matches!(self, Self::Angle { .. })
+    fn is_length(self) -> bool {
+        matches!(self, Self::Length { .. })
     }
 
     fn pairs(self) -> ([usize; 2], Option<[usize; 2]>) {
@@ -60,6 +66,9 @@ impl Equation {
             Self::Angle {
                 points: [a, o, b], ..
             } => ([o, a], Some([o, b])),
+            Self::ArcRadius {
+                points: [a, t, ..], ..
+            } => ([a, t], None),
         }
     }
 
@@ -69,6 +78,9 @@ impl Equation {
             Self::Angle {
                 points, signed_deg, ..
             } => angles::matches(points.map(|i| positions[i]), signed_deg),
+            Self::ArcRadius {
+                points, side, mm, ..
+            } => arcs::sample(points.map(|i| positions[i]), side).is_some_and(|s| s.accepts(mm)),
         }
     }
 
@@ -76,6 +88,7 @@ impl Equation {
         match self {
             Self::Length { line, .. } => ConstraintError::LengthDidNotConverge { line },
             Self::Angle { sides, .. } => ConstraintError::AngleDidNotConverge { sides },
+            Self::ArcRadius { arc, .. } => ConstraintError::ArcRadiusDidNotConverge { arc },
         }
     }
 
@@ -150,6 +163,26 @@ impl Equation {
                 }
                 if at.rad.is_sign_positive() != signed_deg.is_sign_positive() {
                     return Err(ConstraintError::AngleBranch { sides });
+                }
+            }
+            Self::ArcRadius {
+                arc,
+                points,
+                side,
+                mm,
+            } => {
+                let xy = points.map(|i| positions[i]);
+                let refused = |reason| ConstraintError::ArcRadiusUnsupported { arc, reason };
+                arcs::check_chart(xy, groups, points).map_err(refused)?;
+                if arcs::sample(xy, side).is_none() {
+                    return Err(refused(
+                        "the original minor arc branch is unstable or has changed",
+                    ));
+                }
+                if !arcs::valid_target(xy, mm) {
+                    return Err(refused(
+                        "the target radius is outside the regular minor range for this chord",
+                    ));
                 }
             }
         }
@@ -263,7 +296,7 @@ pub(in crate::exact_sketch) fn run(
                 (0..2).flat_map(move |axis| terms(axis, a[axis], b[axis], 1.0).map(|(v, _)| v))
             })
             .collect();
-        if eq.is_angle() {
+        if !eq.is_length() {
             // Keep all symbolic supports, even if a component happens to
             // have zero derivative at the seed. Only cancel identical
             // shifts of both ends of the same ray.
@@ -362,7 +395,7 @@ pub(in crate::exact_sketch) fn run(
 }
 
 fn limit(rows: &[Equation]) -> ConstraintError {
-    if rows.iter().any(|eq| eq.is_angle()) {
+    if rows.iter().any(|eq| !eq.is_length()) {
         ConstraintError::NonlinearLimit
     } else {
         ConstraintError::LengthLimit
@@ -402,6 +435,12 @@ enum Row {
         // same conversion of angular radians to a physical mm residual.
         scale_mm: f64,
     },
+    ArcRadius {
+        equation: Equation,
+        points: [[Coordinate; 2]; 3],
+        mm: f64,
+        side: ArcSide,
+    },
 }
 
 impl Row {
@@ -430,12 +469,22 @@ impl Row {
                     scale_mm: at.short_ray_mm,
                 })
             }
+            Equation::ArcRadius {
+                points, mm, side, ..
+            } => Ok(Self::ArcRadius {
+                equation: eq,
+                points: points.map(at),
+                mm,
+                side,
+            }),
         }
     }
 
     fn equation(&self) -> Equation {
         match *self {
-            Self::Length { equation, .. } | Self::Angle { equation, .. } => equation,
+            Self::Length { equation, .. }
+            | Self::Angle { equation, .. }
+            | Self::ArcRadius { equation, .. } => equation,
         }
     }
 
@@ -443,6 +492,7 @@ impl Row {
         match self.equation() {
             Equation::Length { line, .. } => [line, CurveId(0)],
             Equation::Angle { sides, .. } => sides,
+            Equation::ArcRadius { arc, .. } => [arc, CurveId(0)],
         }
     }
 
@@ -454,6 +504,9 @@ impl Row {
             let positions = |q: &[f64]| points.map(|p| p.map(|c| c.at(q)));
             return angles::stays_on_branch(positions(previous), positions(trial), *wanted_rad);
         }
+        // For ArcRadius the two chord endpoints are constant. The valid
+        // minor-arc side is an open half-disk with the chord as diameter,
+        // hence convex; sampling both ends cannot conceal a branch jump.
         true
     }
 
@@ -521,6 +574,28 @@ impl Row {
                     // Diagnose in the scale of the final set of rays,
                     // not in a chart based on their pre-edit sizes.
                     rank_scale: got.short_ray_mm / scale_mm,
+                    gradient,
+                })
+            }
+            Self::ArcRadius {
+                equation,
+                points,
+                mm,
+                side,
+            } => {
+                let got = arcs::sample(points.map(|p| p.map(|c| c.at(x))), side)
+                    .ok_or_else(|| equation.did_not_converge())?;
+                let mut gradient = vec![0.0; x.len()];
+                for (c, v) in points[1].into_iter().zip(got.gradient) {
+                    if let Some((i, w)) = c.delta {
+                        gradient[i] += v * w;
+                    }
+                }
+                Ok(Sample {
+                    residual: got.mm - mm,
+                    tolerance: got.tolerance_mm,
+                    rank_margin: 8.0 * (got.tolerance_mm / mm).sqrt(),
+                    rank_scale: 1.0 / got.gradient[0].hypot(got.gradient[1]).max(1.0),
                     gradient,
                 })
             }
@@ -610,7 +685,15 @@ fn solve(rows: &[Row], variables: usize) -> Result<Analysis, ConstraintError> {
     analyze_samples(rows, x, &samples)
 }
 fn singular(rows: &[Row]) -> ConstraintError {
-    if rows.iter().any(|row| row.equation().is_angle()) {
+    if let Some(arc) = rows.iter().find_map(|row| match row.equation() {
+        Equation::ArcRadius { arc, .. } => Some(arc),
+        _ => None,
+    }) {
+        ConstraintError::ArcRadiusUnsupported {
+            arc,
+            reason: "the radius row is dependent or singular",
+        }
+    } else if rows.iter().any(|row| !row.equation().is_length()) {
         ConstraintError::SingularAngle
     } else {
         ConstraintError::SingularLength

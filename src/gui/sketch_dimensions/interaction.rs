@@ -23,7 +23,16 @@ impl DimensionDraft {
             Curve::Circle { center, radius, .. } => {
                 (point_distance(world, self.points[&center]) - radius).abs()
             }
-            Curve::Arc { .. } => f64::INFINITY,
+            Curve::Arc { id, .. } => self.arcs.get(&id).map_or(f64::INFINITY, |arc| {
+                let [x, y] = arc.geometry.center;
+                let theta = (world[1] - y).atan2(world[0] - x);
+                if arc.geometry.contains_angle(theta) {
+                    (point_distance(world, arc.geometry.center) - arc.geometry.radius).abs()
+                } else {
+                    // Do not pick the invisible complement of this arc.
+                    f64::INFINITY
+                }
+            }),
         }
     }
 
@@ -85,6 +94,9 @@ impl DimensionDraft {
         world: [f64; 2],
         mm_per_px: f64,
     ) -> Option<StraightCorner> {
+        if !matches!(self.curves[&first], Curve::Line { .. }) {
+            return None;
+        }
         let second = self.angle_candidate(first, world, mm_per_px, false)?;
         // A true parallel offset always wins over angular inference.
         if self.near_curve(world, 4.0 * mm_per_px) != Some(second)
@@ -126,7 +138,7 @@ impl DimensionDraft {
             Reference::Curve(id) | Reference::Projection(id) => match self.curves[&id] {
                 Curve::Line { start, end, .. } => (start, end),
                 Curve::Circle { .. } => return Target::Diameter(id),
-                _ => unreachable!(),
+                Curve::Arc { .. } => return Target::ArcRadius(id),
             },
             Reference::Pair(a, b, Some(axis)) => return Target::Points(a, b, axis),
             Reference::Pair(a, b, None) => (a, b),
@@ -161,16 +173,19 @@ impl SketchSession {
             false
         };
         if formula_radius || (driver.is_none() && !model.can_drive(target)) {
-            self.dimensions.phase = Phase::Pick;
-            self.message = Some(if formula_radius {
+            let message = if formula_radius {
                 "Радиус задан формулой. Измените связанный параметр.".into()
+            } else if let Target::ArcRadius(arc) = target {
+                model.radius_blocker(arc).into()
             } else if target.is_angle() {
                 "Угол уже определён связями или недоступен в текущей конфигурации.".into()
             } else if matches!(target, Target::Length(_)) {
                 "Длина уже определена связями или недоступна в текущей конфигурации.".into()
             } else {
                 "Этот размер уже следует из связей. Измените существующий размер или снимите фиксацию.".into()
-            });
+            };
+            self.dimensions.phase = Phase::Pick;
+            self.message = Some(message);
             return;
         }
         let value = driver.map_or_else(|| model.measure(target), |driver| driver.value);
@@ -248,10 +263,18 @@ impl SketchSession {
                     self.dimensions.phase = Phase::FirstPoint(point);
                     self.message = None;
                 } else if let Some(id) = curve {
+                    let target = Target::ArcRadius(id);
+                    self.message = if model.arcs.contains_key(&id)
+                        && model.find_driver(target).is_none()
+                        && !model.can_drive(target)
+                    {
+                        Some(model.radius_blocker(id).into())
+                    } else {
+                        None
+                    };
                     self.dimensions.phase = Phase::Place(Reference::Curve(id));
-                    self.message = None;
                 } else {
-                    self.message = Some("Укажите прямой отрезок, окружность или две точки.".into());
+                    self.message = Some("Укажите отрезок, дугу, окружность или две точки.".into());
                 }
             }
             Phase::FirstPoint(a) => {
@@ -323,8 +346,16 @@ impl SketchSession {
                 }
         }) {
             Some(value) => {
-                let edit = input.target.edit(input.existing, value);
-                self.solve_dimension(edit, Some((input.target, input.placement)))
+                if let Target::ArcRadius(arc) = input.target
+                    && let Some(model) = self.model()
+                    && let Curve::Arc { start, end, .. } = model.curves[&arc]
+                    && value <= 0.5 * point_distance(model.points[&start], model.points[&end])
+                {
+                    Err("Радиус должен быть больше половины хорды дуги.".into())
+                } else {
+                    let edit = input.target.edit(input.existing, value);
+                    self.solve_dimension(edit, Some((input.target, input.placement)))
+                }
             }
             None if angle => {
                 Err("Введите угол от 0,1° до 179,9°. Отрицательный ввод не меняет сторону.".into())

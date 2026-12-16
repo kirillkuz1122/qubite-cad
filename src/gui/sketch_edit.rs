@@ -812,6 +812,9 @@ impl SavedSketchEdit {
                                             signed_deg.abs()
                                         )
                                     }
+                                    Relation::ArcRadius { arc, mm, .. } => {
+                                        format!("Дуга №{}: R {} мм", arc.0, mm)
+                                    }
                                     Relation::Radius { circle, mm, .. } => {
                                         format!("Окружность №{}: Ø {} мм", circle.0, 2.0 * mm)
                                     }

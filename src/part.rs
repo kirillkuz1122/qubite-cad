@@ -2401,8 +2401,49 @@ fn resolve_exact_sketch_in_place(
     let Some(obj) = sketch.as_object_mut() else {
         return Ok(());
     };
+    // An arc radius owns at least one through-point coordinate. Reject a
+    // competing numeric expression while the source still exposes it, not
+    // after deserialization where a formula looks like a fixed number.
+    let targets: std::collections::BTreeSet<_> = obj
+        .get("relations")
+        .and_then(|r| r.get("items"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| r["type"] == "arc_radius")
+        .filter_map(|r| r["arc"].as_u64())
+        .collect();
+    let driven_through: std::collections::BTreeSet<_> = if targets.is_empty() {
+        Default::default()
+    } else {
+        obj.get("outer")
+            .into_iter()
+            .chain(
+                obj.get("holes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+            .flat_map(|c| c["curves"].as_array().into_iter().flatten())
+            .filter(|c| {
+                c["type"] == "arc" && c["id"].as_u64().is_some_and(|id| targets.contains(&id))
+            })
+            .filter_map(|c| c["through"].as_u64())
+            .collect()
+    };
     if let Some(points) = obj.get_mut("points").and_then(Value::as_array_mut) {
         for (i, point) in points.iter_mut().enumerate() {
+            if point["id"]
+                .as_u64()
+                .is_some_and(|id| driven_through.contains(&id))
+                && point["xy"]
+                    .as_array()
+                    .is_some_and(|xy| xy.iter().any(Value::is_string))
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "{base}.points[{i}]: formula coordinates cannot own the through point of a driving arc radius"
+                )));
+            }
             if let Some(xy) = point.get_mut("xy") {
                 resolve_numeric_array(xy, env, &format!("{base}.points[{i}].xy"))?;
             }
