@@ -2,25 +2,37 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::io::{self, Read};
 
-use cadrum::DVec2;
+use cadrum::{DVec2, DVec3};
 use qubite_cad::{
+    check::{check_mesh, mesh_bounds},
     command_catalog::CommandId,
     document::{ComponentKind, Document},
     exact_sketch::{
         Anchor, Contour, Curve, CurveId, ExactCurve, ExactSketch, LoopId, PointId, SketchPlane,
+        SlotOrientation, StraightSlot,
     },
-    io::tessellate_mesh,
+    io::{TriMesh, tessellate_mesh},
     part::{Feature, FeatureKind, Mode, Part, Profile},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MAX_REQUEST: usize = 96 * 1024;
+// Must match the local workbench's fileCap. This is an admission check
+// for the slot class, not an increase to either existing limit.
+const MAX_WEB_FILE: usize = 86 * 1024;
 const MAX_FEATURES: usize = 24;
 const MAX_PART_PARAMETERS: usize = 16;
 const MAX_OPEN_ARCS: usize = 4;
-const MAX_OPEN_ARC_RELATIONS: usize = 32;
+const MAX_OPEN_RELATIONS: usize = 32;
 const ARC_SWEEP_MARGIN_RAD: f64 = 0.002;
+const SLOT_SWEEP_TOL_RAD: f64 = 1e-6;
+// Planar separation for normalized-render and raw-STL representations.
+// With |coordinate| ≤ 500 mm, f32 raw rounding moves each axis by ≤ 2^-16 mm.
+// After uniform viewport normalization, |coordinate| ≤ 0.5 and span ≤
+// 1000 mm, the second rounding adds ≤ 1000 * 2^-26 mm per axis.
+// The sum for two planar boundaries is < 0.000086 mm.
+const SLOT_WEB_CLEARANCE_MM: f64 = 0.00009;
 const XY_PLANE: SketchPlane = SketchPlane {
     origin: [0.0; 3],
     normal: [0.0, 0.0, 1.0],
@@ -34,6 +46,11 @@ const EXPRESSION_EDIT_BLOCK: &str = "Эта операция содержит ф
 const ARC_EDIT_BLOCK: &str =
     "Эскиз с дугами доступен только для просмотра. Редактируйте его в настольной версии.";
 const ARC_OPEN_LIMIT: &str = "Вне допуска веб-просмотра: поддерживается одно выдавливание XY с небольшим контуром из отрезков и малых дуг без отверстий.";
+const SLOT_EDIT_BLOCK: &str =
+    "Прямой паз доступен только для просмотра. Редактируйте его в настольной версии.";
+const SLOT_OPEN_LIMIT: &str = "Вне допуска веб-просмотра: прямой паз поддерживается в одном выдавливании XY с небольшим прямолинейным контуром без других отверстий.";
+const SLOT_MESH_LIMIT: &str = "Сетка паза не сохраняет точность для просмотра или STL. Откройте исходный файл в настольной версии.";
+const SLOT_REOPEN_LIMIT: &str = "Проект с пазом слишком большой для повторного открытия в браузере. Откройте исходный файл в настольной версии.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,15 +107,21 @@ fn checked_part(doc: &Document) -> Result<&Part> {
     if part.features.is_empty() || part.features.len() > MAX_FEATURES || part.rollback.is_some() {
         return Err("История вне допуска web worker или перемотана.".into());
     }
-    if part.features.iter().any(|f| has_arc(&f.kind)) {
-        // A distinct open-only admission class, not a widening of
-        // bounded_sketch / editable_exact or the solid.extrude command.
+    let has_slot = part.features.iter().any(|f| saved_slot(&f.kind).is_some());
+    if has_slot || part.features.iter().any(|f| has_arc(&f.kind)) {
+        // Distinct open-only classes: do not widen bounded_sketch,
+        // editable_exact, or the solid.extrude command.
+        let (bounded, error): (fn(&FeatureKind) -> bool, _) = if has_slot {
+            (bounded_slot_extrusion, SLOT_OPEN_LIMIT)
+        } else {
+            (bounded_curved_extrusion, ARC_OPEN_LIMIT)
+        };
         if !doc.parameters().is_empty()
             || !parameter_bindings.is_empty()
             || part.parameters.len() > MAX_PART_PARAMETERS
-            || !matches!(part.features.as_slice(), [f] if f.enabled && bounded_curved_extrusion(&f.kind))
+            || !matches!(part.features.as_slice(), [f] if f.enabled && bounded(&f.kind))
         {
-            return Err(ARC_OPEN_LIMIT.into());
+            return Err(error.into());
         }
         return Ok(part);
     }
@@ -164,21 +187,30 @@ fn bounded_sketch(sketch: &ExactSketch) -> bool {
             })
 }
 
-fn has_arc(kind: &FeatureKind) -> bool {
-    let FeatureKind::Extrude {
-        profile: Profile::SketchV1 { sketch },
-        ..
-    } = kind
-    else {
-        return false;
-    };
-    std::iter::once(&sketch.outer)
-        .chain(&sketch.holes)
-        .flat_map(|contour| &contour.curves)
-        .any(|curve| matches!(curve, Curve::Arc { .. }))
+fn exact_sketch(kind: &FeatureKind) -> Option<&ExactSketch> {
+    match kind {
+        FeatureKind::Extrude {
+            profile: Profile::SketchV1 { sketch },
+            ..
+        } => Some(sketch),
+        _ => None,
+    }
 }
 
-fn bounded_curved_extrusion(kind: &FeatureKind) -> bool {
+fn saved_slot(kind: &FeatureKind) -> Option<StraightSlot> {
+    exact_sketch(kind)?.straight_slot().map(|(_, slot)| slot)
+}
+
+fn has_arc(kind: &FeatureKind) -> bool {
+    exact_sketch(kind).is_some_and(|sketch| {
+        std::iter::once(&sketch.outer)
+            .chain(&sketch.holes)
+            .flat_map(|contour| &contour.curves)
+            .any(|curve| matches!(curve, Curve::Arc { .. }))
+    })
+}
+
+fn open_only_sketch(kind: &FeatureKind) -> Option<&ExactSketch> {
     let FeatureKind::Extrude {
         profile: Profile::SketchV1 { sketch },
         height,
@@ -188,19 +220,26 @@ fn bounded_curved_extrusion(kind: &FeatureKind) -> bool {
         mode: Mode::Add,
     } = kind
     else {
-        return false;
+        return None;
     };
-    if *at != [0.0; 3]
-        || !extent_ok(*height)
-        || !(sketch.plane.is_none() || sketch.plane == Some(XY_PLANE))
-        || !(3..=16).contains(&sketch.points.len())
-        || !sketch.points.iter().all(|p| coords_ok(&p.xy))
-        || !(2..=12).contains(&sketch.outer.curves.len())
-        || !sketch.holes.is_empty()
-        || sketch
+    (*at == [0.0; 3]
+        && extent_ok(*height)
+        && (sketch.plane.is_none() || sketch.plane == Some(XY_PLANE))
+        && (3..=16).contains(&sketch.points.len())
+        && sketch.points.iter().all(|p| coords_ok(&p.xy))
+        && sketch
             .relations
             .as_ref()
-            .is_some_and(|set| set.items.len() > MAX_OPEN_ARC_RELATIONS)
+            .is_none_or(|set| set.items.len() <= MAX_OPEN_RELATIONS))
+    .then_some(sketch)
+}
+
+fn bounded_curved_extrusion(kind: &FeatureKind) -> bool {
+    let Some(sketch) = open_only_sketch(kind) else {
+        return false;
+    };
+    if !(2..=12).contains(&sketch.outer.curves.len())
+        || !sketch.holes.is_empty()
         || !(1..=MAX_OPEN_ARCS).contains(
             &sketch
                 .outer
@@ -229,6 +268,55 @@ fn bounded_curved_extrusion(kind: &FeatureKind) -> bool {
                     && (ARC_SWEEP_MARGIN_RAD..=PI - ARC_SWEEP_MARGIN_RAD).contains(&sweep_rad.abs())
                     && start.distance(through) >= 0.25
                     && through.distance(end) >= 0.25
+                    && swept_extrema_fit(start, center, radius, sweep_rad)
+            }
+            ExactCurve::Circle { .. } => false,
+        })
+    })
+}
+
+fn bounded_slot_extrusion(kind: &FeatureKind) -> bool {
+    let Some(sketch) = open_only_sketch(kind) else {
+        return false;
+    };
+    let Some((_, slot)) = sketch.straight_slot() else {
+        return false;
+    };
+    if !(3..=10).contains(&sketch.outer.curves.len())
+        || !sketch
+            .outer
+            .curves
+            .iter()
+            .all(|curve| matches!(curve, Curve::Line { .. }))
+        || !matches!(sketch.holes.as_slice(), [hole] if hole.id == slot.hole && hole.curves.len() == 4)
+        || !extent_ok(slot.width_mm)
+        || !extent_ok(slot.spacing_mm)
+    {
+        return false;
+    }
+
+    // Trust the native analytic slot binding, endpoints, continuity and
+    // wall clearance. In particular, never infer a slot or repair anchors
+    // from width/spacing/angle while opening a saved document.
+    sketch.resolve().is_ok_and(|resolved| {
+        let [hole] = resolved.holes.as_slice() else {
+            return false;
+        };
+        resolved.outer.curves.iter().all(|curve| {
+            matches!(curve.geometry,
+            ExactCurve::Line { start, end } if start.distance(end) >= 0.25)
+        }) && hole.curves.iter().all(|curve| match curve.geometry {
+            ExactCurve::Line { .. } => true,
+            ExactCurve::Arc {
+                start,
+                center,
+                radius,
+                sweep_rad,
+                ..
+            } => {
+                // A generated cap is a semicircle, not a generic major arc.
+                (sweep_rad.abs() - PI).abs() <= SLOT_SWEEP_TOL_RAD
+                    && (radius - slot.width_mm * 0.5).abs() <= 1e-6
                     && swept_extrema_fit(start, center, radius, sweep_rad)
             }
             ExactCurve::Circle { .. } => false,
@@ -474,6 +562,9 @@ fn revise(doc: Option<Document>, mut kind: FeatureKind, id: Option<u32>) -> Resu
                 .iter_mut()
                 .find(|f| f.id == id)
                 .ok_or("Операция не найдена в текущем документе.")?;
+            if saved_slot(&f.kind).is_some() {
+                return Err(SLOT_EDIT_BLOCK.into());
+            }
             if has_arc(&f.kind) {
                 return Err(ARC_EDIT_BLOCK.into());
             }
@@ -518,8 +609,121 @@ fn revise(doc: Option<Document>, mut kind: FeatureKind, id: Option<u32>) -> Resu
     }
 }
 
+fn slot_has_web_clearance(sketch: &ExactSketch, slot: StraightSlot) -> bool {
+    let point = |id| {
+        sketch
+            .points
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| DVec2::from_array(p.xy))
+    };
+    let Some(sides): Option<Vec<_>> = sketch
+        .outer
+        .curves
+        .iter()
+        .map(|curve| {
+            let Curve::Line { start, end, .. } = *curve else {
+                return None;
+            };
+            Some([point(start)?, point(end)?])
+        })
+        .collect()
+    else {
+        return false;
+    };
+
+    let point_segment = |p: DVec2, [a, b]: [DVec2; 2]| {
+        let d = b - a;
+        let t = ((p - a).dot(d) / d.length_squared()).clamp(0., 1.);
+        p.distance(a + t * d)
+    };
+    // Native resolution has already checked that these segments do not
+    // intersect. For disjoint planar segments, a closest pair includes an
+    // endpoint. The capsule is the axis segment offset by its radius.
+    let clearance = |a: [DVec2; 2], b: [DVec2; 2]| {
+        a.into_iter()
+            .map(|p| point_segment(p, b))
+            .chain(b.into_iter().map(|p| point_segment(p, a)))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let axis = [slot.left_center, slot.right_center()].map(DVec2::from_array);
+    sides.iter().enumerate().all(|(i, &side)| {
+        clearance(axis, side) > slot.width_mm * 0.5 + SLOT_WEB_CLEARANCE_MM
+            && sides.iter().enumerate().skip(i + 2).all(|(j, &other)| {
+                (i == 0 && j + 1 == sides.len()) // adjacent across the ring closure
+                    || clearance(side, other) > SLOT_WEB_CLEARANCE_MM
+            })
+    })
+}
+
+fn slot_face_orientation_ok(mesh: &TriMesh, shown: &[[f64; 3]]) -> bool {
+    mesh.indices.as_chunks::<3>().0.iter().all(|triangle| {
+        let normal = |positions: &[[f64; 3]]| {
+            let [a, b, c] = triangle.map(|i| DVec3::from_array(positions[i as usize]));
+            (b - a).cross(c - a)
+        };
+        normal(&mesh.positions).dot(normal(shown)) > 0.0
+    })
+}
+
+fn slot_raw_positions(mesh: &TriMesh) -> Vec<[f64; 3]> {
+    mesh.positions
+        .iter()
+        .map(|p| p.map(|v| f64::from(v as f32)))
+        .collect()
+}
+
+fn slot_display_positions(positions: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    // Match the browser's parseSTL renderer input, which first reads
+    // Float32 STL then rounds the centered/scaled coordinates once more.
+    let (min, max) = mesh_bounds(positions);
+    let extent = std::array::from_fn::<_, 3, _>(|i| max[i] - min[i]);
+    let center = std::array::from_fn::<_, 3, _>(|i| (max[i] + min[i]) / 2.);
+    let scale = extent.into_iter().fold(0.0, f64::max);
+    positions
+        .iter()
+        .map(|p| std::array::from_fn(|i| f64::from(((p[i] - center[i]) / scale) as f32)))
+        .collect()
+}
+
+fn slot_mesh_ok(mesh: &TriMesh, exact_volume: f64) -> bool {
+    let raw = slot_raw_positions(mesh);
+    let quality = check_mesh(&raw, &mesh.indices, Some(exact_volume));
+    // One extruded outline with one through hole has a torus topology
+    // (V − E + F = 0). Aggregate tests alone can miss individual flipped
+    // or collapsed triangles or a nonlocal boundary touch.
+    quality.ok
+        && quality.welded_vertices + quality.triangles == quality.edges
+        && slot_face_orientation_ok(mesh, &raw)
+        && slot_face_orientation_ok(mesh, &slot_display_positions(&raw))
+}
+
+fn slot_reopen_request_size(document: &str) -> Result<usize> {
+    // Measure the compact UTF-8 transport body, not just the file. Embedded
+    // quote and control escapes can make a small file exceed MAX_REQUEST.
+    serde_json::to_vec(&json!({
+        "version": 1, "action": {"id": "document.open"},
+        "document": document, "feature_id": null,
+    }))
+    .map(|bytes| bytes.len())
+    .map_err(|e| e.to_string())
+}
+
 fn describe(doc: &Document) -> Result<Value> {
     let part = checked_part(doc)?;
+    let document = doc.to_json().map_err(|e| e.to_string())?;
+    let slot = part.features.iter().find_map(|feature| {
+        let sketch = exact_sketch(&feature.kind)?;
+        Some((sketch, sketch.straight_slot()?.1))
+    });
+    if let Some((sketch, slot)) = slot {
+        if document.len() > MAX_WEB_FILE || slot_reopen_request_size(&document)? > MAX_REQUEST {
+            return Err(SLOT_REOPEN_LIMIT.into());
+        }
+        if !slot_has_web_clearance(sketch, slot) {
+            return Err(SLOT_MESH_LIMIT.into());
+        }
+    }
     let history: Vec<Value> = part
         .features
         .iter()
@@ -527,6 +731,7 @@ fn describe(doc: &Document) -> Result<Value> {
             let has_formula = part.feature_expression_source(f.id).is_some();
             let has_relations = f.kind.saved_sketch_relations().is_some();
             let has_arc = has_arc(&f.kind);
+            let slot = saved_slot(&f.kind);
             let exact = f.enabled.then(|| editable_exact(&f.kind)).flatten();
             let rectangle = f
                 .enabled
@@ -540,14 +745,16 @@ fn describe(doc: &Document) -> Result<Value> {
                 } => editable_sketch(sketch).is_some_and(|dims| !web_owned_topology(sketch, dims)),
                 _ => false,
             };
-            json!({
+            let mut item = json!({
                 "preserve_topology": preserve_topology,
                 "id": f.id, "name":f.name.as_deref().unwrap_or(f.kind.display_name()),
                 "kind": f.kind.type_name(),
                 "rectangle": if has_arc || has_formula || has_relations { None } else { rectangle },
                 "exact": exact.is_some(),
                 "circle": exact.and_then(|(_, circle)| circle),
-                "edit_blocked": if has_arc {
+                "edit_blocked": if slot.is_some() {
+                    Some(SLOT_EDIT_BLOCK)
+                } else if has_arc {
                     Some(ARC_EDIT_BLOCK)
                 } else if has_relations {
                     Some(RELATION_EDIT_BLOCK)
@@ -556,7 +763,20 @@ fn describe(doc: &Document) -> Result<Value> {
                 } else {
                     None
                 }
-            })
+            });
+            if let Some(slot) = slot {
+                item["slot"] = json!({
+                    "width_mm": slot.width_mm,
+                    "spacing_mm": slot.spacing_mm,
+                    "angle_degrees": slot.angle_degrees(),
+                    "orientation": match slot.orientation {
+                        None => "horizontal",
+                        Some(SlotOrientation::Free { .. }) => "free",
+                        Some(SlotOrientation::Driven { .. }) => "driven",
+                    },
+                });
+            }
+            item
         })
         .collect();
     let mut bodies = doc
@@ -571,7 +791,9 @@ fn describe(doc: &Document) -> Result<Value> {
     if mesh.triangle_count() > MAX_TRIANGLES || mesh.positions.iter().any(|v| !coords_ok(v)) {
         return Err("Геометрия превышает бюджет браузерного просмотра.".into());
     }
-    let document = doc.to_json().map_err(|e| e.to_string())?;
+    if slot.is_some() && !slot_mesh_ok(&mesh, body.solid.volume()) {
+        return Err(SLOT_MESH_LIMIT.into());
+    }
     Ok(json!({
         "version": 1, "name": doc.name(), "document": document, "component":doc.root().0,
         "history":history, "mesh":{"positions":mesh.positions,"indices":mesh.indices}
@@ -750,6 +972,257 @@ mod tests {
             feature_id: Some(52),
         };
         assert_eq!(handle(incoming).unwrap_err(), RELATION_EDIT_BLOCK);
+    }
+
+    const HORIZONTAL_SLOT: &str =
+        include_str!("../web/test/fixtures/desktop-slot-horizontal-part.json");
+    const ORIENTED_SLOT: &str =
+        include_str!("../web/test/fixtures/desktop-slot-oriented-part.json");
+
+    fn worker_open(text: &str) -> Result<Value> {
+        handle(Request {
+            version: 1,
+            action: Action::Open,
+            document: Some(text.into()),
+            feature_id: None,
+        })
+    }
+
+    #[test]
+    fn slot_open_preserves_native_ids_formulas_and_the_saved_angle_mode() {
+        let free = ORIENTED_SLOT.replace("\"driven\"", "\"free\"");
+        for (source, orientation, dims) in [
+            (HORIZONTAL_SLOT, "horizontal", [10., 30., 0.]),
+            (ORIENTED_SLOT, "driven", [14., 40., 30.]),
+            (&free, "free", [14., 40., 30.]),
+        ] {
+            let reply = worker_open(source).unwrap();
+            let original: Value = serde_json::from_str(source).unwrap();
+            let canonical = reply["document"].as_str().unwrap();
+            let value: Value = serde_json::from_str(canonical).unwrap();
+            let part = value.pointer("/components/0/body/part").unwrap();
+            let f = &reply["history"][0];
+            assert_eq!(f["id"], 52);
+            assert_eq!(f["edit_blocked"], SLOT_EDIT_BLOCK);
+            assert!(f["rectangle"].is_null());
+            assert_eq!(f["exact"], false);
+            assert_eq!(
+                f["slot"],
+                json!({
+                    "width_mm": dims[0], "spacing_mm": dims[1], "angle_degrees": dims[2],
+                    "orientation": orientation
+                })
+            );
+            assert_eq!(
+                part["features"][0]["profile"],
+                original["features"][0]["profile"]
+            );
+            assert_eq!(part["features"][0]["height"], "stock-2*skin");
+            assert_eq!(part["features"][0]["id"], 52);
+            assert_eq!(part["next_feature_id"], 70);
+            assert_eq!(part["parameters"], original["parameters"]);
+            assert_eq!(worker_open(canonical).unwrap(), reply);
+            let count = reply["mesh"]["indices"].as_array().unwrap().len() / 3;
+            assert!((100..MAX_TRIANGLES).contains(&count));
+
+            for profile in [
+                ProfileInput::Polygon {
+                    points: [[-20., -10.], [20., -10.], [20., 10.], [-20., 10.]],
+                },
+                ProfileInput::SketchV1 {
+                    sketch: Box::new(rect_sketch(40., 20., None)),
+                },
+            ] {
+                let request = Request {
+                    version: 1,
+                    action: Action::Extrude {
+                        profile,
+                        height: 5.,
+                    },
+                    document: Some(canonical.into()),
+                    feature_id: Some(52),
+                };
+                assert_eq!(handle(request).unwrap_err(), SLOT_EDIT_BLOCK);
+            }
+            let submitted = Request {
+                version: 1,
+                action: Action::Extrude {
+                    profile: serde_json::from_value(original["features"][0]["profile"].clone())
+                        .unwrap(),
+                    height: 5.,
+                },
+                document: None,
+                feature_id: None,
+            };
+            assert_eq!(handle(submitted).unwrap_err(), RELATION_EDIT_BLOCK);
+        }
+    }
+
+    #[test]
+    fn slot_open_rejects_unowned_stale_and_out_of_scope_geometry() {
+        let original: Value = serde_json::from_str(ORIENTED_SLOT).unwrap();
+        const SKETCH: &str = "/features/0/profile/sketch";
+        for (pointer, value) in [
+            ("/features/0/at", json!([10., 0., 0.])),
+            ("/features/0/enabled", json!(false)),
+            (
+                "/features/0/profile/sketch/plane/normal",
+                json!([0., -1., 0.]),
+            ),
+            ("/features/0/profile/sketch/points/1/xy/0", json!(500.1)),
+        ] {
+            let mut source = original.clone();
+            if let Some(field) = source.pointer_mut(pointer) {
+                *field = value;
+            } else {
+                source["features"][0][pointer.rsplit('/').next().unwrap()] = value;
+            }
+            assert_eq!(
+                worker_open(&source.to_string()).unwrap_err(),
+                SLOT_OPEN_LIMIT
+            );
+        }
+        let mut multiple = original.clone();
+        multiple["features"].as_array_mut().unwrap().push(json!({
+            "id":53, "type":"box", "size":[10.,11.,12.],
+        }));
+        assert_eq!(
+            worker_open(&multiple.to_string()).unwrap_err(),
+            SLOT_OPEN_LIMIT
+        );
+
+        let mut unowned = original.clone();
+        unowned.pointer_mut(SKETCH).unwrap()["relations"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert_eq!(
+            worker_open(&unowned.to_string()).unwrap_err(),
+            ARC_OPEN_LIMIT
+        );
+
+        let mut stale = original.clone();
+        stale.pointer_mut(SKETCH).unwrap()["relations"]["items"][2]["slot"]["orientation"]["degrees"] =
+            json!(31.);
+        assert!(worker_open(&stale.to_string()).is_err());
+
+        // All six saved anchors are below y=46.5, but the true 30° cap
+        // sweeps to y=47. Do not open a false contact-free polygon preview.
+        let mut wall = original.clone();
+        let points = wall.pointer_mut(SKETCH).unwrap()["points"]
+            .as_array_mut()
+            .unwrap();
+        assert!(
+            points[4..]
+                .iter()
+                .all(|p| p["xy"][1].as_f64().unwrap() < 46.5)
+        );
+        for i in [2, 3] {
+            points[i]["xy"][1] = json!(46.5);
+        }
+        assert!(worker_open(&wall.to_string()).is_err());
+    }
+
+    fn near_wall_slot(gap: f64, degrees: f64, center: [f64; 2]) -> String {
+        let mut source: Value = serde_json::from_str(HORIZONTAL_SLOT).unwrap();
+        let sketch = &mut source["features"][0]["profile"]["sketch"];
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let points = sketch["points"].as_array_mut().unwrap();
+        for (i, point) in points.iter_mut().enumerate() {
+            let x = if i == 0 || i == 3 {
+                -5. - gap
+            } else {
+                point["xy"][0].as_f64().unwrap() - 20.
+            };
+            let y = point["xy"][1].as_f64().unwrap() - 20.;
+            point["xy"] = json!([center[0] + x * cos - y * sin, center[1] + x * sin + y * cos]);
+        }
+        let corner = points[0]["xy"].clone();
+        let relations = sketch["relations"]["items"].as_array_mut().unwrap();
+        relations[1]["xy"] = corner;
+        relations[2]["slot"]["left_center"] = json!(center);
+        relations[2]["slot"]["orientation"] = json!({"mode":"driven","degrees":degrees});
+        relations.remove(0);
+        source.to_string()
+    }
+
+    fn native_slot_mesh(source: &str) -> (TriMesh, f64) {
+        let mut bodies = Document::from_json(source).unwrap().build_bodies().unwrap();
+        assert_eq!(bodies.len(), 1, "the native part is genuinely valid");
+        let solid = bodies.remove(0).solid;
+        (tessellate_mesh(&solid, 0.05).unwrap(), solid.volume())
+    }
+
+    #[test]
+    fn slot_rejects_raw_fold_and_display_collapse_even_when_native_build_is_valid() {
+        let oblique = near_wall_slot(0.00001, 5., [420., 420.]);
+        let (mesh, volume) = native_slot_mesh(&oblique);
+        let raw = slot_raw_positions(&mesh);
+        let aggregate = check_mesh(&raw, &mesh.indices, Some(volume));
+        assert!(aggregate.ok, "aggregate checks miss the actual face flips");
+        assert_eq!(
+            aggregate.welded_vertices + aggregate.triangles,
+            aggregate.edges
+        );
+        assert!(!slot_face_orientation_ok(&mesh, &raw));
+        assert!(!slot_mesh_ok(&mesh, volume));
+        assert_eq!(worker_open(&oblique).unwrap_err(), SLOT_MESH_LIMIT);
+
+        let collapse = near_wall_slot(0.0000011, 0., [0., 0.]);
+        let (mesh, volume) = native_slot_mesh(&collapse);
+        let raw = slot_raw_positions(&mesh);
+        assert!(
+            slot_face_orientation_ok(&mesh, &raw),
+            "raw STL still separates the wall"
+        );
+        assert!(!slot_face_orientation_ok(
+            &mesh,
+            &slot_display_positions(&raw)
+        ));
+        assert!(!slot_mesh_ok(&mesh, volume));
+        assert_eq!(worker_open(&collapse).unwrap_err(), SLOT_MESH_LIMIT);
+
+        for control in [
+            near_wall_slot(0.0001, 5., [420., 420.]),
+            near_wall_slot(0.0001, 0., [0., 0.]),
+        ] {
+            let (mesh, volume) = native_slot_mesh(&control);
+            assert!(slot_mesh_ok(&mesh, volume));
+            let reply = worker_open(&control).unwrap();
+            assert!(!reply["mesh"]["indices"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn slot_admission_never_produces_a_file_it_cannot_reopen() {
+        let example = |letter: &str, count: usize| {
+            let mut source: Value = serde_json::from_str(ORIENTED_SLOT).unwrap();
+            source["features"][0]["name"] = json!(letter.repeat(count));
+            source.to_string()
+        };
+        let quote = char::from(34).to_string();
+        for (letter, passing, over, escaped) in [
+            ("a", 80_700, 82_100, false),
+            (quote.as_str(), 22_500, 22_600, true),
+        ] {
+            let input = example(letter, over);
+            assert!(input.len() <= MAX_WEB_FILE);
+            assert!(slot_reopen_request_size(&input).unwrap() <= MAX_REQUEST);
+            let canonical = Document::from_json(&input).unwrap().to_json().unwrap();
+            if escaped {
+                assert!(canonical.len() <= MAX_WEB_FILE);
+                assert!(slot_reopen_request_size(&canonical).unwrap() > MAX_REQUEST);
+            } else {
+                assert!(canonical.len() > MAX_WEB_FILE);
+                assert!(slot_reopen_request_size(&canonical).unwrap() <= MAX_REQUEST);
+            }
+            assert_eq!(worker_open(&input).unwrap_err(), SLOT_REOPEN_LIMIT);
+            let response = worker_open(&example(letter, passing)).unwrap();
+            let saved = response["document"].as_str().unwrap();
+            assert!(saved.len() <= MAX_WEB_FILE);
+            assert!(slot_reopen_request_size(saved).unwrap() <= MAX_REQUEST);
+            assert_eq!(worker_open(saved).unwrap()["document"], saved);
+        }
     }
 
     #[test]
