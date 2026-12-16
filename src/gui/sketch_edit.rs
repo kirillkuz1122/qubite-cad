@@ -213,9 +213,20 @@ impl SavedSketchUpdate {
             if edits.iter().any(|edit| matches!(edit, SketchEditIntent::MoveAnchor(_))))
     }
 
+    fn changes_slot(&self) -> bool {
+        matches!(&self.intent, ChangeIntent::Canvas(edits) if edits.iter().any(|edit|
+            matches!(edit, SketchEditIntent::Relation(RelationEdit::AddStraightSlot { .. }
+                | RelationEdit::SetSlotDimension { .. } | RelationEdit::SetSlotCenter { .. }))))
+    }
+
+    pub(in crate::gui) fn requires_full_history(&self) -> bool {
+        self.moves_vertex() || self.changes_slot()
+    }
+
     pub(in crate::gui) fn preview_title(&self) -> &'static str {
         match self.intent {
             ChangeIntent::Canvas(_) if self.moves_vertex() => "Предпросмотр перемещения вершины",
+            ChangeIntent::Canvas(_) if self.changes_slot() => "Предпросмотр изменения паза",
             ChangeIntent::Canvas(_) => "Предпросмотр размеров",
             ChangeIntent::Relation(RelationEdit::Remove(_)) => "Предпросмотр удаления связи",
             ChangeIntent::Relation(_) => "Предпросмотр сохранения связи",
@@ -226,6 +237,7 @@ impl SavedSketchUpdate {
     pub(in crate::gui) fn apply_label(&self) -> &'static str {
         match self.intent {
             ChangeIntent::Canvas(_) if self.moves_vertex() => "Применить правку эскиза",
+            ChangeIntent::Canvas(_) if self.changes_slot() => "Применить параметры паза",
             ChangeIntent::Canvas(_) => "Применить размеры",
             ChangeIntent::Relation(RelationEdit::Remove(_)) => "Удалить связь",
             ChangeIntent::Relation(_) => "Сохранить связь",
@@ -237,23 +249,8 @@ impl SavedSketchUpdate {
         let index = location_of(part, self.feature_id)?;
         let mut candidate = part.clone();
         match &self.intent {
-            ChangeIntent::Canvas(edits) if self.moves_vertex() => {
-                history::stage_sketch_edits(&mut candidate, index, self.kind.clone(), edits)?;
-            }
             ChangeIntent::Canvas(edits) => {
-                let relations = edits
-                    .iter()
-                    .filter_map(|intent| match *intent {
-                        SketchEditIntent::Relation(edit) => Some(edit),
-                        SketchEditIntent::MoveAnchor(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                history::stage_relation_edits(
-                    &mut candidate,
-                    index,
-                    self.kind.clone(),
-                    &relations,
-                )?;
+                history::stage_sketch_edits(&mut candidate, index, self.kind.clone(), edits)?;
             }
             ChangeIntent::Relation(edit) => {
                 history::stage_relation_edit(&mut candidate, index, self.kind.clone(), *edit)?;
@@ -287,7 +284,13 @@ impl SavedSketchEdit {
     ) -> Result<Self, CadError> {
         let source = part.feature_value_preserving_expressions(feature);
         let mut controls = Vec::new();
+        let slot = sketch.straight_slot().map(|(_, slot)| slot);
+        let mut point_fields = BTreeMap::new();
         for (index, point) in sketch.points.iter().enumerate() {
+            if slot.is_some_and(|owner| owner.owns_point(point.id)) {
+                continue;
+            }
+            point_fields.insert(point.id, controls.len());
             let field = |axis| {
                 NumberField::new(
                     NumberAddress::Anchor {
@@ -301,12 +304,6 @@ impl SavedSketchEdit {
             };
             controls.push(Control::Anchor(point.id, [field(0)?, field(1)?]));
         }
-        let point_fields: BTreeMap<_, _> = sketch
-            .points
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (point.id, index))
-            .collect();
         let mut straight_lines = Vec::new();
         for (hole, contour) in std::iter::once((None, &sketch.outer)).chain(
             sketch
@@ -835,6 +832,10 @@ impl SavedSketchEdit {
                                             signed_deg.abs()
                                         )
                                     }
+                                    Relation::StraightSlot { slot, .. } => format!(
+                                        "Паз №{}: ширина {} мм · между центрами {} мм",
+                                        slot.hole.0, slot.width_mm, slot.spacing_mm
+                                    ),
                                     Relation::ArcRadius { arc, mm, .. } => {
                                         format!("Дуга №{}: R {} мм", arc.0, mm)
                                     }
@@ -852,9 +853,10 @@ impl SavedSketchEdit {
                                     }
                                 };
                                 ui.label(format!("№{} · {description}", id.0));
-                                if ui
-                                    .small_button(format!("Удалить связь №{}", id.0))
-                                    .clicked()
+                                if !matches!(relation, Relation::StraightSlot { .. })
+                                    && ui
+                                        .small_button(format!("Удалить связь №{}", id.0))
+                                        .clicked()
                                 {
                                     remove = Some(id);
                                 }

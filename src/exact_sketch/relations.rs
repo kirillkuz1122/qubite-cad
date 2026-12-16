@@ -4,12 +4,12 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    ArcSide, Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, angles, arcs,
-    bad,
+    ArcSide, Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, StraightSlot,
+    angles, arcs, bad,
     constraints::{
         Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, nonlinear, span_matches, valid_span,
     },
-    valid_coord, valid_radius,
+    slots, valid_coord, valid_radius,
 };
 use crate::error::CadError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +86,10 @@ pub enum Relation {
         mm: f64,
         side: ArcSide,
     },
+    StraightSlot {
+        id: RelationId,
+        slot: StraightSlot,
+    },
 }
 
 impl Relation {
@@ -99,7 +103,8 @@ impl Relation {
             | Self::Length { id, .. }
             | Self::Angle { id, .. }
             | Self::Radius { id, .. }
-            | Self::ArcRadius { id, .. } => id,
+            | Self::ArcRadius { id, .. }
+            | Self::StraightSlot { id, .. } => id,
         }
     }
 
@@ -147,6 +152,7 @@ impl Relation {
             },
             Self::Radius { circle, mm, .. } => Constraint::Radius { circle, mm },
             Self::ArcRadius { arc, mm, side, .. } => Constraint::ArcRadius { arc, mm, side },
+            Self::StraightSlot { slot, .. } => Constraint::StraightSlot { slot },
         }
     }
 }
@@ -170,6 +176,19 @@ pub(super) fn deserialize_present<'de, D: Deserializer<'de>>(
 }
 
 impl ExactSketch {
+    /// Return the explicitly generated slot, never infer one by proximity or
+    /// a similar-looking arbitrary set of arcs. Resolve a document to verify it.
+    pub fn straight_slot(&self) -> Option<(RelationId, StraightSlot)> {
+        self.relations
+            .as_ref()?
+            .items
+            .iter()
+            .find_map(|relation| match *relation {
+                Relation::StraightSlot { id, slot } => Some((id, slot)),
+                _ => None,
+            })
+    }
+
     // Preserve unordered H/V endpoints, ordered dimension endpoints,
     // circle centres and driving arc anchors. Generic edits cannot retarget.
     pub(crate) fn preserve_bound_line_endpoints(&self, replacement: &Self) -> Result<(), CadError> {
@@ -217,6 +236,10 @@ impl ExactSketch {
                             arc.0
                         )));
                     }
+                    continue;
+                }
+                Relation::StraightSlot { .. } => {
+                    slots::owned_slot(replacement, std::iter::once(relation.equation()))?;
                     continue;
                 }
                 Relation::Radius { circle, .. } => {
@@ -293,6 +316,7 @@ impl ExactSketch {
                 return Err(bad("profile exceeds the supported curve limit"));
             }
         }
+        slots::owned_slot(self, relations.items.iter().map(|r| r.equation()))?;
         let mut ids = BTreeSet::new();
         // Verify structural independence separately from numeric satisfaction.
         // Each fixed coordinate shares a single absolute reference. Insert
@@ -437,6 +461,22 @@ impl ExactSketch {
                         mm,
                         side,
                     });
+                }
+                Constraint::StraightSlot { slot } => {
+                    let expected = slot.positions().map_err(|error| issue(error.to_string()))?;
+                    let mut actual = [[0.0; 2]; 6];
+                    for (i, point) in slot.points.into_iter().enumerate() {
+                        let (anchor, coords) = xy(point)?;
+                        actual[i] = coords;
+                        for axis in &mut rank {
+                            axis.join([anchor, world]);
+                        }
+                    }
+                    if !slots::coordinates_match(&expected, &actual) {
+                        return Err(issue(
+                            "slot width, center spacing or placement disagrees with the saved anchors".into(),
+                        ));
+                    }
                 }
                 Constraint::Radius { circle, mm } => {
                     let Some(Curve::Circle { center, radius, .. }) = curves.get(&circle) else {

@@ -9,6 +9,7 @@ mod arcs;
 pub mod constraints;
 mod geometry;
 pub mod relations;
+mod slots;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +21,7 @@ use crate::error::CadError;
 pub use self::angles::{MAX_ANGLE_DEGREES, MIN_ANGLE_DEGREES, StraightCorner};
 pub use self::arcs::ArcSide;
 use self::geometry::{intersections, point_inside};
+pub use self::slots::{MIN_SLOT_MM, SlotDimension, StraightSlot};
 
 pub const MAX_POINTS: usize = 512;
 pub const MAX_CURVES: usize = 256;

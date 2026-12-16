@@ -67,6 +67,9 @@ pub enum Constraint {
         mm: f64,
         side: super::ArcSide,
     },
+    StraightSlot {
+        slot: super::StraightSlot,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +441,17 @@ fn solve_system(
         radii.insert(circle, *radius);
     }
     let formula_points: BTreeSet<_> = locked.iter().map(|lock| lock.point).collect();
+    if let Some(slot) = super::slots::owned_slot(sketch, constraints.iter().copied())
+        .map_err(|error| invalid(error.to_string()))?
+        && slot
+            .points
+            .iter()
+            .any(|point| formula_points.contains(point))
+    {
+        return Err(invalid(
+            "a generated slot point cannot be owned by a formula",
+        ));
+    }
     let mut nonlinear_rows = Vec::new();
     let mut arc_radii = BTreeSet::new();
     for &constraint in constraints {
@@ -507,6 +521,30 @@ fn solve_system(
                     mm,
                     side,
                 });
+            }
+            Constraint::StraightSlot { slot } => {
+                let expected = slot
+                    .positions()
+                    .map_err(|error| invalid(error.to_string()))?;
+                let mut indices = [0; 6];
+                let mut prior = [[0.0; 2]; 6];
+                for (i, point) in slot.points.into_iter().enumerate() {
+                    indices[i] = point_index(point)?;
+                    prior[i] = sketch.points[indices[i]].xy;
+                }
+                // The explicit center, width and spacing place all six
+                // owned anchors. Fix those coordinates in this chart only;
+                // never save synthetic relations or pin unrelated geometry.
+                let positions = if super::slots::coordinates_match(&expected, &prior) {
+                    prior
+                } else {
+                    expected
+                };
+                for (i, point) in slot.points.into_iter().enumerate() {
+                    for (axis, xy) in axes.iter_mut().enumerate() {
+                        xy.fixed.push((point, indices[i], positions[i][axis]));
+                    }
+                }
             }
             Constraint::Radius { circle, mm } => {
                 if !valid_radius(mm) || !matches!(curves.get(&circle), Some(Curve::Circle { .. })) {

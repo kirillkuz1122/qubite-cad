@@ -272,6 +272,11 @@ impl QcApp {
                     CadError::InvalidParameter("Сначала создайте замкнутый контур в эскизе.".into())
                 })?;
                 if operation == StudioOperation::Revolve {
+                    if session.has_slot() {
+                        return Err(CadError::InvalidParameter(
+                            "Паз поддерживается в выдавливании. Для этого эскиза выберите «Выдавить».".into(),
+                        ));
+                    }
                     session
                         .check_dimension_input()
                         .map_err(CadError::InvalidParameter)?;
@@ -450,10 +455,10 @@ impl QcApp {
         }
         let (part, index) = self.preview_candidate(draft)?;
         if part.rollback.is_some()
-            && draft
+            && let Some(update) = draft
                 .saved_sketch
                 .as_ref()
-                .is_some_and(SavedSketchUpdate::moves_vertex)
+                .filter(|update| update.requires_full_history())
         {
             // Keep the user's display marker but do not let it hide a
             // downstream feature that the moved outline would break.
@@ -465,8 +470,13 @@ impl QcApp {
                     Some(FeatureStatus::Error { message }) => message.clone(),
                     _ => format!("Сбой на шаге {}.", failed + 1),
                 };
+                let operation = if update.moves_vertex() {
+                    "Перемещение"
+                } else {
+                    "Правка паза"
+                };
                 return Err(CadError::InvalidParameter(format!(
-                    "Перемещение нарушает полную историю: {reason}"
+                    "{operation} нарушает полную историю: {reason}"
                 )));
             }
         }

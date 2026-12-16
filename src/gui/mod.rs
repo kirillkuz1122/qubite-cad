@@ -248,6 +248,7 @@ impl PaletteCommand {
                 SketchTool::Rect => "rect rectangle прямоугольник",
                 SketchTool::Circle => "circle окружность",
                 SketchTool::Arc => "arc дуга",
+                SketchTool::Slot => "slot capsule center паз проушина",
             }
             .to_string(),
             Self::Measure => "measure inspect ruler габариты объём измерение".to_string(),
@@ -297,6 +298,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand::SketchTool(SketchTool::Rect),
     PaletteCommand::SketchTool(SketchTool::Circle),
     PaletteCommand::SketchTool(SketchTool::Arc),
+    PaletteCommand::SketchTool(SketchTool::Slot),
     PaletteCommand::Undo,
     PaletteCommand::Redo,
     PaletteCommand::Fit,

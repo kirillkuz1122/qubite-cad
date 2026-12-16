@@ -62,7 +62,10 @@ impl SketchSession {
     }
 
     pub(super) fn precision_ui(&mut self, ui: &mut egui::Ui, colors: workbench::StudioColors) {
-        if matches!(self.editor.tool, SketchTool::Select | SketchTool::Dimension) {
+        if matches!(
+            self.editor.tool,
+            SketchTool::Select | SketchTool::Dimension | SketchTool::Slot
+        ) {
             return;
         }
         let title = "Точный ввод  P";
