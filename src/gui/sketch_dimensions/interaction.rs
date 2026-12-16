@@ -399,7 +399,7 @@ impl SketchSession {
             && (pressed(egui::Key::Z) || pressed(egui::Key::Y))
         {
             if self.saved_edit.is_none()
-                || self.editor.has_dimension_edits()
+                || self.editor.has_canvas_edits()
                 || !self.editor.redo.is_empty()
             {
                 self.sketch_history(pressed(egui::Key::Y) || mods.shift);

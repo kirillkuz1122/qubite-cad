@@ -155,19 +155,56 @@ pub(crate) fn stage(part: &mut Part, command: HistoryCommand) -> Result<Option<u
     Ok(focus_id)
 }
 
-/// Replay the exact user intents against a copy of the saved feature, never
-/// accepting a caller-supplied replacement topology, formula or coordinate.
-/// The result is a *candidate*: evaluate all active dependencies before
-/// committing it to the document or replacing a file.
+/// A draft edit replayed against the unchanged saved feature. A move is
+/// a transient coordinate preference, never a new serialized relation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SketchEditIntent {
+    Relation(crate::exact_sketch::relations::RelationEdit),
+    MoveAnchor(crate::exact_sketch::constraints::AnchorMove),
+}
+
+fn relation_intents(
+    edits: &[crate::exact_sketch::relations::RelationEdit],
+) -> Result<Vec<SketchEditIntent>, CadError> {
+    check_edit_count(edits.len())?;
+    Ok(edits
+        .iter()
+        .copied()
+        .map(SketchEditIntent::Relation)
+        .collect())
+}
+
+fn check_edit_count(count: usize) -> Result<(), CadError> {
+    if count > crate::exact_sketch::constraints::MAX_CONSTRAINTS {
+        return Err(CadError::InvalidParameter("too many sketch edits".into()));
+    }
+    Ok(())
+}
+
+/// Relation-only compatibility entry point.
 pub fn preview_relation_edits(
     part: &Part,
     position: usize,
     edits: &[crate::exact_sketch::relations::RelationEdit],
 ) -> Result<Part, CadError> {
+    preview_sketch_edits(part, position, &relation_intents(edits)?)
+}
+
+/// Replay the exact user intents against a copy of the saved feature, never
+/// accepting a caller-supplied replacement topology or formula. Each move
+/// uses the affine chart of the preceding edit, not a replacement point set.
+/// The result is a *candidate*: evaluate all active dependencies before
+/// committing it to the document or replacing a file.
+pub fn preview_sketch_edits(
+    part: &Part,
+    position: usize,
+    edits: &[SketchEditIntent],
+) -> Result<Part, CadError> {
     use crate::exact_sketch::Curve;
     use crate::exact_sketch::constraints::{Axis, AxisLock};
     use crate::part::Profile;
 
+    check_edit_count(edits.len())?;
     let mut candidate = part.clone();
     let feature = feature_at_mut(&mut candidate, position)?;
     let id = feature.id;
@@ -220,7 +257,30 @@ pub fn preview_relation_edits(
             }
         }
     }
-    **sketch = sketch.solve_relation_edits_with_radii(edits, &locks, &formula_radii)?;
+    let mut pending_relations = Vec::new();
+    for &edit in edits {
+        match edit {
+            SketchEditIntent::Relation(relation) => pending_relations.push(relation),
+            SketchEditIntent::MoveAnchor(target) => {
+                if !pending_relations.is_empty() {
+                    **sketch = sketch.solve_relation_edits_with_radii(
+                        &pending_relations,
+                        &locks,
+                        &formula_radii,
+                    )?;
+                    pending_relations.clear();
+                }
+                **sketch = sketch
+                    .prepare_anchor_move(target.point, &locks)
+                    .and_then(|plan| plan.apply(target.target_xy))
+                    .map_err(|error| CadError::InvalidParameter(error.to_string()))?;
+            }
+        }
+    }
+    if !pending_relations.is_empty() {
+        **sketch =
+            sketch.solve_relation_edits_with_radii(&pending_relations, &locks, &formula_radii)?;
+    }
     validate_kind(&feature.kind)?;
     if has_source {
         // Restore expressions over the new numeric fields and relation set,
@@ -245,10 +305,20 @@ pub(crate) fn stage_relation_edits(
     kind: FeatureKind,
     edits: &[crate::exact_sketch::relations::RelationEdit],
 ) -> Result<(), CadError> {
-    let candidate = preview_relation_edits(part, position, edits)?;
+    stage_sketch_edits(part, position, kind, &relation_intents(edits)?)
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn stage_sketch_edits(
+    part: &mut Part,
+    position: usize,
+    kind: FeatureKind,
+    edits: &[SketchEditIntent],
+) -> Result<(), CadError> {
+    let candidate = preview_sketch_edits(part, position, edits)?;
     if candidate.features[position].kind != kind {
         return Err(CadError::InvalidParameter(
-            "sketch changed since dimension preview; reopen it before applying".into(),
+            "sketch changed since edit preview; reopen it before applying".into(),
         ));
     }
     *part = candidate;

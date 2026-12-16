@@ -1459,3 +1459,460 @@ fn workbench_dimensions_radius_arc_does_not_offer_driving_mode_on_major_sweep() 
     assert!(!test.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
     assert_eq!(test.app.sketch().unwrap().entities, before);
 }
+
+impl WorkbenchTest {
+    fn vertex_screen(&self, world: [f64; 2]) -> Pos2 {
+        self.app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .to_screen(self.sketch_canvas(), world)
+    }
+
+    fn vertex_press(&mut self, at: [f64; 2]) {
+        let pos = self.vertex_screen(at);
+        self.pass(vec![Event::PointerMoved(pos)]);
+        self.pass(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    fn vertex_motion(&mut self, at: [f64; 2]) {
+        self.pass(vec![Event::PointerMoved(self.vertex_screen(at))]);
+        self.idle();
+    }
+
+    fn vertex_release(&mut self, at: [f64; 2]) {
+        self.pass(vec![Event::PointerButton {
+            pos: self.vertex_screen(at),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        self.idle();
+    }
+
+    fn assert_vertex_plate(&self, width: f64, height: f64) {
+        let actual = &self.app.sketch().unwrap().entities;
+        let expected = [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]];
+        assert_eq!(actual.len(), 4);
+        for (i, edge) in actual.iter().enumerate() {
+            let SketchEntity::Line { p0, p1 } = edge else {
+                panic!("expected line")
+            };
+            check_vertex_xy(*p0, expected[i]);
+            check_vertex_xy(*p1, expected[(i + 1) % 4]);
+        }
+    }
+
+    fn assert_drawn_ghost(&self, [a, b]: [[f64; 2]; 2]) {
+        let [a, b] = [a, b].map(|p| self.vertex_screen(p));
+        fn has_segment(shape: &Shape, a: Pos2, b: Pos2) -> bool {
+            match shape {
+                Shape::LineSegment { points, stroke } if stroke.width >= 2.0 => {
+                    (points[0].distance(a) < 0.8 && points[1].distance(b) < 0.8)
+                        || (points[0].distance(b) < 0.8 && points[1].distance(a) < 0.8)
+                }
+                Shape::Vec(items) => items.iter().any(|item| has_segment(item, a, b)),
+                _ => false,
+            }
+        }
+        assert!(
+            self.full
+                .shapes
+                .iter()
+                .any(|shape| has_segment(&shape.shape, a, b)),
+            "tentative outline should follow the mouse in the native paint list"
+        );
+    }
+
+    fn native_vertex_drag_roundtrip(&mut self, dir: &Path, shots: Option<&Path>) {
+        self.begin_plate();
+        self.place_dimension([18.0, 0.0], [18.0, -13.0], "40");
+        assert!(self.contains("Степеней свободы: 1"));
+        self.key(Key::V, Modifiers::NONE);
+        self.assert_vertex_plate(40.0, 22.0);
+        let cache = self.app.eval_cache_stats();
+        self.vertex_press([40.0, 22.0]);
+        self.vertex_motion([46.0, 25.0]);
+        self.assert_drawn_ghost([[0.0, 25.0], [40.0, 25.0]]);
+        self.assert_vertex_plate(40.0, 22.0);
+        self.vertex_motion([46.0, 29.0]);
+        self.assert_drawn_ghost([[0.0, 29.0], [40.0, 29.0]]);
+        assert!(self.contains("Свободна ось Y"));
+        assert_eq!(self.app.eval_cache_stats(), cache);
+        assert!(self.app.part().is_none() && self.app.operation.is_none());
+        self.shot(shots, "01-drag-one-free-axis");
+        self.vertex_release([46.0, 29.0]);
+        self.assert_vertex_plate(40.0, 29.0);
+        self.key(Key::Z, Modifiers::COMMAND);
+        self.assert_vertex_plate(40.0, 22.0);
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.assert_vertex_plate(40.0, 29.0);
+
+        self.vertex_press([40.0, 29.0]);
+        self.vertex_motion([44.0, 35.0]);
+        self.key(Key::Escape, Modifiers::NONE);
+        self.vertex_release([44.0, 35.0]);
+        self.assert_vertex_plate(40.0, 29.0);
+        assert_eq!(self.app.eval_cache_stats(), cache);
+        self.key(Key::E, Modifiers::NONE);
+        self.click_text("Применить");
+        let path = self.save_and_reopen_plate(dir);
+        let original = fs::read(&path).unwrap();
+        let feature_id = self.app.part().unwrap().features[0].id;
+        let original_volume = self.app.volume().unwrap();
+        let before_relations = exact(self.app.part().unwrap()).relations.clone().unwrap();
+
+        // Mix D → drag → D in the same *saved* sketch edit. Replaying the
+        // final D before the move would make the picked vertex fully fixed.
+        self.key(Key::D, Modifiers::NONE);
+        self.edit_by_label("40 мм");
+        self.submit_mm("42");
+        self.key(Key::V, Modifiers::NONE);
+        assert_eq!(self.app.sketch().unwrap().tool, SketchTool::Select);
+        self.vertex_press([42.0, 29.0]);
+        self.vertex_motion([47.0, 36.0]);
+        self.assert_drawn_ghost([[0.0, 36.0], [42.0, 36.0]]);
+        self.shot(shots, "02-drag-saved-outline");
+        self.vertex_release([47.0, 36.0]);
+        self.assert_vertex_plate(42.0, 36.0);
+        self.key(Key::Z, Modifiers::COMMAND);
+        self.assert_vertex_plate(42.0, 29.0);
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.assert_vertex_plate(42.0, 36.0);
+        self.key(Key::D, Modifiers::NONE);
+        self.place_dimension([42.0, 17.0], [48.0, 17.0], "38");
+        assert!(self.contains(LOCKED));
+        self.assert_vertex_plate(42.0, 38.0);
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        assert_eq!(self.app.undo_count(), 0);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        self.shot(shots, "03-checked-complete-3d-draft");
+        self.click_text("Применить правку эскиза");
+        assert_eq!(self.app.undo_count(), 1);
+        assert!((self.app.volume().unwrap() - 42.0 * 38.0 * 5.0).abs() < 1e-6);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!((self.app.volume().unwrap() - original_volume).abs() < 1e-5);
+        self.key(Key::Y, Modifiers::COMMAND);
+        self.key(Key::S, Modifiers::COMMAND);
+        let final_part = Part::from_file(&path).unwrap();
+        let result = exact(&final_part);
+        let before =
+            exact(&Part::from_json(std::str::from_utf8(&original).unwrap()).unwrap()).clone();
+        assert_eq!(result.outer, before.outer);
+        assert_eq!(
+            result.points.iter().map(|p| p.id).collect::<Vec<_>>(),
+            before.points.iter().map(|p| p.id).collect::<Vec<_>>()
+        );
+        let after = result.relations.as_ref().unwrap();
+        assert_eq!(after.items.len(), before_relations.items.len() + 1);
+        assert_eq!(
+            after.items[..before_relations.items.len()]
+                .iter()
+                .map(|r| r.id())
+                .collect::<Vec<_>>(),
+            before_relations
+                .items
+                .iter()
+                .map(|r| r.id())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(final_part.features[0].id, feature_id);
+        assert_eq!(result.constraint_state(&[]).unwrap().degrees_of_freedom, 0);
+        self.app.load_part(&path).unwrap();
+        self.idle();
+        self.click_text("01 Выдавить");
+        self.click_text("Редактировать эскиз");
+        self.vertex_press([42.0, 38.0]);
+        self.vertex_motion([47.0, 43.0]);
+        self.vertex_release([47.0, 43.0]);
+        self.assert_vertex_plate(42.0, 38.0);
+        assert_eq!(self.app.undo_count(), 0);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("закреплена"))
+        );
+        self.shot(shots, "04-reopened-fixed-vertex");
+    }
+
+    fn floating_vertex_drag(&mut self, shots: Option<&Path>) {
+        self.click_text("Создать эскиз");
+        self.key(Key::R, Modifiers::NONE);
+        self.click_sketch([-17.0, -9.0]);
+        self.click_sketch([17.0, 9.0]);
+        self.key(Key::D, Modifiers::NONE);
+        self.place_dimension([0.0, -9.0], [0.0, -20.0], "34");
+        self.place_dimension([17.0, 0.0], [32.0, 0.0], "18");
+        assert!(self.contains("Степеней свободы: 2"));
+        self.key(Key::V, Modifiers::NONE);
+        let before = self.app.sketch().unwrap().entities.clone();
+        self.vertex_press([17.0, 9.0]);
+        self.vertex_motion([24.0, 13.0]);
+        self.assert_drawn_ghost([[-10.0, 13.0], [24.0, 13.0]]);
+        self.shot(shots, "05-moving-floating-outline");
+        self.vertex_release([24.0, 13.0]);
+        for (old, new) in before.iter().zip(&self.app.sketch().unwrap().entities) {
+            let (SketchEntity::Line { p0, p1 }, SketchEntity::Line { p0: a, p1: b }) = (old, new)
+            else {
+                panic!("expected four straight lines");
+            };
+            check_vertex_xy(*a, [p0[0] + 7.0, p0[1] + 4.0]);
+            check_vertex_xy(*b, [p1[0] + 7.0, p1[1] + 4.0]);
+        }
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 2"));
+        assert!(!self.contains(LOCKED));
+        assert!(self.contains("18 мм") && self.contains("34 мм"));
+    }
+}
+
+fn check_vertex_xy([x, y]: [f64; 2], [a, b]: [f64; 2]) {
+    // Native pixels convert through f32 view scale. Ranks/relations are
+    // checked separately against the exact saved profile.
+    assert!(
+        (x - a).abs() < 0.0001 && (y - b).abs() < 0.0001,
+        "[{x}, {y}] != [{a}, {b}]"
+    );
+}
+
+#[test]
+fn workbench_vertex_drag_keeps_the_free_axis_and_replays_mixed_saved_edits() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1366, 840, None).native_vertex_drag_roundtrip(&dir.0, None);
+}
+
+#[test]
+fn workbench_vertex_drag_moves_floating_linear_groups_not_their_dimensions() {
+    WorkbenchTest::new(1366, 840, None).floating_vertex_drag(None);
+}
+
+#[test]
+#[ignore = "explicit WGPU vertex drag proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_vertex_drag_wgpu_proof() {
+    let dir = PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").expect("output path"));
+    fs::create_dir_all(&dir).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new()))
+        .native_vertex_drag_roundtrip(&dir, Some(&dir));
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).floating_vertex_drag(Some(&dir));
+}
+
+fn vertex_touch(id: u64, phase: egui::TouchPhase, pos: Pos2) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    }
+}
+
+fn vertex_button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn workbench_vertex_drag_leaves_taps_drawing_right_pan_and_pinch_distinct() {
+    let mut test = WorkbenchTest::new(1366, 840, None);
+    test.begin_plate();
+    test.place_dimension([18.0, 0.0], [18.0, -13.0], "40");
+    test.key(Key::V, Modifiers::NONE);
+    let base = test.app.sketch().unwrap().entities.clone();
+    test.click_sketch([20.0, 22.0]);
+    assert!(test.app.sketch().unwrap().selected.is_some());
+    test.assert_vertex_plate(40.0, 22.0);
+
+    test.key(Key::L, Modifiers::NONE);
+    test.vertex_press([40.0, 22.0]);
+    test.vertex_motion([47.0, 29.0]);
+    test.vertex_release([47.0, 29.0]);
+    assert_eq!(test.app.sketch().unwrap().entities, base);
+    assert!(test.app.sketch().unwrap().pending.is_empty());
+    test.key(Key::V, Modifiers::NONE);
+
+    let p = test.vertex_screen([40.0, 22.0]);
+    let q = p + egui::vec2(18.0, 13.0);
+    test.pass(vec![
+        Event::PointerMoved(p),
+        vertex_button(p, PointerButton::Secondary, true),
+    ]);
+    test.pass(vec![Event::PointerMoved(q)]);
+    test.pass(vec![vertex_button(q, PointerButton::Secondary, false)]);
+    test.idle();
+    assert!(test.vertex_screen([40.0, 22.0]).distance(p) > 10.0);
+    test.assert_vertex_plate(40.0, 22.0);
+
+    let p = test.vertex_screen([40.0, 22.0]);
+    let q = test.vertex_screen([46.0, 27.0]);
+    let r = p + egui::vec2(-45.0, 18.0);
+    test.pass(vec![
+        Event::PointerMoved(p),
+        vertex_button(p, PointerButton::Primary, true),
+        vertex_touch(1, egui::TouchPhase::Start, p),
+    ]);
+    test.pass(vec![
+        Event::PointerMoved(q),
+        vertex_touch(1, egui::TouchPhase::Move, q),
+    ]);
+    test.assert_drawn_ghost([[0.0, 27.0], [40.0, 27.0]]);
+    test.pass(vec![vertex_touch(2, egui::TouchPhase::Start, r)]);
+    test.pass(vec![
+        vertex_touch(1, egui::TouchPhase::End, q),
+        vertex_touch(2, egui::TouchPhase::End, r),
+        vertex_button(q, PointerButton::Primary, false),
+        Event::PointerGone,
+    ]);
+    test.idle();
+    test.assert_vertex_plate(40.0, 22.0);
+
+    // End + pointer disappearance is normal for a single completed touch.
+    let p = test.vertex_screen([40.0, 22.0]);
+    let q = test.vertex_screen([46.0, 27.0]);
+    test.pass(vec![
+        Event::PointerMoved(p),
+        vertex_button(p, PointerButton::Primary, true),
+        vertex_touch(3, egui::TouchPhase::Start, p),
+    ]);
+    test.pass(vec![
+        Event::PointerMoved(q),
+        vertex_touch(3, egui::TouchPhase::Move, q),
+    ]);
+    test.pass(vec![
+        vertex_touch(3, egui::TouchPhase::End, q),
+        vertex_button(q, PointerButton::Primary, false),
+        Event::PointerGone,
+    ]);
+    test.idle();
+    test.assert_vertex_plate(40.0, 27.0);
+}
+
+#[test]
+fn workbench_vertex_drag_refuses_hidden_dependent_failure_and_arc_or_hole_profiles() {
+    let dir = GuardFixture::new();
+    let path = dir.path("hidden-dependent-vertex.json");
+    let mut test = WorkbenchTest::new(1366, 840, None);
+    test.begin_plate();
+    test.place_dimension([18.0, 0.0], [18.0, -13.0], "40");
+    test.key(Key::V, Modifiers::NONE);
+    test.key(Key::E, Modifiers::NONE);
+    test.click_text("Применить");
+    let mut model = test.app.part().unwrap().clone();
+    let at = model.features.len();
+    history::stage(
+        &mut model,
+        HistoryCommand::Add {
+            at,
+            kind: FeatureKind::Box {
+                size: [1.0; 3],
+                at: [20.0, 21.0, 2.0],
+                mode: Mode::Intersect,
+            },
+        },
+    )
+    .unwrap();
+    assert!(model.evaluate().unwrap().volume() > 0.0);
+    model.rollback = Some(1);
+    fs::write(&path, model.to_json().unwrap()).unwrap();
+    let saved = fs::read(&path).unwrap();
+    test.app.set_recent_path(dir.path("recent.json"));
+    test.app.load_part(&path).unwrap();
+    test.idle();
+    test.click_text("01 Выдавить");
+    test.click_text("Редактировать эскиз");
+    test.vertex_press([40.0, 22.0]);
+    test.vertex_motion([44.0, 15.0]);
+    test.vertex_release([44.0, 15.0]);
+    test.assert_vertex_plate(40.0, 15.0);
+    test.click_text("Предпросмотр правки");
+    assert!(!is_preview(&test));
+    assert_eq!(test.app.undo_count(), 0);
+    assert!(!test.app.has_unsaved_changes());
+    assert_eq!(
+        test.app.part().unwrap().to_json().unwrap(),
+        model.to_json().unwrap()
+    );
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert!(
+        test.full
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, Shape::Text(text)
+            if text.galley.text().contains("нарушает полную историю"))),
+        "native inspector must report the hidden-suffix failure: {:?}",
+        test.app.status()
+    );
+
+    let mut bore = WorkbenchTest::new(1366, 840, None);
+    bore.begin_plate();
+    bore.key(Key::Escape, Modifiers::NONE);
+    bore.key(Key::C, Modifiers::NONE);
+    bore.click_sketch([20.0, 10.0]);
+    bore.click_sketch([23.0, 10.0]);
+    bore.key(Key::V, Modifiers::NONE);
+    let before = bore.app.sketch().unwrap().entities.clone();
+    bore.vertex_press([37.0, 22.0]);
+    bore.vertex_motion([43.0, 27.0]);
+    bore.vertex_release([43.0, 27.0]);
+    assert_eq!(bore.app.sketch().unwrap().entities, before);
+    assert!(
+        bore.app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("без отверстий и нелинейных размеров"))
+    );
+}
+
+#[test]
+fn workbench_vertex_drag_on_raw_outline_moves_shared_vertex_without_inferring_equations() {
+    let mut test = WorkbenchTest::new(1366, 840, None);
+    test.click_text("Создать эскиз");
+    test.key(Key::R, Modifiers::NONE);
+    test.click_sketch([-17.0, -9.0]);
+    test.click_sketch([17.0, 9.0]);
+    test.key(Key::V, Modifiers::NONE);
+    let original = test.app.sketch().unwrap().entities.clone();
+    // Releasing near a point does not authorize a drag begun in blank space.
+    test.vertex_press([0.0, 0.0]);
+    test.vertex_motion([17.0, 9.0]);
+    test.vertex_release([17.0, 9.0]);
+    assert_eq!(test.app.sketch().unwrap().entities, original);
+    test.vertex_press([17.0, 9.0]);
+    test.vertex_motion([22.0, 13.0]);
+    test.vertex_release([22.0, 13.0]);
+    let actual = &test.app.sketch().unwrap().entities;
+    assert_eq!(actual[0], original[0]);
+    assert_eq!(actual[3], original[3]);
+    let SketchEntity::Line { p0, p1: tip_a } = actual[1] else {
+        panic!("expected line")
+    };
+    let SketchEntity::Line { p0: tip_b, p1 } = actual[2] else {
+        panic!("expected line")
+    };
+    check_vertex_xy(p0, [17.0, -9.0]);
+    check_vertex_xy(p1, [-17.0, 9.0]);
+    check_vertex_xy(tip_a, [22.0, 13.0]);
+    assert_eq!(tip_a, tip_b);
+    test.key(Key::E, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    assert!(exact(test.app.part().unwrap()).relations.is_none());
+}
