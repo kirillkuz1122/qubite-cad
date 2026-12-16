@@ -258,6 +258,17 @@ impl DimensionDraft {
             .map_or(&[], |set| set.items.as_slice())
     }
 
+    fn reference_labels(&self) -> impl Iterator<Item = Driver> + '_ {
+        self.sketch.reference_lengths().iter().map(|r| {
+            let target = Target::Length(r.line);
+            Driver {
+                target,
+                id: r.id,
+                value: self.measure(target),
+            }
+        })
+    }
+
     fn drivers(&self) -> impl Iterator<Item = Driver> + '_ {
         self.relations()
             .iter()
@@ -559,6 +570,7 @@ enum Reference {
     Curve(CurveId),
     Projection(CurveId), // explicit X/Y; do not infer a corner
     Length(CurveId),
+    MeasuredLength(CurveId),
     Angle(StraightCorner),
     Pair(PointId, PointId, Option<Axis>),
 }
@@ -572,6 +584,7 @@ enum Phase {
     EqualSecond(CurveId),
     TangentSecond(CurveId),
     AngleSecond(CurveId),
+    ReadReference(RelationId),
     Place(Reference),
     Input(EditField),
 }
@@ -789,13 +802,21 @@ impl SketchSession {
         {
             return Err("Завершите другую правку или отмените её перед вводом размеров.".into());
         }
-        let previous = self.editor.dimensions.as_deref();
-        if previous.is_some_and(|model| model.ids.len() == self.editor.entities.len()) {
-            self.dimensions.preview = None;
+        let prior = self.editor.dimensions.as_deref();
+        let previous = prior.filter(|model| model.ids.len() == self.editor.entities.len());
+        if previous.is_some_and(|p| {
+            !p.sketch
+                .relations
+                .as_ref()
+                .is_some_and(|set| set.reference_only_history)
+        }) {
             self.dimensions.can_infer = false;
+            self.dimensions.preview = None;
             return Ok(());
         }
-        let mut sketch = if let Some(saved) = &self.saved_edit {
+        let mut sketch = if let Some(previous) = previous {
+            previous.sketch.clone()
+        } else if let Some(saved) = &self.saved_edit {
             saved.base.clone()
         } else {
             let Profile::SketchV1 { sketch } =
@@ -807,6 +828,10 @@ impl SketchSession {
         };
         let mut edits = sketch.suggest_axis_relations(true);
         self.dimensions.can_infer = !edits.is_empty();
+        if previous.is_some() && (edits.is_empty() || self.dimensions.manual_only) {
+            self.dimensions.preview = None;
+            return Ok(());
+        }
         if self.dimensions.manual_only {
             edits.clear();
         } else if !edits.is_empty() {
@@ -818,11 +843,13 @@ impl SketchSession {
                 )
                 .map_err(|err| err.to_string())?;
         }
-        let offsets = previous
-            .map(|draft| draft.offsets.clone())
-            .unwrap_or_default();
-        let edits = edits.into_iter().map(SketchEditIntent::Relation).collect();
-        let draft = DimensionDraft::new(sketch, edits, self.saved_edit.as_ref(), offsets)?;
+        let offsets = prior.map(|draft| draft.offsets.clone()).unwrap_or_default();
+        // On a saved sketch, replay the already staged passive edits
+        // first. These new rows still belong only to the preview until
+        // a driving edit chooses to use them.
+        let mut ordered = previous.map_or_else(Vec::new, |draft| draft.edits.clone());
+        ordered.extend(edits.into_iter().map(SketchEditIntent::Relation));
+        let draft = DimensionDraft::new(sketch, ordered, self.saved_edit.as_ref(), offsets)?;
         self.dimensions.preview = Some(Shared::new(draft));
         Ok(())
     }
@@ -987,12 +1014,53 @@ impl SketchSession {
         Ok(())
     }
 
+    fn reference_base(&self) -> Result<Shared<DimensionDraft>, String> {
+        let Some(prior) = self
+            .editor
+            .dimensions
+            .as_ref()
+            .filter(|model| model.ids.len() != self.editor.entities.len())
+        else {
+            return self.vertex_drag_base();
+        };
+        if self.saved_edit.is_some() {
+            return Err("Геометрия изменена вне сохранённого эскиза.".into());
+        }
+        // Do not borrow D's speculative preview. Valid holes drawn after
+        // earlier dimensions can extend the committed contour's entity
+        // list; normal exact-profile attachment verifies all prior IDs.
+        let Profile::SketchV1 { sketch } = self.editor.build_exact_profile_on(self.plane)?.profile
+        else {
+            unreachable!("exact profile is always SketchV1");
+        };
+        Ok(Shared::new(DimensionDraft::new(
+            *sketch,
+            prior.edits.clone(),
+            None,
+            prior.offsets.clone(),
+        )?))
+    }
+
     fn solve_dimension(
         &mut self,
         edit: RelationEdit,
         placement: Option<(Target, Placement)>,
     ) -> Result<(), String> {
-        let current = self.model().ok_or("Нет контура для задания размера.")?;
+        let current = if matches!(
+            edit,
+            RelationEdit::AddReferenceLength(_) | RelationEdit::RemoveReferenceLength(_)
+        ) {
+            // Never commit the tentative H/V/origin rows pictured by D.
+            // A measurement uses the actual, already committed sketch.
+            self.reference_base()?
+        } else {
+            self.dimensions
+                .preview
+                .as_ref()
+                .or(self.editor.dimensions.as_ref())
+                .map(Shared::clone)
+                .ok_or("Нет контура для задания размера.")?
+        };
         if current.ids.len() != self.editor.entities.len() {
             return Err("Контур изменился. Включите D заново.".into());
         }
@@ -1014,18 +1082,23 @@ impl SketchSession {
             self.saved_edit.as_ref(),
             current.offsets.clone(),
         )?;
-        if let Some((target, offset)) = placement
-            && let Some(driver) = next.find_driver(target)
-        {
-            next.offsets.insert(
-                driver.id,
-                current.store_label_offset(target, offset, self.px_per_mm),
-            );
+        if let Some((target, offset)) = placement {
+            let label = if let RelationEdit::AddReferenceLength(_) = edit {
+                next.reference_labels().find(|label| label.target == target)
+            } else {
+                next.find_driver(target)
+            };
+            if let Some(label) = label {
+                next.offsets.insert(
+                    label.id,
+                    current.store_label_offset(target, offset, self.px_per_mm),
+                );
+            }
         }
-        if let RelationEdit::Remove(id) = edit {
+        if let RelationEdit::Remove(id) | RelationEdit::RemoveReferenceLength(id) = edit {
             next.offsets.remove(&id);
         }
-        let entities = next.project(current, &self.editor.entities);
+        let entities = next.project(&current, &self.editor.entities);
         if next.sketch.straight_slot().is_some() {
             next.check_slot_projection(&entities)?;
         } else if self.saved_edit.is_none() {

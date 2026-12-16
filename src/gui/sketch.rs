@@ -2167,7 +2167,7 @@ fn draw_sketch_overlay(
     let hints = if session.editor.tool == SketchTool::Slot {
         "ЛКМ выбрать  ·  Enter подтвердить число  ·  Esc к выбору"
     } else if session.dimension_inspector_active() {
-        "ЛКМ выбрать  ·  двойной щелчок по размеру: изменить  ·  Esc назад"
+        "ЛКМ выбрать  ·  двойной щелчок по подписи: открыть  ·  Esc назад"
     } else if session
         .saved_edit
         .as_ref()

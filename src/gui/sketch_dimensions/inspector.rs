@@ -9,6 +9,7 @@ enum LineMode {
     Auto,
     Axes,
     Length,
+    MeasuredLength,
     Angle,
 }
 
@@ -22,6 +23,10 @@ impl SketchSession {
                 "D продолжить · Enter проверить в 3D".into()
             }
             Phase::Pick => "Отрезок, дуга, окружность или две точки".into(),
+            Phase::ReadReference(_) => "Справочная длина · не управляет эскизом".into(),
+            Phase::Place(Reference::MeasuredLength(_)) => {
+                "Справочная длина · щёлкните, где поставить выноску".into()
+            }
             Phase::FirstPoint(_) => "Укажите вторую точку".into(),
             Phase::EqualSecond(_) => "Укажите второй отрезок равной длины · Esc отменить".into(),
             Phase::TangentSecond(_) => "Укажите дугу для касания · Esc отменить".into(),
@@ -101,6 +106,7 @@ impl SketchSession {
             Phase::Place(Reference::Curve(line)) => (line, LineMode::Auto),
             Phase::Place(Reference::Projection(line)) => (line, LineMode::Axes),
             Phase::Place(Reference::Length(line)) => (line, LineMode::Length),
+            Phase::Place(Reference::MeasuredLength(line)) => (line, LineMode::MeasuredLength),
             Phase::AngleSecond(line) => (line, LineMode::Angle),
             _ => return None,
         };
@@ -123,15 +129,19 @@ impl SketchSession {
                 .on_hover_text("Истинная длина вдоль отрезка. Не проекция и не выравнивание.");
             let angle=ui.selectable_label(mode==LineMode::Angle,"Угол между отрезками")
                 .on_hover_text("Выберите второй прямой отрезок с общей вершиной.");
-            if axes.clicked() {
-                self.message=None;
-                self.dimensions.phase=Phase::Place(Reference::Projection(line));
-            } else if length.clicked() {
-                self.message=None;
-                self.dimensions.phase=Phase::Place(Reference::Length(line));
-            } else if angle.clicked() {
-                self.message=None;
-                self.dimensions.phase=Phase::AngleSecond(line);
+            let measured=ui.selectable_label(mode==LineMode::MeasuredLength,"Справочная длина")
+                .on_hover_text("Измерить и сохранить подпись. Не меняет форму и не добавляет ограничение.");
+            if measured.clicked() {
+                self.begin_reference_length(line);
+            } else {
+                let next = if axes.clicked() { Some(Phase::Place(Reference::Projection(line))) }
+                    else if length.clicked() { Some(Phase::Place(Reference::Length(line))) }
+                    else if angle.clicked() { Some(Phase::AngleSecond(line)) }
+                    else { None };
+                if let Some(next) = next {
+                    self.message = if mode==LineMode::MeasuredLength { self.prepare_dimensions().err() } else { None };
+                    self.dimensions.phase=next;
+                }
             }
         });
     }
@@ -142,7 +152,7 @@ impl SketchSession {
         let Some((line, mode)) = self.selected_dimension_line() else {
             return;
         };
-        if mode == LineMode::Angle {
+        if matches!(mode, LineMode::Angle | LineMode::MeasuredLength) {
             return;
         }
         let Some(model) = self.model() else { return };
@@ -327,6 +337,23 @@ impl SketchSession {
                     self.remove_dimension(id);
                 }
             });
+        } else if let Phase::ReadReference(id) = self.dimensions.phase {
+            if let Some(label) = self
+                .model()
+                .and_then(|m| m.reference_labels().find(|label| label.id == id))
+            {
+                ui.label(format!("({})", canvas::measured(label.target, label.value)));
+                ui.weak("Значение пересчитывается по отрезку; здесь его нельзя задать.");
+                if ui.button("Удалить справочный размер").clicked()
+                    && let Err(message) =
+                        self.solve_dimension(RelationEdit::RemoveReferenceLength(id), None)
+                {
+                    self.message = Some(message);
+                }
+            }
+            if ui.button("К выбору размера").clicked() {
+                self.cancel_placement();
+            }
         } else if !active {
             if ui.button("Продолжить размеры  D").clicked() {
                 self.choose_tool(SketchTool::Dimension);
@@ -402,7 +429,7 @@ impl SketchSession {
             if !drivers.is_empty() {
                 ui.add_space(5.0);
                 workbench::eyebrow(ui, "УПРАВЛЯЮЩИЕ РАЗМЕРЫ", c);
-                ui.weak("Двойной щелчок по размеру на чертеже меняет значение.");
+                ui.weak("Двойной щелчок по управляющему размеру меняет значение.");
                 egui::ScrollArea::vertical()
                     .id_salt("qc-dimension-list")
                     .max_height(232.0)
@@ -429,6 +456,29 @@ impl SketchSession {
                                         self.default_offset(ui.max_rect(), driver.target)
                                     });
                                 self.edit_label(*driver, offset);
+                            }
+                        }
+                    });
+            }
+        }
+        if let Some(model) = self.model() {
+            let measured: Vec<_> = model.reference_labels().collect();
+            if !measured.is_empty() {
+                ui.add_space(5.0);
+                workbench::eyebrow(ui, "СПРАВОЧНЫЕ РАЗМЕРЫ", c);
+                egui::ScrollArea::vertical().id_salt("qc-reference-list").max_height(120.0)
+                    .show_rows(ui,25.0,measured.len(),|ui,rows|{
+                        for label in &measured[rows] {
+                            let chosen = matches!(self.dimensions.phase, Phase::ReadReference(id) if id == label.id);
+                            let row = ui.selectable_label(chosen, format!("№{} · ({})", label.id.0, canvas::measured(label.target, label.value)));
+                            if row.hovered() { self.dimensions.hovered = Some(label.id); }
+                            if row.clicked()
+                                && let Target::Length(line) = label.target
+                            {
+                                self.choose_tool(SketchTool::Dimension);
+                                if self.editor.tool == SketchTool::Dimension {
+                                    self.begin_reference_length(line);
+                                }
                             }
                         }
                     });

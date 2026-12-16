@@ -28,6 +28,9 @@ pub enum RelationEdit {
         line: CurveId,
         mm: f64,
     },
+    /// Add a read-only true length, without inserting an equation.
+    AddReferenceLength(CurveId),
+    RemoveReferenceLength(RelationId),
     /// Keep two straight segments equal as other dimensions change.
     AddEqualLength {
         first: CurveId,
@@ -101,6 +104,19 @@ impl RelationEdit {
     /// Apply only metadata to a draft. Historical H/V alignment can also
     /// supply transient endpoint locks before projecting this draft.
     pub(crate) fn apply(self, sketch: &mut ExactSketch) -> Result<RelationId, CadError> {
+        if let Self::RemoveReferenceLength(id) = self {
+            let list = &mut sketch
+                .relations
+                .as_mut()
+                .ok_or_else(|| bad("no length references"))?
+                .reference_lengths;
+            let index = list
+                .iter()
+                .position(|r| r.id == id)
+                .ok_or_else(|| bad(format!("length reference #{} does not exist", id.0)))?;
+            list.remove(index);
+            return Ok(id);
+        }
         if let Self::UpdateSlot {
             id,
             first_center,
@@ -193,6 +209,23 @@ impl RelationEdit {
         let next =
             id.0.checked_add(1)
                 .ok_or_else(|| bad("saved relation IDs are exhausted"))?;
+        if let Self::AddReferenceLength(line) = self {
+            sketch.reference_segment_mm(line)?;
+            let set = sketch
+                .relations
+                .get_or_insert_with(|| RelationSet::empty(true));
+            if set.reference_lengths.len() >= MAX_REFERENCE_LENGTHS
+                || set.items.len().saturating_add(set.reference_lengths.len()) >= MAX_CONSTRAINTS
+            {
+                return Err(bad("the saved reference set is at its limit"));
+            }
+            if set.reference_lengths.iter().any(|r| r.line == line) {
+                return Err(bad("the segment already has a length reference"));
+            }
+            set.next_relation_id = next;
+            set.reference_lengths.push(ReferenceLength { id, line });
+            return Ok(id);
+        }
         let relation = match self {
             Self::AddHorizontal(line) => Relation::Horizontal { id, line },
             Self::AddVertical(line) => Relation::Vertical { id, line },
@@ -317,18 +350,18 @@ impl RelationEdit {
                 )?,
             },
             Self::Remove(_)
+            | Self::AddReferenceLength(_)
+            | Self::RemoveReferenceLength(_)
             | Self::SetDimension { .. }
             | Self::SetAngle { .. }
             | Self::SetSlotDimension { .. }
             | Self::SetSlotCenter { .. }
             | Self::UpdateSlot { .. } => unreachable!(),
         };
-        let set = sketch.relations.get_or_insert_with(|| RelationSet {
-            version: VERSION,
-            next_relation_id: 1,
-            items: Vec::new(),
-        });
-        if set.items.len() >= MAX_CONSTRAINTS {
+        let set = sketch
+            .relations
+            .get_or_insert_with(|| RelationSet::empty(false));
+        if set.items.len().saturating_add(set.reference_lengths.len()) >= MAX_CONSTRAINTS {
             return Err(bad("the saved relation set is at its limit"));
         }
         if let Some(existing) = set
@@ -342,8 +375,21 @@ impl RelationEdit {
             )));
         }
         set.next_relation_id = next;
+        set.reference_only_history = false;
         set.items.push(relation);
         Ok(id)
+    }
+}
+
+impl RelationSet {
+    fn empty(reference_only_history: bool) -> Self {
+        Self {
+            version: VERSION,
+            next_relation_id: 1,
+            items: Vec::new(),
+            reference_lengths: Vec::new(),
+            reference_only_history,
+        }
     }
 }
 
@@ -389,7 +435,11 @@ impl ExactSketch {
     /// tolerance snapping, no off-origin anchors, no resurrection of removed
     /// constraints, and no orientation assumptions for oblique segments.
     pub fn suggest_axis_relations(&self, anchor_origin: bool) -> Vec<RelationEdit> {
-        if self.relations.is_some() {
+        if self
+            .relations
+            .as_ref()
+            .is_some_and(|set| !set.items.is_empty() || !set.reference_only_history)
+        {
             return Vec::new();
         }
         let coords: BTreeMap<_, _> = self.points.iter().map(|p| (p.id, p.xy)).collect();
@@ -530,7 +580,10 @@ impl ExactSketch {
                 }
                 RelationEdit::AddHorizontal(line) => draft.projection(line, Axis::Y)? != 0.0,
                 RelationEdit::AddVertical(line) => draft.projection(line, Axis::X)? != 0.0,
-                RelationEdit::AddFixed(_) | RelationEdit::Remove(_) => false,
+                RelationEdit::AddFixed(_)
+                | RelationEdit::Remove(_)
+                | RelationEdit::AddReferenceLength(_)
+                | RelationEdit::RemoveReferenceLength(_) => false,
             };
             edit.apply(&mut draft)?;
             if moves {

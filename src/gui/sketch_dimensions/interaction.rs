@@ -193,7 +193,7 @@ impl DimensionDraft {
 
     pub(super) fn positioning(&self, reference: Reference, world: [f64; 2]) -> Target {
         let (a, b) = match reference {
-            Reference::Length(id) => return Target::Length(id),
+            Reference::Length(id) | Reference::MeasuredLength(id) => return Target::Length(id),
             Reference::Angle(corner) => return Target::Angle(corner),
             Reference::Curve(id) | Reference::Projection(id) => match self.curves[&id] {
                 Curve::Line { start, end, .. } => (start, end),
@@ -216,7 +216,9 @@ impl DimensionDraft {
         match reference {
             Reference::Curve(id) | Reference::Projection(id) => Target::Span(id, axis),
             Reference::Pair(..) => Target::Points(a, b, axis),
-            Reference::Length(_) | Reference::Angle(_) => unreachable!("non-projected dimensions"),
+            Reference::Length(_) | Reference::MeasuredLength(_) | Reference::Angle(_) => {
+                unreachable!("non-projected dimensions")
+            }
         }
     }
 }
@@ -240,7 +242,7 @@ impl SketchSession {
             } else if target.is_angle() {
                 "Угол уже определён связями или недоступен в текущей конфигурации.".into()
             } else if matches!(target, Target::Length(_)) {
-                "Длина уже определена связями или недоступна в текущей конфигурации.".into()
+                "Длина уже определена связями или недоступна. Для измерения выберите «Справочная длина».".into()
             } else {
                 "Этот размер уже следует из связей. Измените существующий размер или снимите фиксацию.".into()
             };
@@ -257,6 +259,36 @@ impl SketchSession {
             focus: true,
         });
         self.message = None;
+    }
+
+    pub(super) fn begin_reference_length(&mut self, line: CurveId) {
+        let actual = match self.reference_base() {
+            Ok(model) => model,
+            Err(error) => {
+                self.message = Some(error);
+                return;
+            }
+        };
+        self.dimensions.phase = actual
+            .sketch
+            .reference_lengths()
+            .iter()
+            .find(|r| r.line == line)
+            .map_or(Phase::Place(Reference::MeasuredLength(line)), |r| {
+                Phase::ReadReference(r.id)
+            });
+        self.dimensions.preview = Some(actual);
+        self.dimensions.can_infer = false;
+        self.message = None;
+    }
+
+    fn place_reference_length(&mut self, line: CurveId, placement: Placement) {
+        if let Err(error) = self.solve_dimension(
+            RelationEdit::AddReferenceLength(line),
+            Some((Target::Length(line), placement)),
+        ) {
+            self.message = Some(error);
+        }
     }
 
     pub(super) fn edit_label(&mut self, driver: Driver, placement: Placement) {
@@ -292,11 +324,20 @@ impl SketchSession {
             return true;
         }
         if self.editor.pending.is_empty()
-            && matches!(self.dimensions.phase, Phase::Pick)
-            && let Some((driver, offset)) = self.label_at(rect, pos)
+            && matches!(self.dimensions.phase, Phase::Pick | Phase::ReadReference(_))
+            && let Some((driver, offset, reference)) = self.label_at(rect, pos)
         {
             if double || active {
-                self.edit_label(driver, offset);
+                if reference {
+                    self.choose_tool(SketchTool::Dimension);
+                    if self.editor.tool == SketchTool::Dimension
+                        && let Target::Length(line) = driver.target
+                    {
+                        self.begin_reference_length(line);
+                    }
+                } else {
+                    self.edit_label(driver, offset);
+                }
             }
             return true;
         }
@@ -328,7 +369,7 @@ impl SketchSession {
                     self.message = Some("Укажите точку или центр окружности.".into());
                 }
             }
-            Phase::Pick => {
+            Phase::Pick | Phase::ReadReference(_) => {
                 if let Some(point) = point {
                     self.dimensions.phase = Phase::FirstPoint(point);
                     self.message = None;
@@ -406,6 +447,10 @@ impl SketchSession {
                     }
                     Err(hint) => self.message = Some(hint.into()),
                 }
+            }
+            Phase::Place(Reference::MeasuredLength(line)) => {
+                let placement = self.label_offset(rect, Target::Length(line), Some(pos));
+                self.place_reference_length(line, placement);
             }
             Phase::Place(reference) => {
                 if let Reference::Curve(first) | Reference::Projection(first) = reference
@@ -486,8 +531,16 @@ impl SketchSession {
     }
 
     pub(super) fn cancel_placement(&mut self) {
-        self.message = None;
+        let was_reference = matches!(
+            self.dimensions.phase,
+            Phase::Place(Reference::MeasuredLength(_)) | Phase::ReadReference(_)
+        );
         self.dimensions.phase = Phase::Pick;
+        self.message = if was_reference {
+            self.prepare_dimensions().err()
+        } else {
+            None
+        };
     }
 
     pub(in crate::gui::sketch) fn dimension_keys(
@@ -561,7 +614,17 @@ impl SketchSession {
                     self.to_world(rect, hover.unwrap_or(rect.center())),
                 );
                 let offset = self.label_offset(rect, target, None);
-                self.enter_input(target, offset);
+                if let Reference::MeasuredLength(line) = reference {
+                    if typing {
+                        self.message = Some(
+                            "Справочная длина вычисляется по точкам, число не вводится.".into(),
+                        );
+                    } else {
+                        self.place_reference_length(line, offset);
+                    }
+                } else {
+                    self.enter_input(target, offset);
+                }
                 return true;
             }
         }

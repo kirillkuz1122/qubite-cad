@@ -7,7 +7,7 @@ use angular::{AngleArc, MIN_ARC_RADIUS};
 use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use workbench::StudioColors;
 
-fn measured(target: Target, value: f64) -> String {
+pub(super) fn measured(target: Target, value: f64) -> String {
     let formatted = format!("{value:.3}");
     let number = formatted.trim_end_matches('0').trim_end_matches('.');
     let prefix = match target {
@@ -346,8 +346,10 @@ impl SketchSession {
         target: Target,
         value: f64,
         placement: Placement,
+        reference: bool,
     ) -> Callout {
         let text = measured(target, value);
+        let text = if reference { format!("({text})") } else { text };
         let size = vec2(16.0 + text.chars().count() as f32 * 8.0, 23.0);
         if let Target::Angle(corner) = target {
             let Placement::Arc(radius) = placement else {
@@ -430,21 +432,26 @@ impl SketchSession {
         }
     }
 
-    fn arranged_labels(&self, rect: Rect) -> Vec<(Driver, Placement, Callout)> {
-        let mut arranged: Vec<(Driver, Placement, Callout)> = Vec::new();
+    fn arranged_labels(&self, rect: Rect) -> Vec<(Driver, Placement, Callout, bool)> {
+        let mut arranged: Vec<(Driver, Placement, Callout, bool)> = Vec::new();
         if let Some(model) = self.visible_model() {
-            for driver in model.drivers() {
+            for (driver, reference) in model
+                .drivers()
+                .map(|d| (d, false))
+                .chain(model.reference_labels().map(|d| (d, true)))
+            {
                 let mut offset = model
                     .placed_label_offset(driver, self.px_per_mm)
                     .unwrap_or_else(|| self.default_offset(rect, driver.target));
-                let mut label = self.layout_dimension(rect, driver.target, driver.value, offset);
+                let mut label =
+                    self.layout_dimension(rect, driver.target, driver.value, offset, reference);
                 // Prefer the outside of the profile; on reopen or a small screen
                 // separate colliding labels instead of drawing values on top.
                 let original = offset;
                 for step in 1..=10 {
                     if !arranged
                         .iter()
-                        .any(|(_, _, other)| other.label.expand(2.0).intersects(label.label))
+                        .any(|(_, _, other, _)| other.label.expand(2.0).intersects(label.label))
                     {
                         break;
                     }
@@ -469,30 +476,30 @@ impl SketchSession {
                                 },
                         ),
                     };
-                    label = self.layout_dimension(rect, driver.target, driver.value, offset);
+                    label =
+                        self.layout_dimension(rect, driver.target, driver.value, offset, reference);
                 }
-                arranged.push((driver, offset, label));
+                arranged.push((driver, offset, label, reference));
             }
         }
         arranged
     }
 
-    pub(super) fn label_at(&self, rect: Rect, at: Pos2) -> Option<(Driver, Placement)> {
-        self.arranged_labels(rect)
-            .into_iter()
-            .rev()
-            .find_map(|(driver, offset, callout)| {
+    pub(super) fn label_at(&self, rect: Rect, at: Pos2) -> Option<(Driver, Placement, bool)> {
+        self.arranged_labels(rect).into_iter().rev().find_map(
+            |(driver, offset, callout, reference)| {
                 callout
                     .label
                     .expand(3.0)
                     .contains(at)
-                    .then_some((driver, offset))
-            })
+                    .then_some((driver, offset, reference))
+            },
+        )
     }
 
     pub(super) fn field_position(&self, rect: Rect, field: &EditField) -> Pos2 {
         let mm = self.model().unwrap().measure(field.target);
-        let label = self.layout_dimension(rect, field.target, mm, field.placement);
+        let label = self.layout_dimension(rect, field.target, mm, field.placement, false);
         fit_label(rect, label.label.center(), vec2(152.0, 34.0))
     }
 
@@ -663,7 +670,10 @@ impl SketchSession {
                 | Phase::TangentSecond(id)
                 | Phase::AngleSecond(id)
                 | Phase::Place(
-                    Reference::Curve(id) | Reference::Projection(id) | Reference::Length(id),
+                    Reference::Curve(id)
+                    | Reference::Projection(id)
+                    | Reference::Length(id)
+                    | Reference::MeasuredLength(id),
                 ) => curve_marker(id),
                 Phase::Place(Reference::Angle(corner)) => {
                     for line in corner.lines() {
@@ -740,7 +750,7 @@ impl SketchSession {
                 || (matches!(self.dimensions.phase, Phase::Pick)
                     && hover.is_some_and(|p| callout.label.expand(3.0).contains(p)))
         };
-        for (driver, _, callout) in &labels {
+        for (driver, _, callout, _) in &labels {
             if visible(driver) {
                 callout.draw_lines(painter, c, hot(driver, callout));
             }
@@ -751,10 +761,11 @@ impl SketchSession {
                 field.target,
                 model.measure(field.target),
                 field.placement,
+                false,
             )
             .draw_lines(painter, c, true);
         }
-        for (driver, _, callout) in &labels {
+        for (driver, _, callout, _) in &labels {
             if !visible(driver) {
                 continue;
             }
@@ -788,6 +799,7 @@ impl SketchSession {
                 target,
                 model.measure(target),
                 self.label_offset(rect, target, Some(pos)),
+                matches!(reference, Reference::MeasuredLength(_)),
             );
             callout.draw_lines(painter, c, true);
             callout.draw_text(painter, c, true);

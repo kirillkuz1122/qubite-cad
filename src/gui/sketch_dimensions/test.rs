@@ -2521,3 +2521,348 @@ fn workbench_tangent_wgpu_proof() {
     fs::create_dir_all(&dir).unwrap();
     WorkbenchTest::new(1366, 840, Some(Proof::new())).tangent_workflow(&dir, Some(&dir));
 }
+
+impl WorkbenchTest {
+    fn reference_length_workflow(&mut self, root: &Path, shots: Option<&Path>) {
+        use crate::exact_sketch::{CurveId, relations::RelationId};
+        self.begin_plate();
+        self.place_dimension([18., 0.], [18., -13.], "48");
+        self.place_dimension([48., 11.], [64., 11.], "28");
+        assert!(self.contains(LOCKED));
+        let points = self.app.sketch().unwrap().entities.clone();
+
+        self.click_sketch([24., 28.]);
+        self.click_sketch([24., 40.]);
+        assert!(
+            !self.contains("(L 48 мм)"),
+            "redundant driving input never becomes a measurement"
+        );
+        assert!(!self.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
+        assert_eq!(self.app.sketch().unwrap().entities, points);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|s| s.contains("следует из связей"))
+        );
+
+        self.click_sketch([24., 28.]);
+        self.click_text("Справочная длина");
+        self.pass(vec![Event::Text("99".into())]);
+        assert!(!self.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|s| s.contains("число не вводится"))
+        );
+        self.click_sketch([24., 40.]);
+        assert!(self.contains(LOCKED) && self.contains("(L 48 мм)"));
+        assert_eq!(self.painted_edge_locks(), 4);
+        assert_eq!(self.app.sketch().unwrap().entities, points);
+        self.shot(shots, "01-reference-and-drivers");
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains(LOCKED) && !self.contains("(L 48 мм)"));
+        assert_eq!(self.app.sketch().unwrap().entities, points);
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert!(self.contains("(L 48 мм)"));
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        let path = self.save_and_reopen_plate(root);
+        let before = self.app.part().unwrap().clone();
+        let first = exact(&before);
+        assert_eq!(first.reference_lengths().len(), 1);
+        assert_eq!(first.reference_lengths()[0].id, RelationId(8));
+        assert_eq!(first.reference_lengths()[0].line, CurveId(3));
+        assert_eq!(first.reference_length_mm(RelationId(8)).unwrap(), 48.);
+        assert_eq!(first.constraint_state(&[]).unwrap().degrees_of_freedom, 0);
+        assert_eq!(first.relations.as_ref().unwrap().items.len(), 7);
+        let source_bytes = fs::read(&path).unwrap();
+
+        self.key(Key::D, Modifiers::NONE);
+        let at = self
+            .text_point("(L 48 мм)")
+            .expect("reference annotation survives the new app");
+        self.click(at);
+        self.click(at);
+        assert!(self.contains("Справочная длина · не управляет эскизом"));
+        assert!(self.contains("Удалить справочный размер"));
+        assert!(!self.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
+        self.shot(shots, "02-read-only-after-reopen");
+        self.key(Key::D, Modifiers::NONE);
+
+        self.edit_by_label("48 мм");
+        self.submit_mm("60");
+        self.assert_vertex_plate(60., 28.);
+        assert!(self.contains(LOCKED) && self.contains("(L 60 мм)"));
+        assert_eq!(self.painted_edge_locks(), 4);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains("(L 48 мм)"));
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert!(self.contains("(L 60 мм)"));
+        self.shot(shots, "03-live-reference-60");
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self), "{:?}", self.app.status());
+        assert_eq!(fs::read(&path).unwrap(), source_bytes);
+        self.click_text("Применить размеры");
+        let final_part = self.app.part().unwrap().to_value().unwrap();
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(
+            self.app.part().unwrap().to_value().unwrap(),
+            before.to_value().unwrap()
+        );
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), final_part);
+        self.key(Key::S, Modifiers::COMMAND);
+        let reopened = Part::from_file(&path).unwrap();
+        let final_sketch = exact(&reopened);
+        assert_eq!(final_sketch.reference_lengths(), first.reference_lengths());
+        assert_eq!(
+            final_sketch.reference_length_mm(RelationId(8)).unwrap(),
+            60.
+        );
+        assert_eq!(
+            final_sketch
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+        assert_eq!(final_sketch.relations.as_ref().unwrap().items.len(), 7);
+        assert!((reopened.evaluate().unwrap().volume() - 60. * 28. * 5.).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn workbench_reference_length_is_live_read_only_and_undoable() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1366, 840, None).reference_length_workflow(&dir.0, None);
+}
+
+#[test]
+fn workbench_reference_length_does_not_persist_auto_inferences() {
+    let mut test = WorkbenchTest::new(1366, 840, None);
+    test.begin_plate();
+    let original = test.app.sketch().unwrap().entities.clone();
+    test.click_sketch([18., 0.]);
+    test.click_text("Справочная длина");
+    // D pictured preliminary H/V and origin suggestions; the readout
+    // deliberately returns to the actual unconstrained document.
+    assert!(test.contains("Степеней свободы: 8"));
+    test.click_sketch([18., -13.]);
+    assert!(test.contains("Степеней свободы: 8"));
+    assert_eq!(test.painted_edge_locks(), 0);
+    assert_eq!(test.app.sketch().unwrap().entities, original);
+    test.key(Key::E, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    let saved = exact(test.app.part().unwrap());
+    assert_eq!(saved.constraint_state(&[]).unwrap().degrees_of_freedom, 8);
+    assert!(saved.relations.as_ref().unwrap().items.is_empty());
+    assert_eq!(saved.reference_lengths().len(), 1);
+}
+
+#[test]
+#[ignore = "explicit WGPU proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_reference_length_wgpu_proof() {
+    let out =
+        PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").expect("output directory"))
+            .join(format!("reference-length-{}", std::process::id()));
+    fs::create_dir_all(&out).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).reference_length_workflow(&out, Some(&out));
+}
+
+#[test]
+fn workbench_reference_only_reopen_offers_axis_hints_until_a_driver_is_accepted() {
+    use crate::exact_sketch::relations::RelationId;
+    let dir = GuardFixture::new();
+    let mut test = WorkbenchTest::new(1366, 840, None);
+    test.begin_plate(); // Bare control: proposed H/V and origin, 2 positional freedoms.
+    let rough = test.app.sketch().unwrap().entities.clone();
+    test.click_sketch([18., 22.]);
+    test.click_text("Справочная длина");
+    test.click_sketch([18., 35.]);
+    assert!(test.contains("Степеней свободы: 8"));
+    test.key(Key::E, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    let path = test.save_and_reopen_plate(&dir.0);
+    let saved_bytes = fs::read(&path).unwrap();
+    let original = test.app.part().unwrap().clone();
+    let original_sketch = exact(&original);
+    let set = original_sketch.relations.as_ref().unwrap();
+    assert!(set.items.is_empty() && set.reference_only_history);
+    assert_eq!(set.reference_lengths[0].id, RelationId(1));
+    assert_eq!(
+        original_sketch
+            .constraint_state(&[])
+            .unwrap()
+            .degrees_of_freedom,
+        8
+    );
+    assert_eq!(test.app.sketch().unwrap().entities, rough);
+
+    test.key(Key::D, Modifiers::NONE);
+    assert!(test.contains("Автосвязи H/V и начало"));
+    assert!(test.contains("Степеней свободы: 2")); // same preview as bare control
+    assert_eq!(
+        test.app.part().unwrap().to_value().unwrap(),
+        original.to_value().unwrap()
+    );
+    assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+
+    let pos = test
+        .text_point("(L 37 мм)")
+        .expect("reference survives the reopen");
+    test.click(pos);
+    assert!(test.contains("Степеней свободы: 8"));
+    assert_eq!(test.app.undo_count(), 0);
+    test.key(Key::Escape, Modifiers::NONE);
+    assert!(test.contains("Степеней свободы: 2"));
+    assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+    let pos = test
+        .text_point("(L 37 мм)")
+        .expect("reference survives Esc");
+    test.click(pos);
+    assert!(test.contains("Степеней свободы: 8"));
+    test.click_text("Удалить справочный размер");
+    assert!(test.contains("Степеней свободы: 8"));
+    assert!(!test.contains("(L 37 мм)"));
+    // Even committing deletion to history must not replay the merely
+    // pictured auto rows. Undo restores the original passive reference.
+    test.key(Key::D, Modifiers::NONE);
+    assert!(test.contains("Степеней свободы: 2"));
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить размеры");
+    let removed = exact(test.app.part().unwrap());
+    let set = removed.relations.as_ref().unwrap();
+    assert!(set.items.is_empty() && set.reference_lengths.is_empty() && set.reference_only_history);
+    assert_eq!(removed.constraint_state(&[]).unwrap().degrees_of_freedom, 8);
+    test.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(
+        test.app.part().unwrap().to_value().unwrap(),
+        original.to_value().unwrap()
+    );
+    assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+
+    test.click_text("01 Выдавить");
+    test.click_text("Редактировать эскиз");
+    test.key(Key::D, Modifiers::NONE);
+    assert!(test.contains("Степеней свободы: 2"));
+    test.click_sketch([18., 0.]);
+    let edge = test.vertex_screen([18., 0.]);
+    let at = edge.lerp(test.sketch_canvas().center_bottom(), 0.55);
+    assert!(test.sketch_canvas().contains(at));
+    test.click(at);
+    test.submit_mm("48");
+    assert!(test.contains("Степеней свободы: 1"));
+    assert!(test.contains("(L 48 мм)"));
+    test.plate_points(48., 22.);
+    assert_eq!(
+        test.app.part().unwrap().to_value().unwrap(),
+        original.to_value().unwrap()
+    );
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить размеры");
+    let driven = exact(test.app.part().unwrap());
+    let set = driven.relations.as_ref().unwrap();
+    assert_eq!(set.items.len(), 6); // four H/V, fixed origin, width.
+    assert!(!set.reference_only_history);
+    assert_eq!(
+        driven.reference_lengths(),
+        original_sketch.reference_lengths()
+    );
+    assert_eq!(driven.reference_length_mm(RelationId(1)).unwrap(), 48.);
+    assert_eq!(driven.constraint_state(&[]).unwrap().degrees_of_freedom, 1);
+    test.key(Key::S, Modifiers::COMMAND);
+    let reopened = Part::from_file(&path).unwrap();
+    assert_eq!(
+        reopened.to_value().unwrap(),
+        test.app.part().unwrap().to_value().unwrap()
+    );
+    assert!(exact(&reopened).suggest_axis_relations(true).is_empty());
+}
+
+#[test]
+fn workbench_reference_uses_committed_geometry_after_a_circle_is_appended() {
+    let mut test = WorkbenchTest::new(1366, 840, None);
+    test.begin_plate();
+    test.place_dimension([18., 0.], [8., -12.], "48");
+    test.place_dimension([48., 11.], [64., 11.], "28");
+    assert!(test.contains(LOCKED));
+    // Compare layout relative to the edge in sketch units, not to a
+    // viewport pixel that can move after a fit.
+    let width_label_offset = |w: &WorkbenchTest| {
+        let label = w.text_point("48 мм").expect("placed driving width");
+        let mid = w.vertex_screen([24., 0.]);
+        let mm_per_px = 1. / (w.vertex_screen([25., 0.]).x - mid.x);
+        (label.x - mid.x) * mm_per_px
+    };
+    let placed = width_label_offset(&test);
+    assert!(placed < -5., "{placed}");
+    // Before any readout on this plate, append a circle.
+    test.key(Key::C, Modifiers::NONE);
+    test.click_sketch([32., 9.]);
+    test.click_sketch([35., 9.]);
+    let with_hole = test.app.sketch().unwrap().entities.clone();
+    assert_eq!(with_hole.len(), 5);
+    test.key(Key::D, Modifiers::NONE);
+    assert!(test.contains("Степеней свободы: 3"));
+    assert!((width_label_offset(&test) - placed).abs() < 0.25);
+    test.click_sketch([24., 28.]);
+    test.click_text("Справочная длина");
+    test.click_sketch([24., 40.]);
+    assert!(test.contains("(L 48 мм)"));
+    assert!(test.contains("Степеней свободы: 3"));
+    assert!((width_label_offset(&test) - placed).abs() < 0.25);
+    assert_eq!(test.app.sketch().unwrap().entities, with_hole);
+
+    // An existing readout must also stay usable after more geometry is
+    // drawn, before any driving edit refreshes the committed draft.
+    test.key(Key::C, Modifiers::NONE);
+    test.click_sketch([15., 9.]);
+    test.click_sketch([20., 9.]);
+    let two_holes = test.app.sketch().unwrap().entities.clone();
+    assert_eq!(
+        two_holes.len(),
+        6,
+        "{:?} {:?}",
+        test.app.sketch().unwrap().tool,
+        test.app.status()
+    );
+    test.key(Key::D, Modifiers::NONE);
+    assert!(test.contains("Степеней свободы: 6"));
+    let readout = test.text_point("(L 48 мм)").expect("eligible readout");
+    test.click(readout);
+    assert!(test.contains("Удалить справочный размер"));
+    test.click_text("Удалить справочный размер");
+    assert!(!test.contains("(L 48 мм)"));
+    assert!(test.contains("Степеней свободы: 6"));
+    assert_eq!(test.app.sketch().unwrap().entities, two_holes);
+    test.key(Key::Z, Modifiers::COMMAND);
+    assert!(test.contains("(L 48 мм)"));
+    assert!(test.contains("Степеней свободы: 6"));
+    assert_eq!(test.app.sketch().unwrap().entities, two_holes);
+    test.key(Key::E, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    let sketch = exact(test.app.part().unwrap());
+    assert_eq!(sketch.holes.len(), 2);
+    assert_eq!(sketch.reference_lengths().len(), 1);
+    assert_eq!(
+        sketch
+            .reference_length_mm(sketch.reference_lengths()[0].id)
+            .unwrap(),
+        48.
+    );
+    assert_eq!(sketch.constraint_state(&[]).unwrap().degrees_of_freedom, 6);
+}
