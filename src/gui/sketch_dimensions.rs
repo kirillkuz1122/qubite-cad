@@ -620,6 +620,7 @@ impl SketchSession {
         } else if self.editor.protected_entity(index) {
             self.message = Some("Сначала снимите связи в инструменте «Размер» (D).".into());
         } else if self.editor.delete_entity(index) {
+            self.chain_first = None;
             self.message = None;
         }
     }
@@ -879,6 +880,7 @@ impl SketchSession {
             self.dimensions.phase = Phase::Pick;
             self.precision.open = false;
         }
+        self.chain_first = None;
         self.editor.set_tool(tool);
         self.message = None;
     }
@@ -927,12 +929,19 @@ impl SketchSession {
             return;
         }
         let active = self.editor.tool == SketchTool::Dimension;
+        // Undoing the first edge leaves its origin available for immediate
+        // redo. One more undo crosses the run's birth: even a line restored
+        // at the same index is then unrelated and must not become the tail.
+        let before_run = !redo && self.chain_first.is_some() && self.line_run().is_none();
         let changed = if redo {
             self.editor.redo()
         } else {
             self.editor.undo()
         };
         if changed {
+            if before_run {
+                self.chain_first = None;
+            }
             self.dimensions = DimensionTool::default();
             self.message = None;
             if active && self.prepare_dimensions().is_err() {

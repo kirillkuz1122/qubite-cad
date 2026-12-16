@@ -196,7 +196,7 @@ pub const ARC_SEGMENTS: usize = 12;
 const ARC_DISPLAY_SEGMENTS: usize = 72;
 
 /// Допуск сшивки концов линий в общий узел контура, мм.
-const SKETCH_JOIN_TOL: f64 = 1.0e-6;
+const SKETCH_JOIN_TOL: f64 = crate::exact_sketch::JOIN_TOL_MM;
 
 /// Допуск привязки в экранных пикселях.
 const SNAP_TOLERANCE_PX: f64 = 10.0;
@@ -356,6 +356,10 @@ impl SketchEditor {
     /// - `Arc` — три точки на дуге;
     /// - `Select` — сбрасывает незавершённый элемент (выбор делает [`Self::pick`]).
     pub fn click_at(&mut self, point: [f64; 2]) -> Result<(), String> {
+        self.click_from(point, None)
+    }
+
+    fn click_from(&mut self, point: [f64; 2], tail: Option<[f64; 2]>) -> Result<(), String> {
         if point
             .into_iter()
             .any(|v| !v.is_finite() || v.abs() > crate::exact_sketch::MAX_COORD_MM)
@@ -370,17 +374,14 @@ impl SketchEditor {
                 Ok(())
             }
             SketchTool::Line => {
-                if self.pending.is_empty() {
-                    self.pending.push(point);
-                    self.last_point = Some(point);
-                    Ok(())
-                } else {
-                    let p0 = self.pending[0];
+                if let Some(p0) = self.pending.first().copied().or(tail) {
                     self.add_line(p0, point)?;
                     self.pending.clear();
+                } else {
+                    self.pending.push(point);
                     self.last_point = Some(point);
-                    Ok(())
                 }
+                Ok(())
             }
             SketchTool::Rect => {
                 if self.pending.is_empty() {
@@ -1011,6 +1012,8 @@ pub(crate) struct SketchSession {
     slot: SlotTool,
     vertex_drag: VertexDrag,
     snapping: bool,
+    chain_lines: bool,
+    chain_first: Option<usize>,
     /// Смещение начала координат от центра холста в пикселях.
     pan: egui::Vec2,
     /// Масштаб: пикселей на миллиметр.
@@ -1020,6 +1023,98 @@ pub(crate) struct SketchSession {
     /// Последняя ошибка ввода/подсказка инструмента.
     pub(super) message: Option<String>,
     pub(super) blocked_preview: Option<String>,
+}
+
+/// The run points into geometry rather than holding a second, pending point.
+/// Thus undo/redo changes the live tail, and D/E see only committed edges.
+#[derive(Clone, Copy)]
+struct LineRun {
+    start: [f64; 2],
+    previous: [f64; 2],
+    tail: [f64; 2],
+    edges: usize,
+}
+
+impl LineRun {
+    fn closes(self, point: [f64; 2]) -> bool {
+        self.edges >= 2 && point_distance(point, self.start) <= SKETCH_JOIN_TOL
+    }
+
+    fn closed(self) -> bool {
+        self.closes(self.tail)
+    }
+}
+
+impl SketchSession {
+    fn line_run(&self) -> Option<LineRun> {
+        if self.editor.tool != SketchTool::Line
+            || !self.chain_lines
+            || !self.editor.pending.is_empty()
+        {
+            return None;
+        }
+        let first = self.chain_first?;
+        let run = self.editor.entities.get(first..)?;
+        let (SketchEntity::Line { p0, .. }, SketchEntity::Line { p0: previous, p1 }) =
+            (run.first()?, run.last()?)
+        else {
+            return None;
+        };
+        Some(LineRun {
+            start: *p0,
+            previous: *previous,
+            tail: *p1,
+            edges: run.len(),
+        })
+    }
+
+    fn open_run(&self) -> Option<LineRun> {
+        self.line_run().filter(|run| !run.closed())
+    }
+
+    fn place_point(&mut self, point: [f64; 2]) -> Result<(), String> {
+        if self.editor.tool != SketchTool::Line || !self.chain_lines {
+            return self.editor.click_at(point);
+        }
+        // Re-picking an endpoint (including the final double click) must
+        // neither create a zero edge nor leave a phantom pending point.
+        let run = self.line_run();
+        let last = self
+            .editor
+            .pending
+            .first()
+            .copied()
+            .or_else(|| run.map(|r| r.tail));
+        if last.is_some_and(|p| point_distance(p, point) <= SKETCH_JOIN_TOL) {
+            return Ok(());
+        }
+        if let Some(run) = run.filter(|r| !r.closed()) {
+            if point_distance(point, run.previous) <= SKETCH_JOIN_TOL {
+                return Err("Этот отрезок уже есть. Ctrl+Z отменяет последний отрезок.".into());
+            }
+            // Match exact-profile interning even for sub-micron numeric input.
+            let endpoint = if run.closes(point) { run.start } else { point };
+            return self.editor.click_from(endpoint, Some(run.tail));
+        }
+        let first = self.editor.entities.len();
+        self.editor.click_at(point)?;
+        self.chain_first = self.editor.pending.is_empty().then_some(first);
+        Ok(())
+    }
+
+    fn step_hint(&self, hover: Option<[f64; 2]>) -> &'static str {
+        if self.editor.tool != SketchTool::Line || !self.chain_lines {
+            return self.editor.tool.step(self.editor.pending.len());
+        }
+        match self.line_run() {
+            Some(run) if run.closed() => "Цепочка замкнута · D размеры · E в 3D",
+            Some(run) if hover.is_some_and(|p| run.closes(p)) => "Замкнуть цепочку",
+            Some(run) if run.edges >= 2 => "В начало для замыкания · Esc закончить",
+            Some(_) => "Следующая точка · Esc закончить",
+            None if self.editor.pending.is_empty() => "Щёлкайте по углам контура",
+            None => "Конец первого отрезка · Esc отменить",
+        }
+    }
 }
 
 impl SketchSession {
@@ -1036,6 +1131,8 @@ impl SketchSession {
             slot: SlotTool::default(),
             vertex_drag: VertexDrag::default(),
             snapping: true,
+            chain_lines: true,
+            chain_first: None,
             pan: egui::Vec2::ZERO,
             px_per_mm: 4.0,
             fitted: false,
@@ -1073,13 +1170,35 @@ impl SketchSession {
         {
             return None;
         }
-        if point_distance(world, [0.0; 2]) * f64::from(self.px_per_mm) <= 7.0 {
+        let scale = f64::from(self.px_per_mm);
+        let snap = self.editor.snap(world, scale);
+        // An endpoint placed with P can be inside the origin's hit box.
+        // A repeat or a closing click must hit the real end, not (0, 0).
+        let chained = self.editor.tool == SketchTool::Line && self.chain_lines;
+        if chained && let Some(&anchor) = self.editor.pending.first() {
+            // The pending anchor is not an entity yet. Prefer it over a
+            // nearby older vertex only when it is closer to the cursor.
+            let distance = point_distance(world, anchor);
+            if distance * scale <= SNAP_TOLERANCE_PX && distance < point_distance(world, snap.pos) {
+                return Some(SnapResult {
+                    pos: anchor,
+                    kind: SnapKind::Point,
+                });
+            }
+        }
+        let chain_endpoint = chained
+            && snap.kind == SnapKind::Point
+            && (self.editor.pending.first() == Some(&snap.pos)
+                || self
+                    .line_run()
+                    .is_some_and(|r| snap.pos == r.start || snap.pos == r.tail));
+        if !chain_endpoint && point_distance(world, [0.0; 2]) * scale <= 7.0 {
             return Some(SnapResult {
                 pos: [0.0; 2],
                 kind: SnapKind::Point,
             });
         }
-        Some(self.editor.snap(world, f64::from(self.px_per_mm)))
+        Some(snap)
     }
 
     pub(super) fn to_screen(&self, rect: egui::Rect, point: [f64; 2]) -> egui::Pos2 {
@@ -1389,9 +1508,18 @@ impl QcApp {
                 });
             ui.weak("мм");
         });
-        ui.checkbox(&mut session.snapping, "Привязки")
-            .on_hover_text("Начало координат, точки, центры, горизонталь/вертикаль и шаг 1 мм. Alt временно отключает.");
-        ui.weak(session.editor.tool.step(session.editor.pending.len()));
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut session.snapping, "Привязки")
+                .on_hover_text("Начало координат, точки, центры, горизонталь/вертикаль и шаг 1 мм. Alt временно отключает.");
+            if session.editor.tool == SketchTool::Line
+                && ui.checkbox(&mut session.chain_lines, "Цепочка отрезков")
+                    .on_hover_text("По одному щелчку на угол. Снимите флажок для независимых отрезков.")
+                    .changed()
+            {
+                session.chain_first = None;
+            }
+        });
+        ui.weak(session.step_hint(None));
         if !session.editor.entities.is_empty() {
             if ui
                 .button("Размер на эскизе  D")
@@ -1421,7 +1549,7 @@ impl QcApp {
                                 .selectable_label(session.editor.selected == Some(index), text)
                                 .clicked()
                             {
-                                session.editor.set_tool(SketchTool::Select);
+                                session.choose_tool(SketchTool::Select);
                                 session.editor.selected = Some(index);
                             }
                             if ui.small_button("Удалить").clicked() {
@@ -1579,7 +1707,10 @@ impl QcApp {
                     }
                     egui::Key::F => session.fit(rect),
                     egui::Key::Escape => {
-                        session.editor.escape();
+                        if session.open_run().is_none() {
+                            session.editor.escape();
+                        }
+                        session.chain_first = None;
                         session.message = None;
                     }
                     egui::Key::Delete => {
@@ -1658,7 +1789,7 @@ impl QcApp {
                         let point = session
                             .snap_at(world, bypass_snap)
                             .map_or(world, |snap| snap.pos);
-                        match session.editor.click_at(point) {
+                        match session.place_point(point) {
                             Ok(()) => session.message = None,
                             Err(message) => session.message = Some(message),
                         }
@@ -1947,7 +2078,9 @@ fn draw_sketch_entities(
         .map(|snap| snap.pos)
         .or(cursor_world)
         .or_else(|| {
-            if session.precision.open && !session.editor.pending.is_empty() {
+            if session.precision.open
+                && (!session.editor.pending.is_empty() || session.open_run().is_some())
+            {
                 session.numeric_placement().ok()
             } else {
                 None
@@ -1957,7 +2090,22 @@ fn draw_sketch_entities(
         let preview = egui::Stroke::new(1.5, preview_color);
         match session.editor.tool {
             SketchTool::Line => {
-                if let Some(&p0) = session.editor.pending.first() {
+                let run = session.open_run();
+                if let Some(run) = run.filter(|r| r.edges >= 2) {
+                    let closing = run.closes(cursor);
+                    painter.circle_stroke(
+                        session.to_screen(rect, run.start),
+                        if closing { 11.0 } else { 6.0 },
+                        egui::Stroke::new(1.5, if closing { c.primary } else { c.accent }),
+                    );
+                }
+                if let Some(p0) = session
+                    .editor
+                    .pending
+                    .first()
+                    .copied()
+                    .or_else(|| run.map(|r| r.tail))
+                {
                     painter.line_segment(
                         [session.to_screen(rect, p0), session.to_screen(rect, cursor)],
                         preview,
@@ -2130,9 +2278,7 @@ fn draw_sketch_overlay(
         "Черновик сохранённого контура · ЛКМ выбирает точку".into()
     } else {
         session
-            .editor
-            .tool
-            .step(session.editor.pending.len())
+            .step_hint(hover_snap.map(|s| s.pos).or(cursor_world))
             .to_string()
     };
     if let Some([x, y]) = hover_snap.map(|snap| snap.pos).or(cursor_world) {

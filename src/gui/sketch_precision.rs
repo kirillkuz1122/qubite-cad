@@ -142,7 +142,7 @@ impl SketchSession {
         if workbench::accent_button(ui, label, colors).clicked() {
             self.message = self
                 .numeric_placement()
-                .and_then(|point| self.editor.click_at(point))
+                .and_then(|point| self.place_point(point))
                 .err();
         }
     }

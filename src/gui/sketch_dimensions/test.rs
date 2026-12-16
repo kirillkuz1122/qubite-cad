@@ -360,6 +360,7 @@ impl WorkbenchTest {
     fn freehand_dimensions(&mut self, shots: Option<&Path>) {
         self.click_text("Создать эскиз");
         self.key(Key::L, Modifiers::NONE);
+        self.click_text("Цепочка отрезков"); // exercise independent pairs
         // Six independent picks of a hand-placed L contour. Two lines are
         // drawn backwards relative to the final contour's traversal.
         for (a, b) in [
@@ -2866,3 +2867,6 @@ fn workbench_reference_uses_committed_geometry_after_a_circle_is_appended() {
     );
     assert_eq!(sketch.constraint_state(&[]).unwrap().degrees_of_freedom, 6);
 }
+
+#[path = "print_workflow.rs"]
+mod print_workflow;
