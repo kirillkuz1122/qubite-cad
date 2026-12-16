@@ -217,6 +217,7 @@ impl SavedSketchUpdate {
     pub(in crate::gui) fn changes_slot(&self) -> bool {
         matches!(&self.intent, ChangeIntent::Canvas(edits) if edits.iter().any(|edit|
             matches!(edit, SketchEditIntent::Relation(RelationEdit::AddStraightSlot { .. }
+                | RelationEdit::AddOrientedSlot { .. } | RelationEdit::UpdateSlot { .. }
                 | RelationEdit::SetSlotDimension { .. } | RelationEdit::SetSlotCenter { .. }))))
     }
 

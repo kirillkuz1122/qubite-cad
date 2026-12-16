@@ -2,7 +2,7 @@
 //! and ordinary history/parameter evaluation never invoke these operations.
 
 use super::*;
-use crate::exact_sketch::{SlotDimension, constraints::AxisLock};
+use crate::exact_sketch::{SlotAngleEdit, SlotDimension, SlotOrientation, constraints::AxisLock};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RelationEdit {
@@ -60,6 +60,21 @@ pub enum RelationEdit {
         width_mm: f64,
         spacing_mm: f64,
     },
+    /// Place both centers freely and retain the oriented pose without fixing its angle.
+    AddOrientedSlot {
+        first_center: [f64; 2],
+        width_mm: f64,
+        spacing_mm: f64,
+        degrees: f64,
+    },
+    /// Regenerate the entire slot atomically, retaining its relation and member IDs.
+    UpdateSlot {
+        id: RelationId,
+        first_center: [f64; 2],
+        width_mm: f64,
+        spacing_mm: f64,
+        angle: SlotAngleEdit,
+    },
     SetSlotDimension {
         id: RelationId,
         dimension: SlotDimension,
@@ -86,6 +101,27 @@ impl RelationEdit {
     /// Apply only metadata to a draft. Historical H/V alignment can also
     /// supply transient endpoint locks before projecting this draft.
     pub(crate) fn apply(self, sketch: &mut ExactSketch) -> Result<RelationId, CadError> {
+        if let Self::UpdateSlot {
+            id,
+            first_center,
+            width_mm,
+            spacing_mm,
+            angle,
+        } = self
+        {
+            let (_, before) = sketch
+                .straight_slot()
+                .filter(|(target, _)| *target == id)
+                .ok_or_else(|| bad(format!("saved relation #{} is not a straight slot", id.0)))?;
+            let slot = before.updated(sketch, first_center, width_mm, spacing_mm, angle)?;
+            let kind = sketch
+                .relations
+                .as_mut()
+                .and_then(|set| set.items.iter_mut().find(|r| r.id() == id))
+                .ok_or_else(|| bad("saved slot changed during edit"))?;
+            *kind = Relation::StraightSlot { id, slot };
+            return Ok(id);
+        }
         if let Self::Remove(target)
         | Self::SetDimension { id: target, .. }
         | Self::SetAngle { id: target, .. }
@@ -263,13 +299,29 @@ impl RelationEdit {
                 spacing_mm,
             } => Relation::StraightSlot {
                 id,
-                slot: StraightSlot::new(sketch, left_center, width_mm, spacing_mm)?,
+                slot: StraightSlot::new(sketch, left_center, width_mm, spacing_mm, None)?,
+            },
+            Self::AddOrientedSlot {
+                first_center,
+                width_mm,
+                spacing_mm,
+                degrees,
+            } => Relation::StraightSlot {
+                id,
+                slot: StraightSlot::new(
+                    sketch,
+                    first_center,
+                    width_mm,
+                    spacing_mm,
+                    Some(SlotOrientation::Free { degrees }),
+                )?,
             },
             Self::Remove(_)
             | Self::SetDimension { .. }
             | Self::SetAngle { .. }
             | Self::SetSlotDimension { .. }
-            | Self::SetSlotCenter { .. } => unreachable!(),
+            | Self::SetSlotCenter { .. }
+            | Self::UpdateSlot { .. } => unreachable!(),
         };
         let set = sketch.relations.get_or_insert_with(|| RelationSet {
             version: VERSION,
@@ -447,6 +499,8 @@ impl ExactSketch {
                 | RelationEdit::AddEqualLength { .. }
                 | RelationEdit::AddLineArcTangent { .. }
                 | RelationEdit::AddStraightSlot { .. }
+                | RelationEdit::AddOrientedSlot { .. }
+                | RelationEdit::UpdateSlot { .. }
                 | RelationEdit::SetSlotDimension { .. }
                 | RelationEdit::SetSlotCenter { .. } => true,
                 // Let the existing hard chart and rank checks report why a

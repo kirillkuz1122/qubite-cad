@@ -56,19 +56,26 @@ fn check_slot(sketch: &ExactSketch, w: f64, s: f64, center: [f64; 2]) {
     assert!(matches!(sketch.holes[0].curves[3], Curve::Arc { .. }));
 }
 
-fn has_generic_lock(test: &WorkbenchTest) -> bool {
+fn painted_generic_locks(test: &WorkbenchTest) -> usize {
     let success = test.app.studio.colors().success;
-    fn any(shape: &Shape, success: Color32) -> bool {
+    fn count(shape: &Shape, success: Color32) -> usize {
         match shape {
-            Shape::Rect(rect) => rect.fill == success && rect.rect.size() == egui::vec2(10.0, 7.0),
-            Shape::Vec(items) => items.iter().any(|shape| any(shape, success)),
-            _ => false,
+            Shape::Rect(rect) => {
+                usize::from(rect.fill == success && rect.rect.size() == egui::vec2(10.0, 7.0))
+            }
+            Shape::Vec(items) => items.iter().map(|shape| count(shape, success)).sum(),
+            _ => 0,
         }
     }
     test.full
         .shapes
         .iter()
-        .any(|item| any(&item.shape, success))
+        .map(|item| count(&item.shape, success))
+        .sum()
+}
+
+fn has_generic_lock(test: &WorkbenchTest) -> bool {
+    painted_generic_locks(test) != 0
 }
 
 fn has_preview(test: &WorkbenchTest) -> bool {
@@ -382,4 +389,247 @@ fn workbench_straight_slot_unfinished_input_and_unsupported_profiles_stay_local(
     assert!(paint_contains(&test, "без других отверстий"));
     assert_eq!(test.app.sketch().unwrap().entities.len(), 5);
     assert!(test.app.operation.is_none());
+}
+
+impl WorkbenchTest {
+    fn oriented_slot_workflow(&mut self, root: &Path, pictures: Option<&Path>) {
+        self.click_text("Создать эскиз");
+        self.key(Key::R, Modifiers::NONE);
+        self.click_sketch([0., 0.]);
+        self.click_sketch([80., 50.]);
+        self.key(Key::F, Modifiers::NONE);
+        self.key(Key::D, Modifiers::NONE);
+        for (target, axis, mm) in [([40., 0.], 0, "80"), ([0., 25.], 1, "50")] {
+            self.click_sketch(target);
+            let rect = self.sketch_canvas();
+            let point = self.app.sketch.as_ref().unwrap().to_screen(rect, target);
+            self.click(if axis == 0 {
+                Pos2::new(point.x, (point.y + rect.bottom()) * 0.5)
+            } else {
+                Pos2::new((point.x + rect.left()) * 0.5, point.y)
+            });
+            self.pass(vec![Event::Text(mm.into())]);
+            self.key(Key::Enter, Modifiers::NONE);
+        }
+        assert!(self.contains("Эскиз полностью определён"));
+        self.click_text("Прямой паз");
+        self.click_text("Свободный угол");
+        self.click_sketch([20., 20.]);
+        assert!(paint_contains(self, "начальное направление"));
+        self.click_sketch([50., 20.]);
+        self.click_sketch([35., 25.]);
+        assert!(self.contains("Степеней свободы: 1 · Угол паза свободен"));
+        assert!(!self.contains("Эскиз полностью определён"));
+        assert_eq!(
+            painted_generic_locks(self),
+            4,
+            "only the outer edges are locked"
+        );
+        self.shot(pictures, "01-angle-free");
+        let entities = self.app.sketch().unwrap().entities.clone();
+        let camera = self.sketch_canvas();
+        let session = self.app.sketch.as_ref().unwrap();
+        let press = session.to_screen(camera, [50., 20.]);
+        let angle = 17.0_f64.to_radians();
+        let moved = session.to_screen(camera, [20. + 30. * angle.cos(), 20. + 30. * angle.sin()]);
+        let pointer = |position, down| Event::PointerButton {
+            pos: position,
+            button: PointerButton::Primary,
+            pressed: down,
+            modifiers: Modifiers::NONE,
+        };
+        let evaluation = self.app.eval_cache_stats();
+        self.pass(vec![Event::PointerMoved(press), pointer(press, true)]);
+        self.pass(vec![Event::PointerMoved(moved)]);
+        assert_eq!(
+            self.app.sketch().unwrap().entities,
+            entities,
+            "ghost only before release"
+        );
+        assert_eq!(
+            self.app.eval_cache_stats(),
+            evaluation,
+            "no OCCT while dragging"
+        );
+        self.shot(pictures, "02-angle-drag-ghost");
+        self.pass(vec![pointer(moved, false)]);
+        self.idle();
+        assert_ne!(
+            self.app.sketch().unwrap().entities,
+            entities,
+            "handle actually rotates"
+        );
+        assert!(self.contains("Степеней свободы: 1 · Угол паза свободен"));
+        assert!(
+            paint_contains(self, "Свободный угол: 17.00°"),
+            "{:?}",
+            self.app.status()
+        );
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(
+            self.app.sketch().unwrap().entities,
+            entities,
+            "one undo for a drag"
+        );
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert!(paint_contains(self, "Свободный угол: 17.00°"));
+        self.set_numeric_text("qc-slot-angle", "30");
+        self.click_text("Задать угол");
+        assert!(self.contains("Эскиз полностью определён"));
+        assert_eq!(
+            painted_generic_locks(self),
+            8,
+            "all four slot edges are now locked"
+        );
+        self.shot(pictures, "03-angle-driven-30");
+
+        self.click_text("К предпросмотру");
+        assert!(has_preview(self), "{:?}", self.app.status());
+        self.click_text("Применить");
+        close(self.app.volume().unwrap(), volume(10., 30.));
+        let first = self.app.part().unwrap().clone();
+        let first_sketch = exact(&first);
+        let (slot_id, first_slot) = first_sketch.straight_slot().unwrap();
+        assert_eq!(first_slot.left_center, [20., 20.]);
+        assert_eq!(first_slot.angle_degrees(), 30.);
+        assert_eq!(
+            first_sketch
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+
+        let path = root.join("slot-30deg-W10-S30.json");
+        self.app.set_recent_path(root.join("oriented-recents.json"));
+        self.key(Key::S, Modifiers::COMMAND);
+        assert_eq!(self.app.dialog, Dialog::SaveAs);
+        self.app.save_as_path = path.display().to_string();
+        self.click_text("Сохранить");
+        let initial = fs::read(&path).unwrap();
+        if pictures.is_some() {
+            fs::write(root.join("slot-angle30-editable.json"), &initial).unwrap();
+        }
+        self.edit_slot_from_file(&path);
+        self.click_text("Параметры паза");
+        let before = self.app.part().unwrap().to_value().unwrap();
+        assert_eq!(before, first.to_value().unwrap());
+        self.set_numeric_text("qc-slot-w", "14");
+        self.click_text("Проверить параметры в эскизе");
+        assert!(self.contains("W 14 мм") && self.contains("S 30 мм"));
+        self.set_numeric_text("qc-slot-s", "40");
+        self.click_text("Проверить параметры в эскизе");
+        assert!(self.contains("W 14 мм") && self.contains("S 40 мм"));
+        assert!(self.contains("Габарит S + W: 54 мм"));
+        let accepted = self.app.sketch().unwrap().entities.clone();
+        self.set_numeric_text("qc-slot-s", "46");
+        self.click_text("Проверить параметры в эскизе");
+        assert!(paint_contains(self, "не касаясь края"));
+        assert_eq!(self.app.sketch().unwrap().entities, accepted);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), before);
+        assert_eq!(self.app.undo_count(), 0);
+        assert_eq!(fs::read(&path).unwrap(), initial);
+        self.shot(pictures, "04-contact-rejected");
+        self.set_numeric_text("qc-slot-s", "40");
+        self.click_text("Проверить параметры в эскизе");
+        self.click_text("К 3D-предпросмотру паза");
+        assert!(has_preview(self), "{:?}", self.app.status());
+        self.click_text("Применить параметры паза");
+        assert_eq!(self.app.undo_count(), 1);
+        close(self.app.volume().unwrap(), 16430.3097998705);
+        let finished = self.app.part().unwrap().clone();
+        let sketch = exact(&finished);
+        let (id, slot) = sketch.straight_slot().unwrap();
+        assert_eq!(
+            (id, slot.hole, slot.curves, slot.points),
+            (
+                slot_id,
+                first_slot.hole,
+                first_slot.curves,
+                first_slot.points
+            )
+        );
+        assert_eq!(
+            (
+                slot.left_center,
+                slot.width_mm,
+                slot.spacing_mm,
+                slot.angle_degrees()
+            ),
+            ([20., 20.], 14., 40., 30.)
+        );
+        assert_eq!(sketch.constraint_state(&[]).unwrap().degrees_of_freedom, 0);
+        let out = root.join("slot-30deg-W14-S40.step");
+        self.key(Key::E, Modifiers::COMMAND);
+        assert_eq!(self.app.dialog, Dialog::ExportStep);
+        self.app.step_path = out.display().to_string();
+        self.click_text("Экспортировать");
+        let text = fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.contains("CYLINDRICAL_SURFACE") && l.ends_with(",7.);"))
+                .count(),
+            2
+        );
+        let solid = crate::io::read_step(&mut fs::File::open(out).unwrap()).unwrap();
+        assert_eq!(solid.len(), 1);
+        close(solid[0].volume(), 16430.3097998705);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), before);
+        self.key(Key::Y, Modifiers::COMMAND);
+        assert_eq!(
+            self.app.part().unwrap().to_value().unwrap(),
+            finished.to_value().unwrap()
+        );
+        self.key(Key::S, Modifiers::COMMAND);
+        let reopened = Part::from_file(&path).unwrap();
+        assert_eq!(reopened.to_value().unwrap(), finished.to_value().unwrap());
+        self.shot(pictures, "05-driven-extrusion");
+
+        // A valid angular pose can still destroy a later intersection behind
+        // rollback. Previewing it must leave the saved history untouched.
+        let mut hidden = finished;
+        history::stage(
+            &mut hidden,
+            HistoryCommand::Add {
+                at: 1,
+                kind: FeatureKind::Box {
+                    size: [1.; 3],
+                    at: [65., 20., 2.],
+                    mode: Mode::Intersect,
+                },
+            },
+        )
+        .unwrap();
+        assert!(hidden.evaluate().unwrap().volume() > 0.);
+        hidden.rollback = Some(1);
+        let hidden_path = root.join("slot-hidden-tail.json");
+        let hidden_bytes = hidden.to_json().unwrap();
+        fs::write(&hidden_path, &hidden_bytes).unwrap();
+        self.edit_slot_from_file(&hidden_path);
+        self.click_text("Параметры паза");
+        self.set_numeric_text("qc-slot-angle", "0");
+        self.click_text("Проверить параметры в эскизе");
+        self.click_text("К 3D-предпросмотру паза");
+        assert!(!has_preview(self));
+        assert!(paint_contains(self, "Правка паза нарушает полную историю"));
+        assert_eq!(self.app.undo_count(), 0);
+        assert_eq!(self.app.part().unwrap().to_json().unwrap(), hidden_bytes);
+        assert_eq!(fs::read_to_string(&hidden_path).unwrap(), hidden_bytes);
+    }
+}
+
+#[test]
+fn workbench_oriented_slot_drag_drive_reopen_edit_export() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1366, 840, None).oriented_slot_workflow(&dir.0, None);
+}
+
+#[test]
+#[ignore = "explicit WGPU oriented slot proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_oriented_slot_wgpu_proof() {
+    let out =
+        PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").expect("output directory"));
+    fs::create_dir_all(&out).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).oriented_slot_workflow(&out, Some(&out));
 }
