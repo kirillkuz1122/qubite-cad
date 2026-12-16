@@ -36,6 +36,15 @@ impl SketchPlanePreset {
         }
     }
 
+    pub(super) fn project(self, [x, y, z]: [f32; 3]) -> [f64; 2] {
+        match self {
+            Self::Xy => [x, y],
+            Self::Xz => [x, z],
+            Self::Yz => [y, z],
+        }
+        .map(f64::from)
+    }
+
     pub(super) fn plane(self) -> SketchPlane {
         let (normal, x_axis) = match self {
             Self::Xy => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
@@ -49,11 +58,12 @@ impl SketchPlanePreset {
         }
     }
 
+    pub(in crate::gui) fn for_plane(plane: SketchPlane) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| preset.plane() == plane)
+    }
+
     pub(in crate::gui) fn label_of(plane: SketchPlane) -> &'static str {
-        Self::ALL
-            .into_iter()
-            .find(|preset| preset.plane() == plane)
-            .map_or("Пользовательская", Self::label)
+        Self::for_plane(plane).map_or("Пользовательская", Self::label)
     }
 }
 

@@ -1012,6 +1012,7 @@ pub(crate) struct SketchSession {
     slot: SlotTool,
     vertex_drag: VertexDrag,
     snapping: bool,
+    show_stock: bool,
     chain_lines: bool,
     chain_first: Option<usize>,
     /// Смещение начала координат от центра холста в пикселях.
@@ -1131,6 +1132,7 @@ impl SketchSession {
             slot: SlotTool::default(),
             vertex_drag: VertexDrag::default(),
             snapping: true,
+            show_stock: true,
             chain_lines: true,
             chain_first: None,
             pan: egui::Vec2::ZERO,
@@ -1216,7 +1218,7 @@ impl SketchSession {
         [x as f64, y as f64]
     }
 
-    fn fit(&mut self, rect: egui::Rect) {
+    fn fit(&mut self, rect: egui::Rect, stock: Option<ModelStats>) {
         let mut bounds: Option<(f64, f64, f64, f64)> = None;
         let mut include = |point: [f64; 2]| match bounds.as_mut() {
             Some((min_x, min_y, max_x, max_y)) => {
@@ -1227,6 +1229,10 @@ impl SketchSession {
             }
             None => bounds = Some((point[0], point[1], point[0], point[1])),
         };
+        if let Some(stock) = stock {
+            include(self.plane.project(stock.bbox.0));
+            include(self.plane.project(stock.bbox.1));
+        }
         for entity in &self.editor.entities {
             match entity {
                 SketchEntity::Line { p0, p1 } => {
@@ -1449,6 +1455,17 @@ impl QcApp {
 }
 
 impl QcApp {
+    // Reuse the committed viewport mesh. Bound CPU projection work on
+    // low-end machines; a failed/prefix result must not stand in for stock.
+    fn sketch_stock(&self) -> Option<&MeshData> {
+        self.mesh.as_ref().filter(|mesh| {
+            self.part.is_some()
+                && self.failed_at.is_none()
+                && mesh.triangle_count() <= 8_192
+                && mesh.positions.len() <= 24_576
+        })
+    }
+
     pub(super) fn fit_studio_sketch(&mut self) {
         if let Some(session) = self.sketch.as_mut() {
             session.fitted = false;
@@ -1475,6 +1492,7 @@ impl QcApp {
         let c = self.studio.colors();
         let mut action = PanelAction::None;
         let has_body = self.solid().is_some();
+        let can_show_stock = self.sketch_stock().is_some();
         let keys_active =
             self.dialog == Dialog::None && !self.palette_open && self.pending_unsaved.is_none();
         let Some(session) = self.sketch.as_mut() else {
@@ -1503,7 +1521,14 @@ impl QcApp {
                 .selected_text(session.plane.label())
                 .show_ui(ui, |ui| {
                     for plane in SketchPlanePreset::ALL {
-                        ui.selectable_value(&mut session.plane, plane, plane.label());
+                        if ui
+                            .selectable_value(&mut session.plane, plane, plane.label())
+                            .changed()
+                            && session.editor.entities.is_empty()
+                            && session.editor.pending.is_empty()
+                        {
+                            session.fitted = false;
+                        }
                     }
                 });
             ui.weak("мм");
@@ -1511,6 +1536,10 @@ impl QcApp {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut session.snapping, "Привязки")
                 .on_hover_text("Начало координат, точки, центры, горизонталь/вертикаль и шаг 1 мм. Alt временно отключает.");
+            if can_show_stock {
+                ui.checkbox(&mut session.show_stock, "Силуэт детали")
+                    .on_hover_text("Проекция существующего тела на плоскость эскиза. Только ориентир, без привязок к граням.");
+            }
             if session.editor.tool == SketchTool::Line
                 && ui.checkbox(&mut session.chain_lines, "Цепочка отрезков")
                     .on_hover_text("По одному щелчку на угол. Снимите флажок для независимых отрезков.")
@@ -1630,8 +1659,12 @@ impl QcApp {
             self.sketch = Some(session);
             return PanelAction::None;
         }
+        let stock_bounds = self
+            .sketch_stock()
+            .and(self.stats)
+            .filter(|_| session.show_stock && session.saved_edit.is_none());
         if !session.fitted {
-            session.fit(rect);
+            session.fit(rect, stock_bounds);
         }
 
         let drag_input = if session.slot_drag_input(ui, rect, &response, keys_active) {
@@ -1650,7 +1683,7 @@ impl QcApp {
             }) {
                 session.choose_tool(SketchTool::Select);
             } else if ui.input(|input| input.key_pressed(egui::Key::F)) {
-                session.fit(rect);
+                session.fit(rect, stock_bounds);
             } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 if let Some(edit) = session
                     .saved_edit
@@ -1705,7 +1738,7 @@ impl QcApp {
                         session.precision.focus_next = true;
                         ui.ctx().request_repaint();
                     }
-                    egui::Key::F => session.fit(rect),
+                    egui::Key::F => session.fit(rect, stock_bounds),
                     egui::Key::Escape => {
                         if session.open_run().is_none() {
                             session.editor.escape();
@@ -1813,6 +1846,11 @@ impl QcApp {
 
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, c.canvas);
+        if stock_bounds.is_some()
+            && let Some(body) = self.mesh.as_ref()
+        {
+            draw_stock_silhouette(&painter, rect, &session, body, c);
+        }
         if self.studio.grid_visible {
             draw_sketch_grid(&painter, rect, &session, c);
         }
@@ -1861,6 +1899,29 @@ impl QcApp {
         self.sketch = Some(session);
         action
     }
+}
+
+/// All projected triangles share an opaque tint: overlap never darkens
+/// the silhouette and hidden surfaces cannot become selectable sketch data.
+fn draw_stock_silhouette(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    session: &SketchSession,
+    body: &MeshData,
+    c: workbench::StudioColors,
+) {
+    let tint = c.canvas.lerp_to_gamma(c.accent, 0.20);
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(body.positions.len());
+    for &point in &body.positions {
+        let pos = session.to_screen(rect, session.plane.project(point));
+        if !pos.is_finite() {
+            return;
+        }
+        mesh.colored_vertex(pos, tint);
+    }
+    mesh.indices.extend_from_slice(&body.indices);
+    painter.add(mesh);
 }
 
 /// A 1–2–5 engineering grid sized for legibility in screen pixels.

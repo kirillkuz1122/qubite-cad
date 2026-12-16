@@ -285,6 +285,17 @@ pub(crate) struct FeatureEditor {
 }
 
 impl FeatureEditor {
+    pub(super) fn set_stock_cut(&mut self, axis: usize, start: f64, distance: f64) {
+        self.at[axis] = start.to_string();
+        self.height = distance.to_string();
+        self.symmetric = false;
+        self.mode = Mode::Cut;
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.mode == Mode::Cut
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             selected: None,
@@ -813,7 +824,7 @@ impl QcApp {
         let id = feature.id;
         part.clear_feature_expression_source(id);
         let label = format!("изменить {key}");
-        self.commit_part(part, &label)
+        self.commit_parameter_edit(part, &label)
     }
 
     /// Устанавливает числовое поле фичи `index` из строки: число или выражение
@@ -895,7 +906,7 @@ impl QcApp {
         } else {
             part.set_feature_expression_source(id, value);
         }
-        self.commit_part(part, &format!("изменить {key}"))
+        self.commit_parameter_edit(part, &format!("изменить {key}"))
     }
 
     /// Добавляет или изменяет именованный параметр `name`: число или выражение.
@@ -925,7 +936,7 @@ impl QcApp {
         if let Err(err) = part.set_parameters(params) {
             return self.fail(err);
         }
-        self.commit_part(part, &format!("параметр {name}"))
+        self.commit_parameter_edit(part, &format!("параметр {name}"))
     }
 
     /// Удаляет параметр `name`, если он не используется в выражениях других
@@ -951,7 +962,7 @@ impl QcApp {
         if let Err(err) = part.set_parameters(params) {
             return self.fail(err);
         }
-        self.commit_part(part, &format!("удалить параметр {name}"))
+        self.commit_parameter_edit(part, &format!("удалить параметр {name}"))
     }
 
     /// Открывает окно «Параметры» и перечитывает таблицу параметров детали.
@@ -1289,7 +1300,11 @@ pub(crate) fn feature_fields_ui(
                 FeatureKind::Extrude { profile, .. } => {
                     number_row_with_id(
                         ui,
-                        "Высота, мм",
+                        if editor.is_cut() {
+                            "Длина выреза, мм"
+                        } else {
+                            "Высота, мм"
+                        },
                         &mut editor.height,
                         Some(egui::Id::unique("qc-feature-extrude-height")),
                     );

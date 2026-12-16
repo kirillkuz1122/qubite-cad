@@ -176,7 +176,7 @@ fn workbench_print_l_plate_visual_proof() {
 // The native writer uses stored (uncompressed) ZIP entries. Check the
 // coordinates and indices that actually left the export dialog, not a
 // fresh tessellation of the in-memory shape.
-fn assert_print_mesh(bytes: &[u8], width: f64, d1: f64, d2: f64) {
+fn read_print_mesh(bytes: &[u8]) -> (Vec<[f64; 3]>, Vec<u32>) {
     fn triple<T: std::str::FromStr>(tag: &str, names: [&str; 3]) -> [T; 3] {
         let tag = tag.split_once('>').unwrap().0;
         names.map(|name| {
@@ -208,6 +208,11 @@ fn assert_print_mesh(bytes: &[u8], width: f64, d1: f64, d2: f64) {
         .flat_map(|tag| triple::<u32>(tag, ["v1", "v2", "v3"]))
         .collect();
     assert!(vertices.iter().flatten().all(|v| v.is_finite()));
+    (vertices, indices)
+}
+
+fn assert_print_mesh(bytes: &[u8], width: f64, d1: f64, d2: f64) {
+    let (vertices, indices) = read_print_mesh(bytes);
     for (axis, span) in [width, 42., 5.].into_iter().enumerate() {
         let coords = vertices.iter().map(|v| v[axis]);
         assert_eq!(coords.clone().fold(f64::INFINITY, f64::min), 0.);
@@ -475,3 +480,6 @@ fn workbench_line_chain_rejects_backtracking_and_does_not_bridge_after_closing()
     test.click_text("Применить");
     assert!((test.app.volume().unwrap() - 1600.).abs() < 1e-6);
 }
+
+#[path = "angle_mount.rs"]
+mod angle_mount;
