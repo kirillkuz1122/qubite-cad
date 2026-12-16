@@ -164,7 +164,7 @@ try {
     const opening=page.waitForResponse(r=>r.url()===target.href&&r.request().method()==='POST'&&
       r.request().postDataJSON()?.action?.id==='document.open');
     await page.locator('input[type=file]').setInputFiles({
-      name,mimeType:'application/json',buffer:Buffer.from(JSON.stringify(content)),
+      name,mimeType:'application/json',buffer:Buffer.isBuffer(content)?content:Buffer.from(JSON.stringify(content)),
     });
     const response=await (await opening).json();
     assert.equal(response.error,undefined);
@@ -273,11 +273,163 @@ try {
   });
   await page.getByRole('status').filter({hasText:'Проект CAD не читается.'}).waitFor();
   assert.deepEqual(JSON.parse((await download('Сохранить JSON')).toString()),curvedDoc);
+  // Independent STL sanity: an extrusion with one through slot is one
+  // consistently wound closed mesh with Euler characteristic 0. Cap
+  // vertices must lie on the expected circles at both Z levels.
+  function slotEvidence(bytes,{width,spacing,degrees}){
+    const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    const count=view.getUint32(80,true);
+    const seen=new Set(), edges=new Map(), caps=[new Set(),new Set(),new Set(),new Set()];
+    const angle=degrees*Math.PI/180, ux=Math.cos(angle), uy=Math.sin(angle), radius=width/2;
+    let volume=0;
+    for(let n=0;n<count;n++){
+      const triangle=[0,1,2].map(j=>[0,1,2].map(k=>view.getFloat32(96+n*50+j*12+k*4,true)));
+      const [a,b,c]=triangle;
+      volume+=(a[0]*(b[1]*c[2]-b[2]*c[1])+a[1]*(b[2]*c[0]-b[0]*c[2])+a[2]*(b[0]*c[1]-b[1]*c[0]))/6;
+      const keys=triangle.map(v=>v.join(','));
+      for(let j=0;j<3;j++){
+        const [x,y,z]=triangle[j], u=keys[j], v=keys[(j+1)%3];
+        seen.add(u);
+        const edge=u<v?u+';'+v:v+';'+u;
+        const previous=edges.get(edge)??[0,0];
+        edges.set(edge,[previous[0]+1,previous[1]+(u<v?1:-1)]);
+        const t=(x-20)*ux+(y-20)*uy;
+        const cap=t < -1e-3 ? 0 : t > spacing+1e-3 ? 1 : -1;
+        if(cap<0||!(z===0||z===5))continue;
+        const cx=20+cap*spacing*ux, cy=20+cap*spacing*uy;
+        if(Math.abs(Math.hypot(x-cx,y-cy)-radius)<1e-4)caps[2*cap+Number(z===5)].add(u);
+      }
+    }
+    assert.ok([...edges.values()].every(([uses,direction])=>uses===2&&direction===0),'closed, consistently wound slot mesh');
+    assert.equal(seen.size-edges.size+count,0);
+    assert.ok(caps.every(cap=>cap.size>20),'both analytic cap surfaces at each end of the extrusion');
+    const expected=(80*50-(width*spacing+Math.PI*radius**2))*5;
+    assert.ok(Math.abs(volume-expected)<5,'slot removes the expected volume to mesh tolerance');
+    return {triangles:count,caps:caps.map(cap=>cap.size),volume,expected};
+  }
+  const horizontal=JSON.parse(await fs.readFile(new URL('./fixtures/desktop-slot-horizontal-part.json',import.meta.url),'utf8'));
+  const oriented=JSON.parse(await fs.readFile(new URL('./fixtures/desktop-slot-oriented-part.json',import.meta.url),'utf8'));
+  const free=structuredClone(oriented);
+  free.features[0].profile.sketch.relations.items[2].slot.orientation.mode='free';
+  const slotCases=[
+    {source:horizontal,label:'Угол паза (горизонтальный)',format:'horizontal',width:10,spacing:30,degrees:0},
+    {source:oriented,label:'Заданный угол паза',format:'driven',width:14,spacing:40,degrees:30},
+    {source:free,label:'Сохранённый свободный угол паза',format:'free',width:14,spacing:40,degrees:30},
+  ];
+  function nearWallSlot(gap,degrees,center){
+    const source=structuredClone(horizontal), sketch=source.features[0].profile.sketch;
+    const theta=degrees*Math.PI/180, sin=Math.sin(theta), cos=Math.cos(theta);
+    for(const [i,p] of sketch.points.entries()){
+      const x=[0,3].includes(i)?-5-gap:p.xy[0]-20, y=p.xy[1]-20;
+      p.xy=[center[0]+x*cos-y*sin,center[1]+x*sin+y*cos];
+    }
+    const relations=sketch.relations.items;
+    relations[1].xy=sketch.points[0].xy;
+    relations[2].slot.left_center=center;
+    relations[2].slot.orientation={mode:'driven',degrees};
+    relations.shift();
+    return source;
+  }
+  const fileCap=86*1024, requestCap=96*1024;
+  const envelope=source=>JSON.stringify({version:1,action:{id:'document.open'},document:source,feature_id:null});
+  function namedSlot(c,n){
+    const source=structuredClone(oriented);
+    source.features[0].name=c.repeat(n);
+    return source;
+  }
+  const quote=String.fromCharCode(34);
+  for(const [c,n] of [['a',80700],[quote,22500]]){
+    await openFixture('large-passing-slot.json',namedSlot(c,n));
+    const saved=await download('Сохранить JSON');
+    assert.ok(saved.length<=fileCap);
+    assert.ok(Buffer.byteLength(envelope(saved.toString()))<=requestCap);
+    await openFixture('large-reopen-passing-slot.qcad.json',saved);
+    assert.deepEqual(await download('Сохранить JSON'),saved);
+  }
+  await openFixture('near-wall-passing-slot.json',nearWallSlot(0.0001,5,[420,420]));
+  await page.getByText('Заданный угол паза',{exact:true}).waitFor();
+  await page.waitForFunction(()=>Number(document.querySelector('canvas').dataset.rendered)>100);
+  const nearWallPng=PNG.sync.read(await page.locator('canvas').screenshot()).data;
+  let nearWallPixels=0;
+  for(let i=0;i<nearWallPng.length;i+=4)
+    if(nearWallPng[i+2]>100&&nearWallPng[i+1]>60&&nearWallPng[i+2]>nearWallPng[i])nearWallPixels++;
+  assert.ok(nearWallPixels>1500,'an oblique near-wall control still renders');
+  assert.ok(await draw.isDisabled());
+  const slotProof=[];
+  let lastSlot;
+  for(const spec of slotCases){
+    const {source,label,format,width,spacing,degrees}=spec;
+    await openFixture(format+'-slot.json',source);
+    const dims=page.locator('[data-field=dims]');
+    await dims.getByText(label,{exact:true}).waitFor();
+    for(const value of [width+' мм',spacing+' мм',width+spacing+' мм',degrees+'°'])
+      assert.equal(await dims.getByText(value,{exact:true}).count(),1);
+    await page.getByText('Прямой паз доступен только для просмотра.',{exact:false}).waitFor();
+    const slotCanvas=page.locator('canvas');
+    await page.waitForFunction(()=>Number(document.querySelector('canvas').dataset.rendered)>100);
+    assert.equal(await plane.isVisible(),false);
+    assert.ok(await draw.isDisabled());
+    assert.ok(await page.getByRole('button',{name:'Отменить',exact:true}).isDisabled());
+    await page.getByRole('button',{name:'Команды',exact:true}).click();
+    assert.ok(await page.locator('[data-action=launch-extrude]').isDisabled());
+    await page.keyboard.press('Escape');
+    const png=PNG.sync.read(await slotCanvas.screenshot()).data;
+    let slotPixels=0;
+    for(let i=0;i<png.length;i+=4)
+      if(png[i+2]>100&&png[i+1]>60&&png[i+2]>png[i])slotPixels++;
+    assert.ok(slotPixels>1500,'real WebGL draws the slotted profile');
+    const stl=await download('Скачать STL');
+    assert.deepEqual(parseSTL(stl.buffer.slice(stl.byteOffset,stl.byteOffset+stl.byteLength)).dimensions,[80,50,5]);
+    slotProof.push({format,slotPixels,...slotEvidence(stl,spec)});
+    const out=await download('Сохранить JSON');
+    const canonical=JSON.parse(out.toString());
+    const actual=canonical.components[0].body.part;
+    for(const field of ['id','profile','height'])
+      assert.deepEqual(actual.features[0][field],source.features[0][field]);
+    for(const field of ['parameters','next_feature_id'])
+      assert.deepEqual(actual[field],source[field]);
+    await openFixture('reopen-'+format+'.qcad.json',out);
+    await dims.getByText(label,{exact:true}).waitFor();
+    assert.deepEqual(await download('Сохранить JSON'),out,'canonical browser file is byte-stable on reopen');
+    const edit=await send({id:'solid.extrude',profile:{type:'polygon',points:[[-20,-10],[20,-10],[20,10],[-20,10]]},height:7},
+      out.toString(),actual.features[0].id);
+    assert.match(edit.error,/Прямой паз доступен только для просмотра/);
+    assert.equal(edit.document,undefined);
+    assert.equal(edit.mesh,undefined);
+    if(format==='driven'){
+      if(process.env.QUBITE_SLOT_EXCHANGE_OUTPUT)await fs.writeFile(process.env.QUBITE_SLOT_EXCHANGE_OUTPUT,out);
+      if(process.env.QUBITE_SLOT_SCREENSHOT)await page.screenshot({path:process.env.QUBITE_SLOT_SCREENSHOT});
+    }
+    lastSlot=out;
+  }
+  const staleSlot=structuredClone(free);
+  staleSlot.features[0].profile.sketch.relations.items[2].slot.orientation.degrees=31;
+  for(const [source,error] of [
+    [staleSlot,'Проект CAD не читается.'],
+    [nearWallSlot(0.00001,5,[420,420]),'Сетка паза не сохраняет точность'],
+    [nearWallSlot(0.0000011,0,[0,0]),'Сетка паза не сохраняет точность'],
+    [namedSlot('a',82100),'Проект с пазом слишком большой'],
+    [namedSlot(quote,22600),'Проект с пазом слишком большой'],
+  ]){
+    const text=JSON.stringify(source);
+    assert.ok(Buffer.byteLength(text)<=fileCap&&Buffer.byteLength(envelope(text))<=requestCap);
+    const refused=await send({id:'document.open'},text);
+    assert.ok(refused.error.includes(error));
+    assert.equal(refused.document,undefined);
+    assert.equal(refused.mesh,undefined);
+    await page.locator('input[type=file]').setInputFiles({
+      name:'invalid-slot.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(source)),
+    });
+    await page.getByRole('status').filter({hasText:error}).waitFor();
+    await page.getByText('Сохранённый свободный угол паза',{exact:true}).waitFor();
+    assert.deepEqual(await download('Сохранить JSON'),lastSlot,'failed slot open leaves the previous scene and canonical file intact');
+  }
+
   assert.ok(!page.url().includes(token));
   assert.equal(await page.locator('meta[name=qubite-local]').count(),0);
   assert.deepEqual(failures,[]);assert.deepEqual(outside,[]);assert.deepEqual(consoleErrors,[]);
   console.log(JSON.stringify({browser:useFirefox?'Firefox':'Chromium',drawingMm:[50,30],solidMm:[50,30,12],
-    canonicalRoundTrip:true,exactHoleVolumeMm3:vol,formulaPreserved:true,desktopPartExchange:true,exchangedStlVolumeMm3:exchangedCylinder.vol,curvedProfileReadOnly:true,curvedMeshVolumeMm3:arcCylinder.vol,curvedPixels,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
+    canonicalRoundTrip:true,exactHoleVolumeMm3:vol,formulaPreserved:true,desktopPartExchange:true,exchangedStlVolumeMm3:exchangedCylinder.vol,curvedProfileReadOnly:true,curvedMeshVolumeMm3:arcCylinder.vol,curvedPixels,slotProof,nearWallPixels,slotPrecisionAndReopenRollback:true,visibleViewport:true,loopbackOnly:true,externalRequests:outside.length}));
 }finally{
   await browser?.close();
   if(server.exitCode===null){server.kill();await once(server,'exit');}

@@ -4,6 +4,11 @@ import { parseSTL } from './stl.mjs';
 const ACCESS = Object.freeze({status:'locked',flags:Object.freeze({read:false,write:false})});
 const ICONS = new URL('./assets/',import.meta.url);
 const fileCap=86*1024;
+const slotAngleLabels=new Map([
+  ['horizontal','Угол паза (горизонтальный)'],
+  ['driven','Заданный угол паза'],
+  ['free','Сохранённый свободный угол паза'],
+]);
 const ico=(name)=>`<img width="16" height="16" src="${new URL(name+'.svg',ICONS)}" alt="">`;
 const button=(key,label,name,cls='')=>`<button type="button" class="${cls}" data-action="${key}" aria-label="${label}" title="${label}">${ico(name)}<span>${label}</span></button>`;
 
@@ -183,7 +188,8 @@ function createWorkbench(host, request, canWrite, onDirtyChange, project, allowL
   function note(message,error=false){field('status').textContent=message;field('status').classList.toggle('error',error);}
   function controls(){
     const writable=canWrite();
-    const editable=!result || Boolean(result.history.find(f=>f.id===selected)?.rectangle);
+    const feature=result?.history.find(f=>f.id===selected);
+    const editable=!result || Boolean(feature?.rectangle&&!feature.edit_blocked);
     action('extrude').disabled=!(writable && commandReady && projectReady && !working && editable);
     action('launch-extrude').disabled=action('extrude').disabled;
     if(allowLocalFiles){
@@ -223,11 +229,20 @@ function createWorkbench(host, request, canWrite, onDirtyChange, project, allowL
     reason.textContent=params?.edit_blocked??'';
     reason.hidden=!reason.textContent;
     const dl=field('dims');
-    const dims=result?.shown.dimensions??[];
-    dl.replaceChildren(...dims.map((v,i)=>{
+    const readouts=(result?.shown.dimensions??[]).map((v,i)=>['Габарит '+['X','Y','Z'][i],v,' мм']);
+    const slot=params?.slot, angleLabel=slotAngleLabels.get(slot?.orientation);
+    if(angleLabel&&[slot.width_mm,slot.spacing_mm,slot.angle_degrees].every(Number.isFinite)){
+      readouts.push(
+        ['Ширина паза',slot.width_mm,' мм'],
+        ['Между центрами',slot.spacing_mm,' мм'],
+        ['Полная длина паза',slot.width_mm+slot.spacing_mm,' мм'],
+        [angleLabel,slot.angle_degrees,'°'],
+      );
+    }
+    const number=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:3});
+    dl.replaceChildren(...readouts.map(([name,v,units])=>{
       const row=document.createElement('div'), label=document.createElement('dt'), value=document.createElement('dd');
-      label.textContent='Габарит '+['X','Y','Z'][i];
-      value.textContent=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:3}).format(v)+' мм';
+      label.textContent=name;value.textContent=number.format(v)+units;
       row.append(label,value);return row;
     }));
     form.hidden=!edit;
