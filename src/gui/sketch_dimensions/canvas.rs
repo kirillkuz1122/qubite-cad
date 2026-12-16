@@ -1,26 +1,29 @@
 //! Screen-space dimensions: witness lines are projected onto sketch-local
-//! X/Y, with a separate radial leader for diameter. Labels stay readable on
-//! zoom and the same layout drives both painting and hit-testing.
+//! X/Y or align to the selected edge, with radial diameter leaders and
+//! angle arcs. The same layout drives both painting and hit-testing.
 
 use super::*;
+use angular::{AngleArc, MIN_ARC_RADIUS};
 use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use workbench::StudioColors;
 
-fn measured(target: Target, mm: f64) -> String {
-    let formatted = format!("{mm:.3}");
+fn measured(target: Target, value: f64) -> String {
+    let formatted = format!("{value:.3}");
     let number = formatted.trim_end_matches('0').trim_end_matches('.');
     let prefix = match target {
         Target::Diameter(_) => "Ø ",
         Target::Length(_) => "L ",
         _ => "",
     };
-    if number.parse::<f64>().ok() == Some(mm) {
-        format!("{prefix}{number} мм")
+    let body = if number.parse::<f64>().ok() == Some(value) {
+        number.to_owned()
     } else if number == "0" {
-        format!("{prefix}{mm} мм")
+        value.to_string()
     } else {
-        format!("{prefix}≈{number} мм")
-    }
+        format!("≈{number}")
+    };
+    let separator = if target.is_angle() { "" } else { " " };
+    format!("{prefix}{body}{separator}{}", target.unit())
 }
 
 fn fit_label(rect: Rect, pos: Pos2, size: Vec2) -> Pos2 {
@@ -51,7 +54,7 @@ fn lock(painter: &Painter, pos: Pos2, color: Color32) {
     );
 }
 
-fn arrow(painter: &Painter, tip: Pos2, towards: Pos2, color: Color32) {
+pub(super) fn arrow(painter: &Painter, tip: Pos2, towards: Pos2, color: Color32) {
     let u = (towards - tip).normalized();
     let tail = tip + 7.0 * u;
     painter.add(egui::Shape::convex_polygon(
@@ -61,25 +64,40 @@ fn arrow(painter: &Painter, tip: Pos2, towards: Pos2, color: Color32) {
     ));
 }
 
+enum Witness {
+    Span {
+        anchors: [Pos2; 2],
+        tips: [Pos2; 2],
+        diameter: bool,
+    },
+    Angle(AngleArc),
+}
+
 struct Callout {
-    anchors: [Pos2; 2],
-    tips: [Pos2; 2],
+    witness: Witness,
     label: Rect,
     text: String,
-    diameter: bool,
 }
 
 impl Callout {
     fn draw_lines(&self, painter: &Painter, c: StudioColors, active: bool) {
         let color = if active { c.primary } else { c.accent };
         let stroke = Stroke::new(1.0, color.gamma_multiply(0.86));
-        let [a, b] = self.tips;
         let at = self.label.center();
-        if self.diameter {
+        let (anchors, tips, diameter) = match &self.witness {
+            Witness::Angle(arc) => return arc.draw(painter, stroke, color, self.label),
+            Witness::Span {
+                anchors,
+                tips,
+                diameter,
+            } => (*anchors, *tips, *diameter),
+        };
+        let [a, b] = tips;
+        if diameter {
             painter.line_segment([a, b], stroke);
             painter.line_segment([b, at], stroke);
         } else {
-            for (&p, &tip) in self.anchors.iter().zip(&self.tips) {
+            for (&p, &tip) in anchors.iter().zip(&tips) {
                 let direction = (tip - p).normalized();
                 if tip.distance(p) > 3.0 {
                     painter.line_segment([p + 4.0 * direction, tip + 5.0 * direction], stroke);
@@ -150,7 +168,15 @@ impl SketchSession {
             .map(|id| self.to_screen(rect, model.points[&id]))
     }
 
-    pub(super) fn default_offset(&self, rect: Rect, target: Target) -> Vec2 {
+    pub(super) fn default_offset(&self, rect: Rect, target: Target) -> Placement {
+        if let Target::Angle(corner) = target {
+            let [a, o, b] = self.corner_screen(rect, corner);
+            return Placement::Arc((0.50 * a.distance(o).min(b.distance(o))).clamp(52.0, 98.0));
+        }
+        Placement::Offset(self.default_linear_offset(rect, target))
+    }
+
+    fn default_linear_offset(&self, rect: Rect, target: Target) -> Vec2 {
         let [a, b] = self.anchors(rect, target);
         let mid = a.lerp(b, 0.5);
         let model = self.model().unwrap();
@@ -175,14 +201,19 @@ impl SketchSession {
                 };
                 normal * (62.0 * side)
             }
+            Target::Angle(_) => unreachable!("angles use a radial placement"),
         }
     }
 
-    pub(super) fn label_offset(&self, rect: Rect, target: Target, pos: Option<Pos2>) -> Vec2 {
-        let [a, b] = self.anchors(rect, target);
+    pub(super) fn label_offset(&self, rect: Rect, target: Target, pos: Option<Pos2>) -> Placement {
         let Some(pos) = pos else {
             return self.default_offset(rect, target);
         };
+        if let Target::Angle(corner) = target {
+            let [_, center, _] = self.corner_screen(rect, corner);
+            return Placement::Arc(pos.distance(center).max(MIN_ARC_RADIUS));
+        }
+        let [a, b] = self.anchors(rect, target);
         let mut offset = pos - a.lerp(b, 0.5);
         match target {
             Target::Span(_, Axis::X) | Target::Points(_, _, Axis::X) => {
@@ -190,7 +221,7 @@ impl SketchSession {
                     offset.x = 0.0;
                 }
                 if offset.y.abs() < 12.0 {
-                    offset.y = self.default_offset(rect, target).y;
+                    offset.y = self.default_linear_offset(rect, target).y;
                 }
             }
             Target::Span(_, Axis::Y) | Target::Points(_, _, Axis::Y) => {
@@ -198,7 +229,7 @@ impl SketchSession {
                     offset.y = 0.0;
                 }
                 if offset.x.abs() < 22.0 {
-                    offset.x = self.default_offset(rect, target).x;
+                    offset.x = self.default_linear_offset(rect, target).x;
                 }
             }
             Target::Length(_) => {
@@ -206,7 +237,7 @@ impl SketchSession {
                 let normal = tangent.rot90();
                 let along = offset.dot(tangent);
                 let away = offset.dot(normal);
-                let default = self.default_offset(rect, target).dot(normal);
+                let default = self.default_linear_offset(rect, target).dot(normal);
                 let away =
                     away.abs()
                         .max(26.0)
@@ -215,24 +246,50 @@ impl SketchSession {
             }
             Target::Diameter(_) => {
                 if offset.length_sq() < 1.0 {
-                    offset = self.default_offset(rect, target);
+                    offset = self.default_linear_offset(rect, target);
                 }
             }
+            Target::Angle(_) => unreachable!("angles use a radial placement"),
         }
-        offset
+        Placement::Offset(offset)
     }
 
-    fn layout_dimension(&self, rect: Rect, target: Target, mm: f64, offset: Vec2) -> Callout {
+    fn layout_dimension(
+        &self,
+        rect: Rect,
+        target: Target,
+        value: f64,
+        placement: Placement,
+    ) -> Callout {
+        let text = measured(target, value);
+        let size = vec2(16.0 + text.chars().count() as f32 * 8.0, 23.0);
+        if let Target::Angle(corner) = target {
+            let Placement::Arc(radius) = placement else {
+                unreachable!("angle layout uses a radius")
+            };
+            let arc = self.angle_arc(rect, corner, radius);
+            let [a, o, b] = self.corner_screen(rect, corner);
+            let mut at = arc.label_anchor();
+            if rect.contains(o) || rect.contains(a) || rect.contains(b) {
+                at = fit_label(rect, at, size);
+            }
+            return Callout {
+                witness: Witness::Angle(arc),
+                label: Rect::from_center_size(at, size),
+                text,
+            };
+        }
+        let Placement::Offset(offset) = placement else {
+            unreachable!("linear layout needs an offset")
+        };
         let [a, b] = self.anchors(rect, target);
         let mid = a.lerp(b, 0.5);
-        let text = measured(target, mm);
-        let size = vec2(16.0 + text.chars().count() as f32 * 8.0, 23.0);
         let mut at = mid + offset;
         let diameter = matches!(target, Target::Diameter(_));
         if diameter {
             let length = offset
                 .length()
-                .max(mm as f32 * self.px_per_mm * 0.5 + size.x / 2.0 + 12.0);
+                .max(value as f32 * self.px_per_mm * 0.5 + size.x / 2.0 + 12.0);
             at = mid + offset.normalized() * length;
         }
         if rect.contains(mid) || rect.contains(a) || rect.contains(b) {
@@ -256,27 +313,30 @@ impl SketchSession {
                 [a + displacement, b + displacement]
             }
             Target::Diameter(_) => {
-                let r = (at - mid).normalized() * (mm as f32 * self.px_per_mm * 0.5);
+                let r = (at - mid).normalized() * (value as f32 * self.px_per_mm * 0.5);
                 [mid - r, mid + r]
             }
+            Target::Angle(_) => unreachable!("angles use a radial placement"),
         };
         Callout {
-            anchors: [a, b],
-            tips,
+            witness: Witness::Span {
+                anchors: [a, b],
+                tips,
+                diameter,
+            },
             label: Rect::from_center_size(at, size),
             text,
-            diameter,
         }
     }
 
-    fn arranged_labels(&self, rect: Rect) -> Vec<(Driver, Vec2, Callout)> {
-        let mut arranged: Vec<(Driver, Vec2, Callout)> = Vec::new();
+    fn arranged_labels(&self, rect: Rect) -> Vec<(Driver, Placement, Callout)> {
+        let mut arranged: Vec<(Driver, Placement, Callout)> = Vec::new();
         if let Some(model) = self.visible_model() {
             for driver in model.drivers() {
                 let mut offset = model
                     .placed_label_offset(driver, self.px_per_mm)
                     .unwrap_or_else(|| self.default_offset(rect, driver.target));
-                let mut label = self.layout_dimension(rect, driver.target, driver.mm, offset);
+                let mut label = self.layout_dimension(rect, driver.target, driver.value, offset);
                 // Prefer the outside of the profile; on reopen or a small screen
                 // separate colliding labels instead of drawing values on top.
                 let original = offset;
@@ -288,20 +348,27 @@ impl SketchSession {
                         break;
                     }
                     let row = ((step + 1) / 2) as f32 * if step % 2 == 0 { 1.0 } else { -1.0 };
-                    offset = original
-                        + match driver.target {
-                            Target::Span(_, Axis::X) | Target::Points(_, _, Axis::X) => {
-                                vec2((label.label.width() + 9.0) * row, 0.0)
-                            }
-                            Target::Length(_) => {
-                                let tangent = model.aligned_tangent(driver.target).unwrap();
-                                let width = tangent.x.abs() * label.label.width()
-                                    + tangent.y.abs() * label.label.height();
-                                tangent * ((width + 9.0) * row)
-                            }
-                            _ => vec2(0.0, 30.0 * row),
-                        };
-                    label = self.layout_dimension(rect, driver.target, driver.mm, offset);
+                    offset = match original {
+                        Placement::Arc(radius) => {
+                            Placement::Arc((radius + 28.0 * row).max(MIN_ARC_RADIUS))
+                        }
+                        Placement::Offset(offset) => Placement::Offset(
+                            offset
+                                + match driver.target {
+                                    Target::Span(_, Axis::X) | Target::Points(_, _, Axis::X) => {
+                                        vec2((label.label.width() + 9.0) * row, 0.0)
+                                    }
+                                    Target::Length(_) => {
+                                        let tangent = model.aligned_tangent(driver.target).unwrap();
+                                        let width = tangent.x.abs() * label.label.width()
+                                            + tangent.y.abs() * label.label.height();
+                                        tangent * ((width + 9.0) * row)
+                                    }
+                                    _ => vec2(0.0, 30.0 * row),
+                                },
+                        ),
+                    };
+                    label = self.layout_dimension(rect, driver.target, driver.value, offset);
                 }
                 arranged.push((driver, offset, label));
             }
@@ -309,7 +376,7 @@ impl SketchSession {
         arranged
     }
 
-    pub(super) fn label_at(&self, rect: Rect, at: Pos2) -> Option<(Driver, Vec2)> {
+    pub(super) fn label_at(&self, rect: Rect, at: Pos2) -> Option<(Driver, Placement)> {
         self.arranged_labels(rect)
             .into_iter()
             .rev()
@@ -324,7 +391,7 @@ impl SketchSession {
 
     pub(super) fn field_position(&self, rect: Rect, field: &EditField) -> Pos2 {
         let mm = self.model().unwrap().measure(field.target);
-        let label = self.layout_dimension(rect, field.target, mm, field.offset);
+        let label = self.layout_dimension(rect, field.target, mm, field.placement);
         fit_label(rect, label.label.center(), vec2(152.0, 34.0))
     }
 
@@ -385,6 +452,7 @@ impl SketchSession {
             }
             Curve::Arc { .. } => {}
         };
+        let mut angle_hint = None;
         if self.editor.tool == SketchTool::Dimension {
             match self.dimensions.phase {
                 Phase::FirstPoint(a) => point_marker(a),
@@ -392,12 +460,40 @@ impl SketchSession {
                     point_marker(a);
                     point_marker(b);
                 }
-                Phase::Place(Reference::Curve(id) | Reference::Length(id)) => curve_marker(id),
+                Phase::AngleSecond(id)
+                | Phase::Place(
+                    Reference::Curve(id) | Reference::Projection(id) | Reference::Length(id),
+                ) => curve_marker(id),
+                Phase::Place(Reference::Angle(corner)) => {
+                    for line in corner.lines() {
+                        curve_marker(line);
+                    }
+                    point_marker(corner.vertex());
+                }
                 _ => {}
             }
             if let Some(pos) = hover {
                 let world = self.to_world(rect, pos);
                 let unit = 1.0 / f64::from(self.px_per_mm);
+                let candidate = match self.dimensions.phase {
+                    Phase::AngleSecond(first) => model
+                        .angle_candidate(first, world, unit, true)
+                        .and_then(|id| model.corner_pair(first, id).ok()),
+                    Phase::Place(Reference::Curve(first)) => {
+                        model.inferred_corner(first, world, unit)
+                    }
+                    _ => None,
+                };
+                if let Some(corner) = candidate {
+                    angle_hint = Some(pos);
+                    for line in corner.lines() {
+                        curve_marker(line);
+                    }
+                    point_marker(corner.vertex());
+                    painter
+                        .ctx()
+                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 if matches!(
                     self.dimensions.phase,
                     Phase::Pick | Phase::FirstPoint(_) | Phase::Fix
@@ -436,7 +532,7 @@ impl SketchSession {
                 rect,
                 field.target,
                 model.measure(field.target),
-                field.offset,
+                field.placement,
             )
             .draw_lines(painter, c, true);
         }
@@ -452,7 +548,20 @@ impl SketchSession {
             }
             callout.draw_text(painter, c, active);
         }
-        if let Phase::Place(reference) = self.dimensions.phase
+        if let Some(pos) = angle_hint {
+            // A hover advertises the second click, not a staged angular
+            // dimension. Direct typing still places the selected projection.
+            let size = vec2(160.0, 22.0);
+            let at = fit_label(rect, pos + vec2(86.0, -17.0), size);
+            painter.rect_filled(Rect::from_center_size(at, size), 4.0, c.panel);
+            painter.text(
+                at,
+                egui::Align2::CENTER_CENTER,
+                "Щёлкните для угла",
+                egui::FontId::proportional(12.0),
+                c.accent,
+            );
+        } else if let Phase::Place(reference) = self.dimensions.phase
             && let Some(pos) = hover
         {
             let target = model.positioning(reference, self.to_world(rect, pos));

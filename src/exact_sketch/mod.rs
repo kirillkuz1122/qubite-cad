@@ -4,6 +4,7 @@
 //! not sampled polylines. This is not a general constraint solver; named
 //! expressions are resolved by Part before this module validates the wire.
 
+mod angles;
 pub mod constraints;
 mod geometry;
 pub mod relations;
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CadError;
 
+pub use self::angles::{MAX_ANGLE_DEGREES, MIN_ANGLE_DEGREES, StraightCorner};
 use self::geometry::{intersections, point_inside};
 
 pub const MAX_POINTS: usize = 512;

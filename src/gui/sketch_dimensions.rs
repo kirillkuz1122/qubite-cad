@@ -4,11 +4,13 @@
 
 use super::*;
 use crate::exact_sketch::{
-    Curve, CurveId, ExactSketch, PointId,
+    Curve, CurveId, ExactSketch, MAX_ANGLE_DEGREES, MIN_ANGLE_DEGREES, PointId, StraightCorner,
     constraints::{Axis, AxisLock, ConstraintState},
     relations::{Relation, RelationEdit, RelationId},
 };
 
+#[path = "sketch_dimensions/angular.rs"]
+mod angular;
 #[path = "sketch_dimensions/canvas.rs"]
 mod canvas;
 #[path = "sketch_dimensions/inspector.rs"]
@@ -28,8 +30,9 @@ pub(super) struct DimensionDraft {
     points: BTreeMap<PointId, [f64; 2]>,
     // Sheet layout is separate from engineering data. Reopen lays out the
     // dimensions outside the profile again at the current display scale.
-    // Offsets are mm in screen-oriented X/Y, or tangent/normal for Length.
-    offsets: BTreeMap<RelationId, egui::Vec2>,
+    // Offsets are mm in screen-oriented X/Y, tangent/normal for Length,
+    // or a radial distance from the Angle vertex.
+    offsets: BTreeMap<RelationId, Placement>,
 }
 
 impl DimensionDraft {
@@ -37,7 +40,7 @@ impl DimensionDraft {
         sketch: ExactSketch,
         edits: Vec<RelationEdit>,
         saved: Option<&SavedSketchEdit>,
-        offsets: BTreeMap<RelationId, egui::Vec2>,
+        offsets: BTreeMap<RelationId, Placement>,
     ) -> Result<Self, String> {
         let state = match saved {
             Some(edit) => {
@@ -159,7 +162,7 @@ impl DimensionDraft {
                 } => Some(Driver {
                     target: Target::Span(line, axis),
                     id,
-                    mm: delta_mm.abs(),
+                    value: delta_mm.abs(),
                 }),
                 Relation::PointDimension {
                     id,
@@ -170,17 +173,31 @@ impl DimensionDraft {
                 } => Some(Driver {
                     target: Target::Points(start, end, axis),
                     id,
-                    mm: delta_mm.abs(),
+                    value: delta_mm.abs(),
                 }),
                 Relation::Length { id, line, mm } => Some(Driver {
                     target: Target::Length(line),
                     id,
-                    mm,
+                    value: mm,
                 }),
+                Relation::Angle {
+                    id,
+                    first,
+                    second,
+                    vertex,
+                    signed_deg,
+                } => {
+                    let corner = self.sketch.straight_corner(first, second).ok()?;
+                    (corner.vertex() == vertex).then_some(Driver {
+                        target: Target::Angle(corner),
+                        id,
+                        value: signed_deg.abs(),
+                    })
+                }
                 Relation::Radius { id, circle, mm } => Some(Driver {
                     target: Target::Diameter(circle),
                     id,
-                    mm: 2.0 * mm,
+                    value: 2.0 * mm,
                 }),
                 _ => None,
             })
@@ -208,11 +225,17 @@ impl DimensionDraft {
             Target::Points(start, end, axis) => self.state.can_dimension_points(start, end, axis),
             Target::Diameter(circle) => self.state.can_dimension_radius(circle),
             Target::Length(line) => self.state.can_dimension_length(line),
+            Target::Angle(corner) => self.state.can_dimension_angle(corner),
         }
     }
 
     fn measure(&self, target: Target) -> f64 {
         match target {
+            Target::Angle(corner) => self
+                .sketch
+                .corner_degrees(corner)
+                .expect("only validated straight corners can become targets")
+                .abs(),
             Target::Diameter(id) => {
                 let Curve::Circle { radius, .. } = self.curves[&id] else {
                     unreachable!()
@@ -234,6 +257,7 @@ impl DimensionDraft {
     fn endpoints(&self, target: Target) -> [PointId; 2] {
         match target {
             Target::Points(a, b, _) => [a, b],
+            Target::Angle(_) => unreachable!("a corner has three anchors"),
             Target::Span(id, _) | Target::Diameter(id) | Target::Length(id) => {
                 match self.curves[&id] {
                     Curve::Line { start, end, .. } => [start, end],
@@ -261,18 +285,35 @@ impl DimensionDraft {
         Some(egui::vec2((dx / len) as f32, (-dy / len) as f32))
     }
 
-    fn store_label_offset(&self, target: Target, offset: egui::Vec2, px_per_mm: f32) -> egui::Vec2 {
-        let offset = offset / px_per_mm;
-        self.aligned_tangent(target)
-            .map_or(offset, |t| egui::vec2(offset.dot(t), offset.dot(t.rot90())))
+    fn store_label_offset(
+        &self,
+        target: Target,
+        placement: Placement,
+        px_per_mm: f32,
+    ) -> Placement {
+        match placement {
+            Placement::Offset(offset) => {
+                let offset = offset / px_per_mm;
+                Placement::Offset(
+                    self.aligned_tangent(target)
+                        .map_or(offset, |t| egui::vec2(offset.dot(t), offset.dot(t.rot90()))),
+                )
+            }
+            Placement::Arc(radius) => Placement::Arc(radius / px_per_mm),
+        }
     }
 
-    fn placed_label_offset(&self, driver: Driver, px_per_mm: f32) -> Option<egui::Vec2> {
-        let offset = *self.offsets.get(&driver.id)? * px_per_mm;
-        Some(
-            self.aligned_tangent(driver.target)
-                .map_or(offset, |t| t * offset.x + t.rot90() * offset.y),
-        )
+    fn placed_label_offset(&self, driver: Driver, px_per_mm: f32) -> Option<Placement> {
+        Some(match *self.offsets.get(&driver.id)? {
+            Placement::Offset(offset) => {
+                let offset = offset * px_per_mm;
+                Placement::Offset(
+                    self.aligned_tangent(driver.target)
+                        .map_or(offset, |t| t * offset.x + t.rot90() * offset.y),
+                )
+            }
+            Placement::Arc(radius) => Placement::Arc(radius * px_per_mm),
+        })
     }
 
     fn is_fixed(&self, point: PointId) -> Option<RelationId> {
@@ -289,6 +330,7 @@ impl DimensionDraft {
 enum Target {
     Span(CurveId, Axis),
     Length(CurveId),
+    Angle(StraightCorner),
     Points(PointId, PointId, Axis),
     Diameter(CurveId),
 }
@@ -297,7 +339,7 @@ impl Target {
     fn axis(self) -> Option<Axis> {
         match self {
             Self::Span(_, a) | Self::Points(_, _, a) => Some(a),
-            Self::Diameter(_) | Self::Length(_) => None,
+            Self::Diameter(_) | Self::Length(_) | Self::Angle(_) => None,
         }
     }
     fn title(self, axes: [&str; 2]) -> String {
@@ -307,14 +349,34 @@ impl Target {
             }
             Self::Diameter(_) => "Диаметр".into(),
             Self::Length(_) => "Длина отрезка".into(),
+            Self::Angle(_) => "Угол между отрезками".into(),
         }
     }
 
-    fn edit(self, existing: Option<RelationId>, mm: f64) -> RelationEdit {
+    fn is_angle(self) -> bool {
+        matches!(self, Self::Angle(_))
+    }
+
+    fn unit(self) -> &'static str {
+        if self.is_angle() { "°" } else { "мм" }
+    }
+
+    fn edit(self, existing: Option<RelationId>, value: f64) -> RelationEdit {
+        if let Self::Angle(corner) = self {
+            let [first, second] = corner.lines();
+            return existing.map_or(
+                RelationEdit::AddAngle {
+                    first,
+                    second,
+                    deg: value,
+                },
+                |id| RelationEdit::SetAngle { id, deg: value },
+            );
+        }
         let mm = if matches!(self, Self::Diameter(_)) {
-            mm / 2.0
+            value / 2.0
         } else {
-            mm
+            value
         };
         if let Some(id) = existing {
             return RelationEdit::SetDimension { id, mm };
@@ -329,6 +391,7 @@ impl Target {
                 mm,
             },
             Self::Diameter(circle) => RelationEdit::AddRadius { circle, mm },
+            Self::Angle(_) => unreachable!("angles are not linear dimensions"),
         }
     }
 }
@@ -337,14 +400,20 @@ impl Target {
 struct Driver {
     target: Target,
     id: RelationId,
-    // Always displayed units: a circle's diameter, not its radius.
-    mm: f64,
+    // Always displayed units: diameter, an unsigned angle in degrees, or mm.
+    value: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Placement {
+    Offset(egui::Vec2),
+    Arc(f32),
 }
 
 struct EditField {
     target: Target,
     existing: Option<RelationId>,
-    offset: egui::Vec2,
+    placement: Placement,
     text: String,
     focus: bool,
 }
@@ -352,7 +421,9 @@ struct EditField {
 #[derive(Clone, Copy)]
 enum Reference {
     Curve(CurveId),
+    Projection(CurveId), // explicit X/Y; do not infer a corner
     Length(CurveId),
+    Angle(StraightCorner),
     Pair(PointId, PointId, Option<Axis>),
 }
 
@@ -362,6 +433,7 @@ enum Phase {
     Pick,
     Fix,
     FirstPoint(PointId),
+    AngleSecond(CurveId),
     Place(Reference),
     Input(EditField),
 }
@@ -527,7 +599,7 @@ impl SketchSession {
     pub(in crate::gui) fn check_dimension_input(&self) -> Result<(), String> {
         if matches!(
             self.dimensions.phase,
-            Phase::FirstPoint(_) | Phase::Place(_) | Phase::Input(_)
+            Phase::FirstPoint(_) | Phase::AngleSecond(_) | Phase::Place(_) | Phase::Input(_)
         ) {
             return Err("Подтвердите размер клавишей Enter или отмените его клавишей Esc.".into());
         }
@@ -560,7 +632,7 @@ impl SketchSession {
     fn solve_dimension(
         &mut self,
         edit: RelationEdit,
-        placement: Option<(Target, egui::Vec2)>,
+        placement: Option<(Target, Placement)>,
     ) -> Result<(), String> {
         let current = self.model().ok_or("Нет контура для задания размера.")?;
         if current.ids.len() != self.editor.entities.len() {

@@ -15,23 +15,84 @@ impl DimensionDraft {
             .map(|(id, _)| id)
     }
 
+    fn curve_distance(&self, curve: Curve, world: [f64; 2]) -> f64 {
+        match curve {
+            Curve::Line { start, end, .. } => {
+                distance_to_segment(world, self.points[&start], self.points[&end])
+            }
+            Curve::Circle { center, radius, .. } => {
+                (point_distance(world, self.points[&center]) - radius).abs()
+            }
+            Curve::Arc { .. } => f64::INFINITY,
+        }
+    }
+
     pub(super) fn near_curve(&self, world: [f64; 2], tolerance: f64) -> Option<CurveId> {
         self.curves
             .iter()
-            .filter_map(|(&id, curve)| {
-                let distance = match *curve {
-                    Curve::Line { start, end, .. } => {
-                        distance_to_segment(world, self.points[&start], self.points[&end])
-                    }
-                    Curve::Circle { center, radius, .. } => {
-                        (point_distance(world, self.points[&center]) - radius).abs()
-                    }
-                    Curve::Arc { .. } => return None,
-                };
-                (distance <= tolerance).then_some((id, distance))
-            })
+            .map(|(&id, &curve)| (id, self.curve_distance(curve, world)))
+            .filter(|(_, distance)| *distance <= tolerance)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
+    }
+
+    pub(super) fn corner_pair(
+        &self,
+        first: CurveId,
+        second: CurveId,
+    ) -> Result<StraightCorner, &'static str> {
+        let corner = self
+            .sketch
+            .straight_corner(first, second)
+            .map_err(|_| "Для угла выберите два соседних прямых отрезка с общей вершиной.")?;
+        self.sketch
+            .corner_degrees(corner)
+            .map_err(|_| "Угол не различим: отрезки слишком короткие или почти коллинеарны.")?;
+        Ok(corner)
+    }
+
+    pub(super) fn angle_candidate(
+        &self,
+        first: CurveId,
+        world: [f64; 2],
+        mm_per_px: f64,
+        explicit: bool,
+    ) -> Option<CurveId> {
+        // Keep the existing point hit zone. In ordinary placement a
+        // candidate must also be close and clearly nearer than the first edge.
+        if self.near_point(world, 7.0 * mm_per_px).is_some() {
+            return None;
+        }
+        let close = if explicit { SNAP_TOLERANCE_PX } else { 4.0 };
+        let nearest = self
+            .curves
+            .iter()
+            .filter(|(id, curve)| **id != first && matches!(curve, Curve::Line { .. }))
+            .map(|(&id, &curve)| (id, self.curve_distance(curve, world)))
+            .filter(|(_, d)| *d <= close * mm_per_px)
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if !explicit
+            && self.curve_distance(self.curves[&first], world) - nearest.1 < 2.0 * mm_per_px
+        {
+            return None;
+        }
+        Some(nearest.0)
+    }
+
+    pub(super) fn inferred_corner(
+        &self,
+        first: CurveId,
+        world: [f64; 2],
+        mm_per_px: f64,
+    ) -> Option<StraightCorner> {
+        let second = self.angle_candidate(first, world, mm_per_px, false)?;
+        // A true parallel offset always wins over angular inference.
+        if self.near_curve(world, 4.0 * mm_per_px) != Some(second)
+            || self.parallel_span(first, second).is_some()
+        {
+            return None;
+        }
+        self.corner_pair(first, second).ok()
     }
 
     /// The projection which an axis relation holds at zero, not the axis
@@ -61,7 +122,8 @@ impl DimensionDraft {
     pub(super) fn positioning(&self, reference: Reference, world: [f64; 2]) -> Target {
         let (a, b) = match reference {
             Reference::Length(id) => return Target::Length(id),
-            Reference::Curve(id) => match self.curves[&id] {
+            Reference::Angle(corner) => return Target::Angle(corner),
+            Reference::Curve(id) | Reference::Projection(id) => match self.curves[&id] {
                 Curve::Line { start, end, .. } => (start, end),
                 Curve::Circle { .. } => return Target::Diameter(id),
                 _ => unreachable!(),
@@ -80,15 +142,15 @@ impl DimensionDraft {
             Axis::Y
         };
         match reference {
-            Reference::Curve(id) => Target::Span(id, axis),
+            Reference::Curve(id) | Reference::Projection(id) => Target::Span(id, axis),
             Reference::Pair(..) => Target::Points(a, b, axis),
-            Reference::Length(_) => unreachable!("aligned length is independent of placement"),
+            Reference::Length(_) | Reference::Angle(_) => unreachable!("non-projected dimensions"),
         }
     }
 }
 
 impl SketchSession {
-    fn enter_input(&mut self, target: Target, offset: egui::Vec2) {
+    fn enter_input(&mut self, target: Target, placement: Placement) {
         let Some(model) = self.model() else { return };
         let driver = model.find_driver(target);
         let formula_radius = if let Target::Diameter(id) = target {
@@ -102,6 +164,8 @@ impl SketchSession {
             self.dimensions.phase = Phase::Pick;
             self.message = Some(if formula_radius {
                 "Радиус задан формулой. Измените связанный параметр.".into()
+            } else if target.is_angle() {
+                "Угол уже определён связями или недоступен в текущей конфигурации.".into()
             } else if matches!(target, Target::Length(_)) {
                 "Длина уже определена связями или недоступна в текущей конфигурации.".into()
             } else {
@@ -109,21 +173,21 @@ impl SketchSession {
             });
             return;
         }
-        let mm = driver.map_or_else(|| model.measure(target), |driver| driver.mm);
+        let value = driver.map_or_else(|| model.measure(target), |driver| driver.value);
         self.dimensions.phase = Phase::Input(EditField {
             target,
             existing: driver.map(|driver| driver.id),
-            offset,
-            text: mm.to_string(),
+            placement,
+            text: value.to_string(),
             focus: true,
         });
         self.message = None;
     }
 
-    pub(super) fn edit_label(&mut self, driver: Driver, offset: egui::Vec2) {
+    pub(super) fn edit_label(&mut self, driver: Driver, placement: Placement) {
         self.choose_tool(SketchTool::Dimension);
         if self.editor.tool == SketchTool::Dimension && self.message.is_none() {
-            self.enter_input(driver.target, offset);
+            self.enter_input(driver.target, placement);
         }
     }
 
@@ -198,17 +262,35 @@ impl SketchSession {
                     self.message = Some("Выберите вторую точку или центр окружности.".into());
                 }
             }
+            Phase::AngleSecond(first) => {
+                let chosen = model
+                    .angle_candidate(first, world, tolerance, true)
+                    .ok_or("Щёлкните по второму отрезку, не по вершине.")
+                    .and_then(|id| model.corner_pair(first, id));
+                match chosen {
+                    Ok(corner) => {
+                        self.dimensions.phase = Phase::Place(Reference::Angle(corner));
+                        self.message = None;
+                    }
+                    Err(hint) => self.message = Some(hint.into()),
+                }
+            }
             Phase::Place(reference) => {
-                if let Reference::Curve(first) = reference
+                if let Reference::Curve(first) | Reference::Projection(first) = reference
                     && let Some(other) = curve
                     && let Some(pair) = model.parallel_span(first, other)
                 {
                     self.dimensions.phase = Phase::Place(pair);
                     self.message = None;
+                } else if let Reference::Curve(first) = reference
+                    && let Some(corner) = model.inferred_corner(first, world, tolerance)
+                {
+                    self.dimensions.phase = Phase::Place(Reference::Angle(corner));
+                    self.message = None;
                 } else {
                     let target = model.positioning(reference, world);
-                    let offset = self.label_offset(rect, target, Some(pos));
-                    self.enter_input(target, offset);
+                    let placement = self.label_offset(rect, target, Some(pos));
+                    self.enter_input(target, placement);
                 }
             }
             Phase::Input(_) => unreachable!(),
@@ -220,15 +302,32 @@ impl SketchSession {
         let Phase::Input(input) = &self.dimensions.phase else {
             return;
         };
-        let text = input.text.trim().replace(',', ".");
+        let angle = input.target.is_angle();
+        let text = input.text.trim();
+        let text = if angle {
+            text.strip_suffix('°').unwrap_or(text).trim_end()
+        } else {
+            text
+        };
+        let text = text.replace(',', ".");
         let value = text
             .parse::<f64>()
             .ok()
             .or_else(|| crate::expr::evaluate(&text, &BTreeMap::new()).ok());
-        let result = match value.filter(|mm| mm.is_finite() && *mm > 0.0) {
-            Some(mm) => {
-                let edit = input.target.edit(input.existing, mm);
-                self.solve_dimension(edit, Some((input.target, input.offset)))
+        let result = match value.filter(|v| {
+            v.is_finite()
+                && if angle {
+                    (MIN_ANGLE_DEGREES..=MAX_ANGLE_DEGREES).contains(v)
+                } else {
+                    *v > 0.0
+                }
+        }) {
+            Some(value) => {
+                let edit = input.target.edit(input.existing, value);
+                self.solve_dimension(edit, Some((input.target, input.placement)))
+            }
+            None if angle => {
+                Err("Введите угол от 0,1° до 179,9°. Отрицательный ввод не меняет сторону.".into())
             }
             None => Err("Введите положительный размер в мм, например 12,5 или 50/4.".into()),
         };
@@ -292,6 +391,10 @@ impl SketchSession {
             } else {
                 self.cancel_placement();
             }
+            return true;
+        }
+        if matches!(self.dimensions.phase, Phase::AngleSecond(_)) && pressed(egui::Key::Enter) {
+            self.message = Some("Сначала щёлкните по второму отрезку.".into());
             return true;
         }
         if let Phase::Place(reference) = self.dimensions.phase {
@@ -365,7 +468,7 @@ impl SketchSession {
         painter.text(
             bounds.right_center() - egui::vec2(8.0, 0.0),
             egui::Align2::RIGHT_CENTER,
-            "мм",
+            field.target.unit(),
             egui::FontId::proportional(13.0),
             c.text,
         );

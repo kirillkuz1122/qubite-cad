@@ -632,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn true_length_round_trips_through_worker_without_authoring() {
+    fn nonlinear_drivers_round_trip_through_worker_without_authoring() {
         // A 3–4–5 triangle, not a rectangle or an axis projection.
         // Numeric height keeps this profile inside the worker's documented
         // browser-open scope (named parameters require an editable rectangle).
@@ -652,8 +652,10 @@ mod tests {
                         {"type": "line", "id": 47, "start": 29, "end": 37},
                         {"type": "line", "id": 53, "start": 37, "end": 11}
                     ]},
-                    "relations": {"version": 1, "next_relation_id": 2, "items": [
-                        {"type": "length", "id": 1, "line": 53, "mm": 5.0}
+                    "relations": {"version": 1, "next_relation_id": 3, "items": [
+                        {"type": "length", "id": 1, "line": 53, "mm": 5.0},
+                        {"type": "angle", "id": 2, "first": 41, "second": 53,
+                            "vertex": 11, "signed_deg": 4.0_f64.atan2(3.0).to_degrees()}
                     ]}
                 }}
             }]
@@ -708,10 +710,12 @@ mod tests {
         assert_eq!(handle(authoring).unwrap_err(), RELATION_EDIT_BLOCK);
 
         // Do not repair stale geometry or drop the length before returning mesh.
-        let mut stale = canonical;
-        stale.pointer_mut(MAIN_FEATURE).unwrap()["profile"]["sketch"]["relations"]["items"][0]["mm"] =
-            json!(5.00001);
-        assert!(open(&stale.to_string()).is_err());
+        for (index, key, value) in [(0, "mm", 5.00001), (1, "signed_deg", -53.13010235415598)] {
+            let mut stale = canonical.clone();
+            stale.pointer_mut(MAIN_FEATURE).unwrap()["profile"]["sketch"]["relations"]["items"]
+                [index][key] = json!(value);
+            assert!(open(&stale.to_string()).is_err());
+        }
     }
 
     #[test]

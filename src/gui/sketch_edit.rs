@@ -799,6 +799,19 @@ impl SavedSketchEdit {
                                     Relation::Length { line, mm, .. } => {
                                         format!("Длина отрезка №{}: {} мм", line.0, mm)
                                     }
+                                    Relation::Angle {
+                                        first,
+                                        second,
+                                        signed_deg,
+                                        ..
+                                    } => {
+                                        format!(
+                                            "Угол №{} / №{}: {}°",
+                                            first.0,
+                                            second.0,
+                                            signed_deg.abs()
+                                        )
+                                    }
                                     Relation::Radius { circle, mm, .. } => {
                                         format!("Окружность №{}: Ø {} мм", circle.0, 2.0 * mm)
                                     }
