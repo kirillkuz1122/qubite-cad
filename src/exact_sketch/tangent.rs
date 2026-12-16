@@ -382,6 +382,8 @@ mod tests {
                 version: VERSION,
                 next_relation_id: 2,
                 items: vec![stored],
+                reference_lengths: vec![],
+                reference_only_history: false,
             });
             assert_eq!(saved.validate_relations().is_ok(), eligible);
             let state = saved.constraint_state(&[]);

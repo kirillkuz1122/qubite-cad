@@ -4,8 +4,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    ArcSide, Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, StraightSlot,
-    angles, arcs, bad,
+    ArcSide, Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, MIN_LENGTH, PointId,
+    StraightSlot, angles, arcs, bad,
     constraints::{
         Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, line_points, nonlinear, span_matches,
         valid_span,
@@ -19,6 +19,7 @@ mod edit;
 pub use edit::RelationEdit;
 
 pub const VERSION: u32 = 1;
+pub(crate) const MAX_REFERENCE_LENGTHS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -32,6 +33,65 @@ pub struct RelationSet {
     /// Next unused ID, retained even if the collection becomes empty.
     pub next_relation_id: u32,
     pub items: Vec<Relation>,
+    /// Measurements share the ID allocator, not the solver's equations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_lengths: Vec<ReferenceLength>,
+    /// This set has allocated only passive references. Keep this after
+    /// removing the last readout, so D can still suggest first-time H/V.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reference_only_history: bool,
+}
+
+/// A measured straight segment. Its value is always derived, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReferenceLength {
+    pub id: RelationId,
+    pub line: CurveId,
+}
+
+fn read_object<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct MapOnly<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a saved sketch object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, fields: A) -> Result<T, A::Error> {
+            // Exact typing still rejects unknown, missing and duplicate keys.
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(fields))
+        }
+    }
+    deserializer.deserialize_map(MapOnly(std::marker::PhantomData))
+}
+
+impl<'de> Deserialize<'de> for ReferenceLength {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            id: RelationId,
+            line: CurveId,
+        }
+        let Fields { id, line } = read_object(deserializer)?;
+        Ok(Self { id, line })
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn measured_length(a: [f64; 2], b: [f64; 2]) -> Result<f64, CadError> {
+    let mm = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if mm.is_finite() && mm > MIN_LENGTH {
+        Ok(mm)
+    } else {
+        Err(bad(
+            "a length reference requires a finite, nondegenerate segment",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -201,10 +261,52 @@ pub(super) fn deserialize_present<'de, D: Deserializer<'de>>(
 ) -> Result<Option<RelationSet>, D::Error> {
     // Missing property uses the field default. An explicit null is not a
     // serialized relation set and must not disappear on the next save.
-    RelationSet::deserialize(deserializer).map(Some)
+    read_object(deserializer).map(Some)
 }
 
 impl ExactSketch {
+    pub fn reference_lengths(&self) -> &[ReferenceLength] {
+        self.relations
+            .as_ref()
+            .map_or(&[], |set| &set.reference_lengths)
+    }
+
+    /// Measure a saved readout against the current analytic anchors.
+    pub fn reference_length_mm(&self, id: RelationId) -> Result<f64, CadError> {
+        let reference = self
+            .reference_lengths()
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| bad(format!("length reference #{} does not exist", id.0)))?;
+        self.reference_segment_mm(reference.line)
+    }
+
+    fn reference_segment_mm(&self, line: CurveId) -> Result<f64, CadError> {
+        if self
+            .straight_slot()
+            .is_some_and(|(_, slot)| slot.owns_curve(line))
+        {
+            return Err(bad("use W and S to measure the generated slot"));
+        }
+        let endpoints = std::iter::once(&self.outer)
+            .chain(&self.holes)
+            .flat_map(|c| &c.curves)
+            .find_map(|curve| match *curve {
+                Curve::Line { id, start, end } if id == line => Some([start, end]),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                bad(format!(
+                    "length reference requires straight curve #{}",
+                    line.0
+                ))
+            })?;
+        let [Some(a), Some(b)] = endpoints.map(|id| self.points.iter().find(|p| p.id == id)) else {
+            return Err(bad("length reference requires both bound anchors"));
+        };
+        measured_length(a.xy, b.xy)
+    }
+
     /// Return the explicitly generated slot, never infer one by proximity or
     /// a similar-looking arbitrary set of arcs. Resolve a document to verify it.
     pub fn straight_slot(&self) -> Option<(RelationId, StraightSlot)> {
@@ -233,6 +335,16 @@ impl ExactSketch {
         };
         let old = curves(self);
         let new = curves(replacement);
+        for reference in &relations.reference_lengths {
+            let [a, b] = line_points(&old, reference.line).map_err(|e| bad(e.to_string()))?;
+            let [c, d] = line_points(&new, reference.line).map_err(|e| bad(e.to_string()))?;
+            if [a.min(b), a.max(b)] != [c.min(d), c.max(d)] {
+                return Err(bad(format!(
+                    "length reference #{}: its bound segment cannot be retargeted",
+                    reference.id.0
+                )));
+            }
+        }
         for &relation in &relations.items {
             let line = match relation {
                 Relation::Horizontal { line, .. }
@@ -337,7 +449,12 @@ impl ExactSketch {
                 relations.version
             )));
         }
-        if relations.items.len() > MAX_CONSTRAINTS
+        if relations
+            .items
+            .len()
+            .saturating_add(relations.reference_lengths.len())
+            > MAX_CONSTRAINTS
+            || relations.reference_lengths.len() > MAX_REFERENCE_LENGTHS
             || self.points.len() > MAX_POINTS
             || self.holes.len() > MAX_HOLES
         {
@@ -347,6 +464,13 @@ impl ExactSketch {
         }
         if relations.next_relation_id == 0 {
             return Err(bad("next_relation_id must be positive"));
+        }
+        if relations.reference_only_history
+            && (!relations.items.is_empty() || relations.next_relation_id <= 1)
+        {
+            return Err(bad(
+                "reference-only history cannot contain solver relations or a fresh allocator",
+            ));
         }
         let mut points = BTreeMap::new();
         for (index, anchor) in self.points.iter().enumerate() {
@@ -371,8 +495,25 @@ impl ExactSketch {
                 return Err(bad("profile exceeds the supported curve limit"));
             }
         }
-        slots::owned_slot(self, relations.items.iter().map(|r| r.equation()))?;
+        let slot = slots::owned_slot(self, relations.items.iter().map(|r| r.equation()))?;
         let mut ids = BTreeSet::new();
+        let mut measured_lines = BTreeSet::new();
+        for &ReferenceLength { id, line } in &relations.reference_lengths {
+            let issue = |message: String| bad(format!("length reference #{}: {message}", id.0));
+            if id.0 == 0 || id.0 >= relations.next_relation_id || !ids.insert(id) {
+                return Err(issue(
+                    "ID is zero, duplicate, or not below next_relation_id".into(),
+                ));
+            }
+            if !measured_lines.insert(line) || slot.is_some_and(|s| s.owns_curve(line)) {
+                return Err(issue("repeated segment or generated slot curve".into()));
+            }
+            let [a, b] = line_points(&curves, line).map_err(|e| issue(e.to_string()))?;
+            let [Some((_, a)), Some((_, b))] = [points.get(&a), points.get(&b)] else {
+                return Err(issue("both segment endpoints must exist".into()));
+            };
+            measured_length(*a, *b).map_err(|e| issue(e.to_string()))?;
+        }
         // Verify structural independence separately from numeric satisfaction.
         // Each fixed coordinate shares a single absolute reference. Insert
         // dimension rows last so reordering a file cannot hide a redundant
