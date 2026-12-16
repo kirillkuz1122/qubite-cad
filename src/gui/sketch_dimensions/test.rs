@@ -338,6 +338,9 @@ fn workbench_dimensions_visual_proof() {
     let plate = dir.join("plate");
     let bore = dir.join("bore");
     let skew = dir.join("skew");
+    let aligned = dir.join("aligned");
+    fs::create_dir_all(&aligned).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).aligned_triangle_workflow(&aligned, true);
     fs::create_dir_all(&skew).unwrap();
     WorkbenchTest::new(1366, 840, Some(Proof::new())).square_rough_outline(&skew, true);
     fs::create_dir_all(&plate).unwrap();
@@ -727,4 +730,191 @@ fn workbench_dimensions_manual_axis_cannot_override_a_driver() {
     test.key(Key::Z, Modifiers::COMMAND);
     assert!(test.contains("Степеней свободы: 7"));
     assert_eq!(test.app.sketch().unwrap().entities, original);
+}
+
+impl WorkbenchTest {
+    fn assert_aligned_callout(&self, text: &str, world_start: [f64; 2], world_end: [f64; 2]) {
+        let canvas = self.sketch_canvas();
+        let session = self.app.sketch.as_ref().unwrap();
+        let [start, end] = [world_start, world_end].map(|p| session.to_screen(canvas, p));
+        let tangent = (end - start).normalized();
+        let normal = tangent.rot90();
+        // A projection can show a correct number while drawing the wrong
+        // witness. Check the actual strokes emitted in this RawInput frame.
+        assert!(tangent.x.abs() > 0.25 && tangent.y.abs() > 0.25);
+        let label = self.text_point(text).expect("visible aligned callout");
+        let off = (label - start.lerp(end, 0.5)).dot(normal);
+        assert!(
+            off.abs() > 16.0,
+            "the callout needs a visible perpendicular offset"
+        );
+        let [a, b] = [start, end].map(|p| p + normal * off);
+        fn has_segment(shape: &Shape, a: Pos2, b: Pos2) -> bool {
+            let same = |p: Pos2, q: Pos2| p.distance(q) < 2.0;
+            match shape {
+                Shape::LineSegment { points: [x, y], .. } => {
+                    (same(*x, a) && same(*y, b)) || (same(*x, b) && same(*y, a))
+                }
+                Shape::Vec(children) => children.iter().any(|child| has_segment(child, a, b)),
+                _ => false,
+            }
+        }
+        let sees = |p, q| {
+            self.full
+                .shapes
+                .iter()
+                .any(|clipped| has_segment(&clipped.shape, p, q))
+        };
+        assert!(
+            sees(a, b),
+            "dimension line should be parallel to the picked hypotenuse"
+        );
+        let outward = normal * off.signum();
+        assert!(sees(start + outward * 4.0, a + outward * 5.0));
+        assert!(sees(end + outward * 4.0, b + outward * 5.0));
+    }
+
+    fn triangle(&self, height: f64) {
+        let expected = [[0., 0.], [30., 0.], [30., height]];
+        let entities = &self.app.sketch().unwrap().entities;
+        assert_eq!(entities.len(), 3);
+        for (i, e) in entities.iter().enumerate() {
+            let SketchEntity::Line { p0, p1 } = e else {
+                panic!("three drawn lines")
+            };
+            for (actual, expected) in [(p0, expected[i]), (p1, expected[(i + 1) % 3])] {
+                assert!(
+                    (actual[0] - expected[0]).abs() < 1e-9
+                        && (actual[1] - expected[1]).abs() < 1e-9,
+                    "{actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    fn aligned_triangle_workflow(&mut self, dir: &Path, proof: bool) {
+        use crate::exact_sketch::relations::Relation;
+
+        let shots = proof.then_some(dir);
+        self.click_text("Создать эскиз");
+        self.key(Key::L, Modifiers::NONE);
+        let vertices = [[0., 0.], [30., 0.], [30., 40.]];
+        for i in 0..3 {
+            self.click_sketch(vertices[i]);
+            self.click_sketch(vertices[(i + 1) % 3]);
+        }
+        self.triangle(40.);
+        self.key(Key::F, Modifiers::NONE);
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 2"));
+        self.click_sketch([15., 20.]);
+        assert!(self.contains("По осям"));
+        assert!(self.contains("Горизонталь") && self.contains("Вертикаль"));
+        self.click_text("Длина отрезка");
+        let placement = [11.8, 22.2];
+        let pointer = self
+            .app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .to_screen(self.sketch_canvas(), placement);
+        self.pass(vec![Event::PointerMoved(pointer)]);
+        self.assert_aligned_callout("L 50 мм", [0., 0.], [30., 40.]);
+        // Switching back shows the Y/X projection without a solve or a
+        // dimension. Only the separately confirmed Length removes a DoF.
+        self.click_text("По осям");
+        self.pass(vec![Event::PointerMoved(pointer)]);
+        assert!(!self.contains("L 50 мм"));
+        assert!(self.contains("40 мм"));
+        assert!(self.contains("Степеней свободы: 2"));
+        self.click_text("Длина отрезка");
+        self.pass(vec![Event::PointerMoved(pointer)]);
+        self.assert_aligned_callout("L 50 мм", [0., 0.], [30., 40.]);
+        self.shot(shots, "01-aligned-preview");
+        self.click_sketch(placement);
+        assert!(self.contains("Длина отрезка · Enter подтвердить"));
+        self.submit_mm("50");
+        self.triangle(40.);
+        assert!(self.contains("Степеней свободы: 1"));
+        assert!(!self.contains(LOCKED));
+        self.assert_aligned_callout("L 50 мм", [0., 0.], [30., 40.]);
+        self.shot(shots, "02-length-but-unlocked");
+        // Existing axis projection, not a second true-length command.
+        self.place_dimension([14., 0.], [14., -6.], "30");
+        self.triangle(40.);
+        assert!(self.contains(LOCKED));
+        assert!(self.contains("30 мм"));
+        self.key(Key::F, Modifiers::NONE);
+        self.shot(shots, "03-defined-with-axis");
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - 3000.).abs() < 1e-7);
+
+        let path = self.save_and_reopen_plate(dir);
+        let before = fs::read(&path).unwrap();
+        let snapshot = self.app.part().unwrap().to_value().unwrap();
+        let number = |part: &Part| {
+            exact(part)
+                .relations
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .find_map(|r| match r {
+                    Relation::Length { id, line, mm } => Some((*id, *line, *mm)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let length = number(self.app.part().unwrap());
+        assert_eq!(length.2, 50.0);
+        assert!(self.contains("L 50 мм"));
+        self.key(Key::D, Modifiers::NONE);
+        self.click_sketch([15., 20.]);
+        assert!(
+            self.contains("Горизонталь")
+                && self.contains("Вертикаль")
+                && self.contains("Длина отрезка")
+        );
+        self.key(Key::Escape, Modifiers::NONE);
+        self.key(Key::Escape, Modifiers::NONE);
+        self.edit_by_label("L 50 мм");
+        self.submit_mm("60");
+        let height = 2700.0_f64.sqrt();
+        self.triangle(height);
+        assert!(self.contains(LOCKED));
+        self.assert_aligned_callout("L 60 мм", [0., 0.], [30., height]);
+        self.shot(shots, "04-edited-angle-and-witness");
+
+        self.click_text("L 60 мм");
+        self.submit_mm("29"); // fixed local X already exceeds this length
+        assert!(self.app.sketch.as_ref().unwrap().message.is_some());
+        self.triangle(height);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), snapshot);
+        self.key(Key::Escape, Modifiers::NONE);
+        self.click_text("L 60 мм");
+        self.click_text("Удалить размер");
+        self.triangle(height);
+        assert!(self.contains("Степеней свободы: 1"));
+        assert!(!self.contains(LOCKED));
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains(LOCKED));
+        assert!(self.contains("L 60 мм"));
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        self.click_text("Применить размеры");
+        self.key(Key::S, Modifiers::COMMAND);
+        let updated = Part::from_file(&path).unwrap();
+        assert_eq!(number(&updated), (length.0, length.1, 60.0));
+        assert!((updated.evaluate().unwrap().volume() - 75.0 * height).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn workbench_dimensions_true_length_of_sloped_edge_is_not_a_projection() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1250, 850, None).aligned_triangle_workflow(&dir.0, false);
 }

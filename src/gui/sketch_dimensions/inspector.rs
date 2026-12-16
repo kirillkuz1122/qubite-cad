@@ -15,12 +15,15 @@ impl SketchSession {
             }
             Phase::Pick => "Отрезок, окружность или две точки".into(),
             Phase::FirstPoint(_) => "Укажите вторую точку".into(),
+            Phase::Place(Reference::Length(_)) => {
+                "Длина вдоль отрезка · щёлкните, где поставить".into()
+            }
             Phase::Place(Reference::Curve(id))
                 if self
                     .model()
                     .is_some_and(|m| matches!(m.curves[id], Curve::Line { .. })) =>
             {
-                "Поставьте размер, выберите параллель или связь справа".into()
+                "Поставьте размер по оси или выберите другой способ справа".into()
             }
             Phase::Place(_) => "Щёлкните, где поставить размер".into(),
             Phase::Fix => "Укажите точку фиксации · повторно: снять".into(),
@@ -55,16 +58,53 @@ impl SketchSession {
         }
     }
 
+    fn selected_dimension_line(&self) -> Option<(CurveId, bool)> {
+        let Phase::Place(reference) = self.dimensions.phase else {
+            return None;
+        };
+        let (line, aligned) = match reference {
+            Reference::Curve(line) => (line, false),
+            Reference::Length(line) => (line, true),
+            Reference::Pair(..) => return None,
+        };
+        self.model()
+            .is_some_and(|model| matches!(model.curves[&line], Curve::Line { .. }))
+            .then_some((line, aligned))
+    }
+
+    /// A true length is an explicit alternative to horizontal/vertical
+    /// measurements. It is not chosen from cursor angle or inferred H/V.
+    fn line_dimension_choices(&mut self, ui: &mut egui::Ui, c: StudioColors) {
+        let Some((line, aligned)) = self.selected_dimension_line() else {
+            return;
+        };
+        workbench::eyebrow(ui, "ТИП РАЗМЕРА", c);
+        ui.horizontal_wrapped(|ui| {
+            let projection = ui
+                .selectable_label(!aligned, "По осям")
+                .on_hover_text("Проекция по оси эскиза. Выносите вверх/вниз или в сторону.");
+            let length = ui
+                .selectable_label(aligned, "Длина отрезка")
+                .on_hover_text("Истинная длина вдоль отрезка. Не проекция и не выравнивание.");
+            if (projection.clicked() && aligned) || (length.clicked() && !aligned) {
+                self.message = None;
+                self.dimensions.phase = Phase::Place(if aligned {
+                    Reference::Curve(line)
+                } else {
+                    Reference::Length(line)
+                });
+            }
+        });
+    }
+
     /// The selected edge can take a geometric relation instead of a
     /// dimension. Never infer intent from a small angle in a rough sketch.
     fn axis_choices(&mut self, ui: &mut egui::Ui, c: StudioColors) {
-        let Phase::Place(Reference::Curve(line)) = self.dimensions.phase else {
+        let Some((line, _)) = self.selected_dimension_line() else {
             return;
         };
         let Some(model) = self.model() else { return };
-        if !matches!(model.curves[&line], Curve::Line { .. }) {
-            return;
-        }
+        workbench::eyebrow(ui, "ГЕОМЕТРИЧЕСКИЕ СВЯЗИ", c);
         let current = model.zero_projection(line);
         let mut chosen = None;
         let options = [
@@ -186,6 +226,7 @@ impl SketchSession {
                 self.choose_tool(SketchTool::Dimension);
             }
         } else {
+            self.line_dimension_choices(ui, c);
             self.axis_choices(ui, c);
             ui.horizontal_wrapped(|ui| {
                 let fix = matches!(self.dimensions.phase,Phase::Fix);
@@ -278,9 +319,7 @@ impl SketchSession {
                                 let offset = self
                                     .model()
                                     .unwrap()
-                                    .offsets
-                                    .get(&driver.id)
-                                    .map(|offset| *offset * self.px_per_mm)
+                                    .placed_label_offset(*driver, self.px_per_mm)
                                     .unwrap_or_else(|| {
                                         self.default_offset(ui.max_rect(), driver.target)
                                     });

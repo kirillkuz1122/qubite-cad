@@ -5,7 +5,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, bad,
-    constraints::{Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, span_matches, valid_span},
+    constraints::{
+        Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, lengths, span_matches, valid_span,
+    },
     valid_coord, valid_radius,
 };
 use crate::error::CadError;
@@ -59,6 +61,11 @@ pub enum Relation {
         axis: Axis,
         delta_mm: f64,
     },
+    Length {
+        id: RelationId,
+        line: CurveId,
+        mm: f64,
+    },
     Radius {
         id: RelationId,
         circle: CurveId,
@@ -74,6 +81,7 @@ impl Relation {
             | Self::Vertical { id, .. }
             | Self::Dimension { id, .. }
             | Self::PointDimension { id, .. }
+            | Self::Length { id, .. }
             | Self::Radius { id, .. } => id,
         }
     }
@@ -107,6 +115,7 @@ impl Relation {
                 axis,
                 delta_mm,
             },
+            Self::Length { line, mm, .. } => Constraint::Length { line, mm },
             Self::Radius { circle, mm, .. } => Constraint::Radius { circle, mm },
         }
     }
@@ -150,7 +159,8 @@ impl ExactSketch {
             let line = match relation {
                 Relation::Horizontal { line, .. }
                 | Relation::Vertical { line, .. }
-                | Relation::Dimension { line, .. } => line,
+                | Relation::Dimension { line, .. }
+                | Relation::Length { line, .. } => line,
                 Relation::Fixed { .. } | Relation::PointDimension { .. } => continue,
                 Relation::Radius { circle, .. } => {
                     if !matches!((old.get(&circle),new.get(&circle)),
@@ -235,6 +245,8 @@ impl ExactSketch {
             std::array::from_fn(|_| EqualityClasses::new(world + 1));
         let mut dimensions = Vec::new();
         let mut radii = BTreeSet::new();
+        let mut length_rows = Vec::new();
+        let mut length_pairs = BTreeSet::new();
         for &relation in &relations.items {
             let id = relation.id();
             let issue = |message: String| bad(format!("saved relation #{}: {message}", id.0));
@@ -288,6 +300,31 @@ impl ExactSketch {
                         )));
                     }
                 }
+                Constraint::Length { line, mm } => {
+                    let Some(Curve::Line { start, end, .. }) = curves.get(&line) else {
+                        return Err(issue(format!("curve #{} is not a straight line", line.0)));
+                    };
+                    let (i, a) = xy(*start)?;
+                    let (j, b) = xy(*end)?;
+                    if !lengths::valid_mm(mm) || !lengths::matches([a, b], mm) {
+                        return Err(issue(format!(
+                            "line #{} requires true length {mm} mm; found {} mm",
+                            line.0,
+                            (b[0] - a[0]).hypot(b[1] - a[1])
+                        )));
+                    }
+                    if !length_pairs.insert([i.min(j), i.max(j)]) {
+                        return Err(issue("duplicate true length on the same endpoints".into()));
+                    }
+                    if length_rows.len() >= lengths::MAX_LENGTHS {
+                        return Err(issue("too many true-length constraints".into()));
+                    }
+                    length_rows.push(lengths::Equation {
+                        line,
+                        pair: [i, j],
+                        mm,
+                    });
+                }
                 Constraint::Radius { circle, mm } => {
                     let Some(Curve::Circle { center, radius, .. }) = curves.get(&circle) else {
                         return Err(issue(format!("curve #{} is not a circle", circle.0)));
@@ -331,6 +368,20 @@ impl ExactSketch {
                     id.0
                 )));
             }
+        }
+        if !length_rows.is_empty() {
+            let fixed = rank.each_mut().map(|axis| axis.root(world));
+            let groups: Vec<_> = (0..self.points.len())
+                .map(|i| {
+                    std::array::from_fn(|a| {
+                        let group = rank[a].root(i);
+                        (group != fixed[a]).then_some(group)
+                    })
+                })
+                .collect();
+            let mut xy: Vec<_> = self.points.iter().map(|p| p.xy).collect();
+            lengths::run(&mut xy, &groups, &length_rows, lengths::Mode::Verify)
+                .map_err(|error| bad(error.to_string()))?;
         }
         Ok(())
     }

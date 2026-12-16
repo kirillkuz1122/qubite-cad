@@ -23,6 +23,11 @@ pub enum RelationEdit {
         axis: Axis,
         mm: f64,
     },
+    /// A true Euclidean length, not an X/Y projection.
+    AddLength {
+        line: CurveId,
+        mm: f64,
+    },
     /// Literal radius, not diameter.
     AddRadius {
         circle: CurveId,
@@ -56,6 +61,8 @@ impl RelationEdit {
                     | Relation::PointDimension { delta_mm, .. } => {
                         *delta_mm = magnitude(mm)?.copysign(*delta_mm)
                     }
+                    Relation::Length { mm: len, .. } if lengths::valid_mm(mm) => *len = mm,
+                    Relation::Length { .. } => return Err(bad("invalid straight-line length")),
                     Relation::Radius { mm: radius, .. } if valid_radius(mm) => *radius = mm,
                     Relation::Radius { .. } => return Err(bad("invalid circle radius")),
                     _ => return Err(bad(format!("relation #{} is not a dimension", target.0))),
@@ -116,6 +123,12 @@ impl RelationEdit {
                     axis,
                     delta_mm: magnitude(mm)?.copysign(delta),
                 }
+            }
+            Self::AddLength { line, mm } => {
+                if !lengths::valid_mm(mm) {
+                    return Err(bad("invalid straight-line length"));
+                }
+                Relation::Length { id, line, mm }
             }
             Self::AddRadius { circle, mm } => {
                 if !valid_radius(mm) {
@@ -264,6 +277,20 @@ impl ExactSketch {
                             "projection of points #{} and #{} is already determined or unavailable",
                             start.0, end.0
                         )));
+                    }
+                    true
+                }
+                RelationEdit::AddLength { line, .. } => {
+                    // Resolve the new row in the actual chart, which
+                    // distinguishes an impossible span from a dependent
+                    // one. A singular result is never accepted as locked.
+                    if draft
+                        .relations
+                        .iter()
+                        .flat_map(|s| &s.items)
+                        .any(|r| matches!(r,Relation::Length{line:prior,..} if *prior==line))
+                    {
+                        return Err(bad("line already has an accepted true length"));
                     }
                     true
                 }
