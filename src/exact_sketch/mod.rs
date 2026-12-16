@@ -5,6 +5,7 @@
 //! expressions are resolved by Part before this module validates the wire.
 
 mod angles;
+mod arcs;
 pub mod constraints;
 mod geometry;
 pub mod relations;
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CadError;
 
 pub use self::angles::{MAX_ANGLE_DEGREES, MIN_ANGLE_DEGREES, StraightCorner};
+pub use self::arcs::ArcSide;
 use self::geometry::{intersections, point_inside};
 
 pub const MAX_POINTS: usize = 512;

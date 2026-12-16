@@ -4,7 +4,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, angles, bad,
+    ArcSide, Curve, CurveId, ExactSketch, MAX_CURVES, MAX_HOLES, MAX_POINTS, PointId, angles, arcs,
+    bad,
     constraints::{
         Axis, Constraint, EqualityClasses, MAX_CONSTRAINTS, nonlinear, span_matches, valid_span,
     },
@@ -78,6 +79,13 @@ pub enum Relation {
         circle: CurveId,
         mm: f64,
     },
+    /// Radius of the existing regular minor branch of a three-point arc.
+    ArcRadius {
+        id: RelationId,
+        arc: CurveId,
+        mm: f64,
+        side: ArcSide,
+    },
 }
 
 impl Relation {
@@ -90,7 +98,8 @@ impl Relation {
             | Self::PointDimension { id, .. }
             | Self::Length { id, .. }
             | Self::Angle { id, .. }
-            | Self::Radius { id, .. } => id,
+            | Self::Radius { id, .. }
+            | Self::ArcRadius { id, .. } => id,
         }
     }
 
@@ -137,6 +146,7 @@ impl Relation {
                 signed_deg,
             },
             Self::Radius { circle, mm, .. } => Constraint::Radius { circle, mm },
+            Self::ArcRadius { arc, mm, side, .. } => Constraint::ArcRadius { arc, mm, side },
         }
     }
 }
@@ -160,8 +170,8 @@ pub(super) fn deserialize_present<'de, D: Deserializer<'de>>(
 }
 
 impl ExactSketch {
-    // Preserve unordered H/V endpoints, ordered dimension endpoints, and
-    // circle centres. A generic edit must not silently retarget a driver.
+    // Preserve unordered H/V endpoints, ordered dimension endpoints,
+    // circle centres and driving arc anchors. Generic edits cannot retarget.
     pub(crate) fn preserve_bound_line_endpoints(&self, replacement: &Self) -> Result<(), CadError> {
         let Some(relations) = &self.relations else {
             return Ok(());
@@ -199,6 +209,16 @@ impl ExactSketch {
                     }
                     continue;
                 }
+                Relation::ArcRadius { arc, .. } => {
+                    if arcs::anchors(&old, arc) != arcs::anchors(&new, arc) {
+                        return Err(bad(format!(
+                            "saved relation #{}: bound arc #{} anchors cannot be replaced by a feature edit",
+                            relation.id().0,
+                            arc.0
+                        )));
+                    }
+                    continue;
+                }
                 Relation::Radius { circle, .. } => {
                     if !matches!((old.get(&circle),new.get(&circle)),
                         (Some(Curve::Circle {center:a,..}),Some(Curve::Circle {center:b,..})) if a==b)
@@ -227,7 +247,8 @@ impl ExactSketch {
     }
 
     /// Verify the saved equalities against the already-resolved coordinates.
-    /// No solver or OCCT is used, including for suppressed features.
+    /// Use a non-projecting rank check, never an iterative solve or OCCT,
+    /// including for suppressed features.
     pub fn validate_relations(&self) -> Result<(), CadError> {
         let Some(relations) = &self.relations else {
             return Ok(());
@@ -285,6 +306,7 @@ impl ExactSketch {
         let mut nonlinear_rows = Vec::new();
         let mut length_pairs = BTreeSet::new();
         let mut angle_pairs = BTreeSet::new();
+        let mut arc_radii = BTreeSet::new();
         for &relation in &relations.items {
             let id = relation.id();
             let issue = |message: String| bad(format!("saved relation #{}: {message}", id.0));
@@ -355,9 +377,7 @@ impl ExactSketch {
                         return Err(issue("duplicate true length on the same endpoints".into()));
                     }
                     if nonlinear_rows.len() >= nonlinear::MAX_NONLINEAR_ROWS {
-                        return Err(issue(
-                            "too many combined length and angle constraints".into(),
-                        ));
+                        return Err(issue("too many combined nonlinear constraints".into()));
                     }
                     nonlinear_rows.push(nonlinear::Equation::Length {
                         line,
@@ -384,14 +404,38 @@ impl ExactSketch {
                         )));
                     }
                     if nonlinear_rows.len() >= nonlinear::MAX_NONLINEAR_ROWS {
-                        return Err(issue(
-                            "too many combined length and angle constraints".into(),
-                        ));
+                        return Err(issue("too many combined nonlinear constraints".into()));
                     }
                     nonlinear_rows.push(nonlinear::Equation::Angle {
                         sides: corner.lines(),
                         points: [i, j, k],
                         signed_deg,
+                    });
+                }
+                Constraint::ArcRadius { arc, mm, side } => {
+                    if !arc_radii.insert(arc) {
+                        return Err(issue(format!("duplicate driving radius on arc #{}", arc.0)));
+                    }
+                    let [a, t, b] = arcs::isolated_anchors(&curves, arc)
+                        .map_err(|reason| issue(reason.into()))?;
+                    let [(i, a), (j, t), (k, b)] = [xy(a)?, xy(t)?, xy(b)?];
+                    let positions = [a, t, b];
+                    if !arcs::valid_target(positions, mm)
+                        || !arcs::sample(positions, side).is_some_and(|sample| sample.accepts(mm))
+                    {
+                        return Err(issue(format!(
+                            "arc #{} requires radius {mm} mm on its original regular minor branch",
+                            arc.0
+                        )));
+                    }
+                    if nonlinear_rows.len() >= nonlinear::MAX_NONLINEAR_ROWS {
+                        return Err(issue("too many combined nonlinear constraints".into()));
+                    }
+                    nonlinear_rows.push(nonlinear::Equation::ArcRadius {
+                        arc,
+                        points: [i, j, k],
+                        mm,
+                        side,
                     });
                 }
                 Constraint::Radius { circle, mm } => {

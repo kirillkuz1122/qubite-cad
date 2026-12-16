@@ -909,6 +909,7 @@ fn distance_to_segment(point: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
     (point[0] - cx).hypot(point[1] - cy)
 }
 
+#[derive(Debug)]
 struct DraftArc {
     center: [f64; 2],
     radius: f64,

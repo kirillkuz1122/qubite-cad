@@ -338,6 +338,9 @@ fn workbench_dimensions_visual_proof() {
     let plate = dir.join("plate");
     let bore = dir.join("bore");
     let skew = dir.join("skew");
+    let radius = dir.join("radius");
+    fs::create_dir_all(&radius).unwrap();
+    WorkbenchTest::new(1366, 840, Some(Proof::new())).cap_radius_workflow(&radius, true);
     let angular = dir.join("angular");
     fs::create_dir_all(&angular).unwrap();
     WorkbenchTest::new(1366, 840, Some(Proof::new())).angular_workflow(&angular, true);
@@ -1208,4 +1211,251 @@ fn workbench_dimensions_angle_rejects_collinear_adjacent_edges_without_mutation(
     test.click_sketch([10., -12.]);
     test.submit_mm("25");
     assert!(test.contains("25 мм"));
+}
+
+impl WorkbenchTest {
+    fn start_arc_cap(&mut self, through: [f64; 2]) {
+        self.click_text("Создать эскиз");
+        self.key(Key::L, Modifiers::NONE);
+        self.click_sketch([0., 0.]);
+        self.click_sketch([40., 0.]);
+        self.key(Key::A, Modifiers::NONE);
+        self.click_sketch([0., 0.]);
+        self.click_sketch(through);
+        self.click_sketch([40., 0.]);
+        assert_eq!(self.app.sketch().unwrap().counts(), (1, 0, 1));
+    }
+
+    fn assert_arc_cap(&self, r: f64) {
+        let h = r - (r * r - 400.0).sqrt();
+        let entities = &self.app.sketch().unwrap().entities;
+        let ends = |a: [f64; 2], b: [f64; 2]| {
+            (a == [0., 0.] && b == [40., 0.]) || (a == [40., 0.] && b == [0., 0.])
+        };
+        let line = entities
+            .iter()
+            .any(|entity| matches!(*entity,SketchEntity::Line{p0,p1} if ends(p0,p1)));
+        let arc = entities.iter().any(|entity| {
+            matches!(*entity,SketchEntity::Arc{start,through,end} if ends(start,end)
+            && (through[0]-20.).abs()<1e-8 && (through[1]-h).abs()<1e-8)
+        });
+        assert_eq!(entities.len(), 2);
+        assert!(
+            line && arc,
+            "expected fixed chord, bisector and sagitta {h}, got {entities:?}"
+        );
+    }
+
+    fn assert_arc_radius_witness(&self, r: f64) {
+        let session = self.app.sketch.as_ref().unwrap();
+        let cr = self.sketch_canvas();
+        let cy = -(r * r - 400.0).sqrt();
+        let [a, b, o, top] =
+            [[0., 0.], [40., 0.], [20., cy], [20., cy + r]].map(|p| session.to_screen(cr, p));
+        let r_px = o.distance(top);
+        fn visit(
+            shape: &Shape,
+            lo_x: f32,
+            hi_x: f32,
+            lo_y: f32,
+            hi_y: f32,
+            o: Pos2,
+            r_px: f32,
+        ) -> bool {
+            match shape {
+                Shape::Vec(children) => children
+                    .iter()
+                    .any(|s| visit(s, lo_x, hi_x, lo_y, hi_y, o, r_px)),
+                Shape::LineSegment { points, .. } => {
+                    let [aa, bb] = *points;
+                    let [start, touch] = if aa.distance(o) < bb.distance(o) {
+                        [aa, bb]
+                    } else {
+                        [bb, aa]
+                    };
+                    start.distance(o) < 1.0
+                        && (touch.distance(o) - r_px).abs() < 1.0
+                        && (lo_x - 1.0..=hi_x + 1.0).contains(&touch.x)
+                        && (lo_y - 1.0..=hi_y + 1.0).contains(&touch.y)
+                }
+                _ => false,
+            }
+        }
+        assert!(
+            self.full
+                .shapes
+                .iter()
+                .any(|s| visit(&s.shape, a.x, b.x, top.y, a.y, o, r_px)),
+            "the painted radius must end on the visible sweep of the true arc"
+        );
+    }
+
+    fn cap_radius_workflow(&mut self, dir: &Path, proof: bool) {
+        use crate::exact_sketch::relations::Relation;
+        let shots = proof.then_some(dir);
+        let volume = |r: f64| {
+            let a = 20.0;
+            let c = (r * r - a * a).sqrt();
+            5.0 * (r * r * (c / r).acos() - a * c)
+        };
+        self.start_arc_cap([20., 10.]);
+        self.key(Key::D, Modifiers::NONE);
+        assert!(self.contains("Степеней свободы: 3"));
+        let before = self.app.sketch().unwrap().entities.clone();
+        // Same analytic circle, but nowhere on its painted three-point sweep.
+        self.click_sketch([20., -40.]);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|s| s.contains("Укажите"))
+        );
+        assert!(!self.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
+        assert_eq!(self.app.sketch().unwrap().entities, before);
+        let flank = [8., 481.0_f64.sqrt() - 15.0];
+        self.click_sketch(flank);
+        assert!(self.contains("Радиус дуги · щёлкните, где поставить R"));
+        self.click_sketch([12., 17.]);
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|s| s.contains("закрепите оба конца"))
+        );
+        assert_eq!(self.app.sketch().unwrap().entities, before);
+        self.place_dimension([17., 0.], [18., -5.], "40");
+        assert!(self.contains("Степеней свободы: 2"));
+        self.key(Key::F, Modifiers::NONE);
+        self.click_sketch(flank);
+
+        // Place the callout where a radial ray would intersect the hidden
+        // complement. The witness instead attaches to the painted sweep.
+        let hidden = self
+            .app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .to_screen(self.sketch_canvas(), [0., -5.]);
+        self.pass(vec![Event::PointerMoved(hidden)]);
+        self.assert_arc_radius_witness(25.);
+        self.click_sketch([9., 16.]);
+        assert!(self.contains("Радиус дуги · Enter подтвердить"));
+        self.submit_mm("25");
+        assert!(self.contains("R 25 мм") && !self.contains("Ø 25 мм"));
+        self.assert_arc_radius_witness(25.);
+        assert!(self.contains("Степеней свободы: 1"));
+        assert!(!self.contains(LOCKED));
+        self.shot(shots, "01-radius-still-free");
+        self.click_sketch([0., 0.]);
+        self.place_dimension([20., 10.], [26., 20.], "20");
+        self.assert_arc_cap(25.);
+        assert!(self.contains(LOCKED));
+        self.shot(shots, "02-bisector-and-radius");
+        self.key(Key::E, Modifiers::NONE);
+        assert!(is_preview(self));
+        self.click_text("Применить");
+        assert!((self.app.volume().unwrap() - volume(25.)).abs() < 1e-6);
+
+        let path = self.save_and_reopen_plate(dir);
+        let bytes = fs::read(&path).unwrap();
+        if proof {
+            fs::write(dir.join("arc-radius-25-before-edit.json"), &bytes).unwrap();
+        }
+        let part = self.app.part().unwrap().to_value().unwrap();
+        let r_driver = |p: &Part| {
+            exact(p)
+                .relations
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .find_map(|r| match *r {
+                    Relation::ArcRadius { id, arc, mm, side } => Some((id, arc, mm, side)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let before = r_driver(self.app.part().unwrap());
+        assert_eq!(before.2, 25.);
+        assert!(self.contains("R 25 мм"));
+        self.edit_by_label("R 25 мм");
+        self.submit_mm("30");
+        self.assert_arc_cap(30.);
+        self.assert_arc_radius_witness(30.);
+        assert!(self.contains("R 30 мм") && self.contains(LOCKED));
+        self.shot(shots, "03-reopened-with-r30");
+        self.click_text("R 30 мм");
+        self.submit_mm("19");
+        assert!(
+            self.app
+                .sketch
+                .as_ref()
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|s| s.contains("половины хорды"))
+        );
+        self.assert_arc_cap(30.);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(self.app.part().unwrap().to_value().unwrap(), part);
+        self.key(Key::Escape, Modifiers::NONE);
+        self.click_text("R 30 мм");
+        self.click_text("Удалить размер");
+        assert!(self.contains("Степеней свободы: 1"));
+        self.assert_arc_cap(30.);
+        self.key(Key::Z, Modifiers::COMMAND);
+        assert!(self.contains(LOCKED) && self.contains("R 30 мм"));
+        self.key(Key::Enter, Modifiers::NONE);
+        assert!(is_preview(self));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        self.click_text("Применить размеры");
+        self.key(Key::S, Modifiers::COMMAND);
+        let updated = Part::from_file(&path).unwrap();
+        assert_eq!(r_driver(&updated), (before.0, before.1, 30., before.3));
+        assert!((updated.evaluate().unwrap().volume() - volume(30.)).abs() < 1e-6);
+        assert_eq!(
+            exact(&updated)
+                .constraint_state(&[])
+                .unwrap()
+                .degrees_of_freedom,
+            0
+        );
+    }
+}
+
+#[test]
+fn workbench_dimensions_radius_arc_preserves_chord_across_native_edit_and_reopen() {
+    let dir = GuardFixture::new();
+    WorkbenchTest::new(1250, 850, None).cap_radius_workflow(&dir.0, false);
+}
+
+#[test]
+fn workbench_dimensions_radius_arc_does_not_offer_driving_mode_on_major_sweep() {
+    let mut test = WorkbenchTest::new(1200, 800, None);
+    test.start_arc_cap([20., 30.]);
+    test.key(Key::D, Modifiers::NONE);
+    let before = test.app.sketch().unwrap().entities.clone();
+    test.click_sketch([
+        26.,
+        8.333333333333333 + ((65.0_f64 / 3.0).powi(2) - 36.0).sqrt(),
+    ]);
+    assert!(test.contains("Радиус дуги · щёлкните, где поставить R"));
+    test.click_sketch([29., 38.]);
+    assert!(
+        test.app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .is_some_and(|s| s.contains("большой дуги"))
+    );
+    assert!(!test.ctx.memory(|m| m.has_focus(egui::Id::unique(FIELD))));
+    assert_eq!(test.app.sketch().unwrap().entities, before);
 }

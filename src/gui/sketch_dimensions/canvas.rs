@@ -1,5 +1,5 @@
 //! Screen-space dimensions: witness lines are projected onto sketch-local
-//! X/Y or align to the selected edge, with radial diameter leaders and
+//! X/Y or align to the selected edge, with radius/diameter leaders and
 //! angle arcs. The same layout drives both painting and hit-testing.
 
 use super::*;
@@ -12,6 +12,7 @@ fn measured(target: Target, value: f64) -> String {
     let number = formatted.trim_end_matches('0').trim_end_matches('.');
     let prefix = match target {
         Target::Diameter(_) => "Ø ",
+        Target::ArcRadius(_) => "R ",
         Target::Length(_) => "L ",
         _ => "",
     };
@@ -64,6 +65,44 @@ pub(super) fn arrow(painter: &Painter, tip: Pos2, towards: Pos2, color: Color32)
     ));
 }
 
+impl ArcDraft {
+    fn point_on_sweep(&self, fraction: f64) -> [f64; 2] {
+        let arc = &self.geometry;
+        let theta = arc.start_angle + fraction * arc.sweep;
+        [
+            arc.center[0] + arc.radius * theta.cos(),
+            arc.center[1] + arc.radius * theta.sin(),
+        ]
+    }
+
+    /// Snap the witness ray to the displayed sweep, never to the invisible
+    /// remainder of the circle. Prefer an interior point over an end anchor.
+    fn radius_touch(&self, world: [f64; 2]) -> [f64; 2] {
+        let arc = &self.geometry;
+        let [x, y] = arc.center;
+        let dx = world[0] - x;
+        let dy = world[1] - y;
+        let theta = if dx.hypot(dy) > 1e-9 {
+            dy.atan2(dx)
+        } else {
+            (self.through[1] - y).atan2(self.through[0] - x)
+        };
+        let angle = if arc.contains_angle(theta) {
+            theta
+        } else {
+            let start = arc.start_angle;
+            let end = start + arc.sweep;
+            let fraction = if (start - theta).cos() >= (end - theta).cos() {
+                0.08
+            } else {
+                0.92
+            };
+            start + arc.sweep * fraction
+        };
+        [x + arc.radius * angle.cos(), y + arc.radius * angle.sin()]
+    }
+}
+
 enum Witness {
     Span {
         anchors: [Pos2; 2],
@@ -71,6 +110,10 @@ enum Witness {
         diameter: bool,
     },
     Angle(AngleArc),
+    Radius {
+        center: Pos2,
+        touch: Pos2,
+    },
 }
 
 struct Callout {
@@ -86,6 +129,26 @@ impl Callout {
         let at = self.label.center();
         let (anchors, tips, diameter) = match &self.witness {
             Witness::Angle(arc) => return arc.draw(painter, stroke, color, self.label),
+            Witness::Radius { center, touch } => {
+                let radial = (*touch - *center).normalized();
+                painter.line_segment(
+                    [*center, *touch],
+                    Stroke::new(1.0, color.gamma_multiply(0.57)),
+                );
+                for axis in [vec2(1.0, 0.0), vec2(0.0, 1.0)] {
+                    painter.line_segment([*center - 3.5 * axis, *center + 3.5 * axis], stroke);
+                }
+                if !self.label.contains(*touch) {
+                    painter.line_segment([*touch, at], stroke);
+                }
+                let sign = if (at - *touch).dot(radial) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                arrow(painter, *touch, *touch + 12.0 * sign * radial, color);
+                return;
+            }
             Witness::Span {
                 anchors,
                 tips,
@@ -173,6 +236,19 @@ impl SketchSession {
             let [a, o, b] = self.corner_screen(rect, corner);
             return Placement::Arc((0.50 * a.distance(o).min(b.distance(o))).clamp(52.0, 98.0));
         }
+        if let Target::ArcRadius(id) = target {
+            let arc = &self.model().unwrap().arcs[&id];
+            let center = self.to_screen(rect, arc.geometry.center);
+            let through = self.to_screen(rect, arc.through);
+            // Prefer a flank instead of the bisector so the R leader does
+            // not cover a separate dimension to the through point.
+            let tip = [0.35, 0.65]
+                .map(|f| self.to_screen(rect, arc.point_on_sweep(f)))
+                .into_iter()
+                .max_by(|a, b| a.x.total_cmp(&b.x).then_with(|| b.y.total_cmp(&a.y)))
+                .unwrap();
+            return Placement::Offset(tip + (tip - center).normalized() * 55.0 - through);
+        }
         Placement::Offset(self.default_linear_offset(rect, target))
     }
 
@@ -201,7 +277,7 @@ impl SketchSession {
                 };
                 normal * (62.0 * side)
             }
-            Target::Angle(_) => unreachable!("angles use a radial placement"),
+            Target::Angle(_) | Target::ArcRadius(_) => unreachable!("use the radial placement"),
         }
     }
 
@@ -212,6 +288,15 @@ impl SketchSession {
         if let Target::Angle(corner) = target {
             let [_, center, _] = self.corner_screen(rect, corner);
             return Placement::Arc(pos.distance(center).max(MIN_ARC_RADIUS));
+        }
+        if let Target::ArcRadius(id) = target {
+            let through = self.to_screen(rect, self.model().unwrap().arcs[&id].through);
+            let offset = pos - through;
+            return if offset.length() < 14.0 {
+                self.default_offset(rect, target)
+            } else {
+                Placement::Offset(offset)
+            };
         }
         let [a, b] = self.anchors(rect, target);
         let mut offset = pos - a.lerp(b, 0.5);
@@ -249,7 +334,7 @@ impl SketchSession {
                     offset = self.default_linear_offset(rect, target);
                 }
             }
-            Target::Angle(_) => unreachable!("angles use a radial placement"),
+            Target::Angle(_) | Target::ArcRadius(_) => unreachable!("use the radial placement"),
         }
         Placement::Offset(offset)
     }
@@ -280,8 +365,23 @@ impl SketchSession {
             };
         }
         let Placement::Offset(offset) = placement else {
-            unreachable!("linear layout needs an offset")
+            unreachable!("offset required for the callout")
         };
+        if let Target::ArcRadius(id) = target {
+            let arc = &self.model().unwrap().arcs[&id];
+            let through = self.to_screen(rect, arc.through);
+            let center = self.to_screen(rect, arc.geometry.center);
+            let mut at = through + offset;
+            if rect.contains(through) || rect.contains(center) {
+                at = fit_label(rect, at, size);
+            }
+            let touch = self.to_screen(rect, arc.radius_touch(self.to_world(rect, at)));
+            return Callout {
+                witness: Witness::Radius { center, touch },
+                label: Rect::from_center_size(at, size),
+                text,
+            };
+        }
         let [a, b] = self.anchors(rect, target);
         let mid = a.lerp(b, 0.5);
         let mut at = mid + offset;
@@ -316,7 +416,7 @@ impl SketchSession {
                 let r = (at - mid).normalized() * (value as f32 * self.px_per_mm * 0.5);
                 [mid - r, mid + r]
             }
-            Target::Angle(_) => unreachable!("angles use a radial placement"),
+            Target::Angle(_) | Target::ArcRadius(_) => unreachable!("use the radial placement"),
         };
         Callout {
             witness: Witness::Span {
@@ -450,7 +550,27 @@ impl SketchSession {
                     Stroke::new(3.0, c.primary),
                 );
             }
-            Curve::Arc { .. } => {}
+            Curve::Arc {
+                start,
+                through,
+                end,
+                ..
+            } => {
+                if let Ok(points) = arc_polyline(
+                    model.points[&start],
+                    model.points[&through],
+                    model.points[&end],
+                    ARC_DISPLAY_SEGMENTS,
+                ) {
+                    painter.add(egui::Shape::line(
+                        points
+                            .into_iter()
+                            .map(|p| self.to_screen(rect, p))
+                            .collect(),
+                        Stroke::new(3.0, c.primary),
+                    ));
+                }
+            }
         };
         let mut angle_hint = None;
         if self.editor.tool == SketchTool::Dimension {

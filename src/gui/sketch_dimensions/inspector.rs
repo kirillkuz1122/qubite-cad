@@ -21,7 +21,7 @@ impl SketchSession {
             Phase::Pick if self.editor.tool != SketchTool::Dimension => {
                 "D продолжить · Enter проверить в 3D".into()
             }
-            Phase::Pick => "Отрезок, окружность или две точки".into(),
+            Phase::Pick => "Отрезок, дуга, окружность или две точки".into(),
             Phase::FirstPoint(_) => "Укажите вторую точку".into(),
             Phase::AngleSecond(_) => "Щёлкните по соседнему отрезку с общей вершиной".into(),
             Phase::Place(Reference::Angle(_)) => {
@@ -29,6 +29,11 @@ impl SketchSession {
             }
             Phase::Place(Reference::Length(_)) => {
                 "Длина вдоль отрезка · щёлкните, где поставить".into()
+            }
+            Phase::Place(Reference::Curve(id))
+                if self.model().is_some_and(|m| m.arcs.contains_key(id)) =>
+            {
+                "Радиус дуги · щёлкните, где поставить R".into()
             }
             Phase::Place(Reference::Curve(id))
                 if self
@@ -263,7 +268,7 @@ impl SketchSession {
                 if draft.state.degrees_of_freedom > 0 && draft.state.locked_points.is_empty() {
                     ui.weak("Положение свободно. Закрепите точку, чтобы задать опору.");
                 } else if matches!(self.dimensions.phase, Phase::Pick | Phase::FirstPoint(_)) {
-                    ui.weak("Две точки: вынесите размер вверх или вбок, чтобы выбрать ось. Окружность: щёлкните обод для Ø.");
+                    ui.weak("Две точки: выберите ось положением выноски. Щёлкните по дуге для R или ободу окружности для Ø.");
                 }
             }
         }
