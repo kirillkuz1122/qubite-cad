@@ -1401,7 +1401,7 @@ impl QcApp {
             self.status = Status::Error(message.clone());
             return Err(CadError::InvalidParameter(message));
         }
-        self.commit_part(part, "изменить режим")
+        self.commit_parameter_edit(part, "изменить режим")
     }
 
     /// Выбирает фичу для редактора. `None` снимает выбор.
@@ -1474,7 +1474,7 @@ impl QcApp {
             Some(source) => part.set_feature_expression_source(id, source),
             None => part.clear_feature_expression_source(id),
         }
-        self.commit_part(part, "изменить параметры фичи")
+        self.commit_parameter_edit(part, "изменить параметры фичи")
     }
 
     /// Возвращает поля редактора к значениям модели (несохранённые правки

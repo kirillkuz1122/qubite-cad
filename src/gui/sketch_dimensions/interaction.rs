@@ -729,7 +729,7 @@ impl SketchSession {
                     _ => false,
                 })
             {
-                self.fit(rect);
+                self.fit(rect, None);
             }
         }
     }

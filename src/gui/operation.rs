@@ -4,6 +4,9 @@
 use super::*;
 use studio_icons::Icon;
 
+#[path = "stock_cut.rs"]
+mod stock_cut;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StudioOperation {
     Box,
@@ -84,7 +87,9 @@ impl StudioOperation {
             Self::Revolve => {
                 "Замкнутый контур XY в координатах радиус–высота, X ≥ 0. Вокруг Z. Дуги при вращении заменяются отрезками."
             }
-            Self::Hole => "Отверстие вдоль −Z. Пустая глубина означает насквозь.",
+            Self::Hole => {
+                "Вдоль −Z. Пустая глубина означает насквозь. Для бокового отверстия: эскиз XZ или YZ → C → E → «Вырез по габариту»."
+            }
             Self::Fillet => "Один радиус для всех рёбер тела в этой версии.",
             Self::Chamfer => "Одинаковый отступ на всех рёбрах тела.",
             Self::Shell => "Стенка внутрь. Можно убрать верхнюю грань +Z.",
@@ -145,6 +150,13 @@ impl OperationDraft {
             "Правка эскиза"
         } else if self.approximate_revolve {
             "Вращение (прибл.)"
+        } else if self.operation == StudioOperation::Extrude && self.editor.is_cut() {
+            match stock_cut::plane(&self.base) {
+                Some(SketchPlanePreset::Xy) => "Вырез XY",
+                Some(SketchPlanePreset::Xz) => "Вырез XZ",
+                Some(SketchPlanePreset::Yz) => "Вырез YZ",
+                None => "Вырез",
+            }
         } else {
             self.operation.label()
         }
@@ -156,6 +168,23 @@ impl OperationDraft {
 }
 
 impl QcApp {
+    /// The inspector and the project parameter table both resolve expressions
+    /// before arriving here. A formula can change several features in one edit.
+    /// Skip metadata-only edits and preserve ordinary failed-history handling
+    /// outside the suffix with affected material cuts.
+    pub(super) fn commit_parameter_edit(
+        &mut self,
+        part: Part,
+        label: &str,
+    ) -> Result<(), CadError> {
+        if let Some(old) = self.part.as_ref()
+            && let Err(error) = stock_cut::check_edit(&mut self.eval_cache, old, &part)
+        {
+            return self.fail(error);
+        }
+        self.commit_part(part, label)
+    }
+
     pub(super) fn studio_pattern_sources(&self) -> Vec<(usize, String)> {
         self.part
             .as_ref()
@@ -454,11 +483,13 @@ impl QcApp {
             ));
         }
         let (part, index) = self.preview_candidate(draft)?;
+        let check_cuts = stock_cut::affected(&part, index);
         if part.rollback.is_some()
-            && let Some(update) = draft
-                .saved_sketch
-                .as_ref()
-                .filter(|update| update.requires_full_history())
+            && (check_cuts
+                || draft
+                    .saved_sketch
+                    .as_ref()
+                    .is_some_and(|update| update.requires_full_history()))
         {
             // Keep the user's display marker but do not let it hide a
             // downstream feature that the moved outline would break.
@@ -470,12 +501,11 @@ impl QcApp {
                     Some(FeatureStatus::Error { message }) => message.clone(),
                     _ => format!("Сбой на шаге {}.", failed + 1),
                 };
-                let operation = if update.moves_vertex() {
-                    "Перемещение"
-                } else if update.changes_slot() {
-                    "Правка паза"
-                } else {
-                    "Правка связанного эскиза"
+                let operation = match &draft.saved_sketch {
+                    Some(update) if update.moves_vertex() => "Перемещение",
+                    Some(update) if update.changes_slot() => "Правка паза",
+                    Some(_) => "Правка связанного эскиза",
+                    None => draft.operation.label(),
                 };
                 return Err(CadError::InvalidParameter(format!(
                     "{operation} нарушает полную историю: {reason}"
@@ -496,6 +526,9 @@ impl QcApp {
             return Err(CadError::InvalidParameter(
                 "Изменённый эскиз не попал в построение.".into(),
             ));
+        }
+        if check_cuts {
+            stock_cut::check(&mut self.eval_cache, self.part.as_ref(), &part, index, None)?;
         }
         let solid = report
             .solid
@@ -636,7 +669,25 @@ impl QcApp {
         }
         super::workbench::eyebrow(ui, "АКТИВНАЯ КОМАНДА", colors);
         ui.heading(draft.result_label());
-        ui.label(draft.operation.description());
+        let mut fit_cut = false;
+        if draft.operation == StudioOperation::Extrude
+            && let Some(sketch) = self.sketch.as_ref()
+            && let Some(stock) = self.last_report.as_ref().and_then(|r| r.solid.as_ref())
+        {
+            if ui.button("Вырез по габариту")
+                .on_hover_text("Задать вычитание и охватить текущую деталь вдоль нормали эскиза. Положение в плоскости не меняется.")
+                .clicked()
+            {
+                let (axis, start, distance) = stock_cut::span(sketch.plane, stock);
+                draft.editor.set_stock_cut(axis, start, distance);
+                draft.preview = None;
+                draft.error = None;
+                fit_cut = true;
+            }
+            ui.weak("Длина выреза не меняется при росте детали.");
+        } else {
+            ui.label(draft.operation.description());
+        }
         if draft.approximate_revolve {
             ui.colored_label(colors.primary, "Приближённое вращение");
             ui.weak(format!(
@@ -672,7 +723,7 @@ impl QcApp {
         }
         ui.add_space(5.0);
         let mut action = PanelAction::None;
-        if ui.button("Предпросмотр").clicked() {
+        if ui.button("Предпросмотр").clicked() || fit_cut {
             action = PanelAction::PreviewOperation;
         }
         ui.horizontal_wrapped(|ui| {
