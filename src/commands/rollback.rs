@@ -41,7 +41,9 @@ pub fn run(cli: &Cli, args: &RollbackArgs) -> Result<ExitCode, CadError> {
     mutate_and_report_locked(
         cli,
         &args.part,
+        part,
         HistoryCommand::SetRollback { built },
+        None,
         None,
         "rollback",
     )

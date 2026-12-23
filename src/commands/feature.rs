@@ -62,7 +62,7 @@ pub struct FeatureAddArgs {
     /// JSON-полями): box, cylinder, sphere, cone, extrude, revolve, loft, sweep,
     /// coil, thread, scale, split, offset, text, rib, fillet_all, chamfer_all,
     /// hole, shell, fillet_edges, chamfer_edges, linear_pattern, circular_pattern, mirror; для
-    /// step/sketch_extrude используйте --feature-json.
+    /// step/sketch_extrude/through_all_cut используйте --feature-json.
     #[arg(long = "type", value_name = "TYPE")]
     pub kind_type: Option<String>,
 
@@ -161,8 +161,10 @@ pub fn run(cli: &Cli, args: &FeatureArgs) -> Result<ExitCode, CadError> {
     // поэтому параллельные мутации не теряют фичи друг друга.
     let lock_path = feature_path(&args.command).to_path_buf();
     let _lock = acquire_part_lock(&lock_path)?;
-    let (part_path, command, name) = build_feature_command(&args.command)?;
-    mutate_and_report_locked(cli, &part_path, command, name, "feature")
+    let part = read_part(&lock_path)?;
+    let (part_path, command, name) = build_feature_command(&args.command, &part)?;
+    let source = adaptive_edit_source(&args.command, &command, &part)?;
+    mutate_and_report_locked(cli, &part_path, part, command, name, source, "feature")
 }
 
 /// Путь к part.json из команды `qc feature`.
@@ -183,10 +185,10 @@ fn feature_path(command: &FeatureCommand) -> &Path {
 /// имя (для `add`/`edit`, применяется как `Rename` после основной команды).
 fn build_feature_command(
     command: &FeatureCommand,
+    part: &Part,
 ) -> Result<(PathBuf, HistoryCommand, Option<String>), CadError> {
     match command {
         FeatureCommand::Add(args) => {
-            let part = read_part(&args.part)?;
             let mut kind = if let Some(json_text) = &args.feature_json {
                 serde_json::from_str::<FeatureKind>(json_text)?
             } else {
@@ -196,11 +198,11 @@ fn build_feature_command(
                 default_kind(type_name)?
             };
             if let Some(mode) = &args.mode {
-                kind_set_mode(&mut kind, parse_mode(mode)?);
+                kind_set_mode(&mut kind, parse_mode(mode)?)?;
             }
             apply_params(&mut kind, &args.params)?;
             let at = match args.before {
-                Some(k) => before_to_at(&part, k)?,
+                Some(k) => before_to_at(part, k)?,
                 None => part.rollback.unwrap_or(part.features.len()),
             };
             Ok((
@@ -210,8 +212,7 @@ fn build_feature_command(
             ))
         }
         FeatureCommand::Edit(args) => {
-            let part = read_part(&args.part)?;
-            let position = resolve_selector(&part, &args.selector)?;
+            let position = resolve_selector(part, &args.selector)?;
             let current = part.features[position].kind.clone();
             let mut kind = if let Some(json_text) = &args.feature_json {
                 serde_json::from_str::<FeatureKind>(json_text)?
@@ -219,7 +220,7 @@ fn build_feature_command(
                 current
             };
             if let Some(mode) = &args.mode {
-                kind_set_mode(&mut kind, parse_mode(mode)?);
+                kind_set_mode(&mut kind, parse_mode(mode)?)?;
             }
             apply_params(&mut kind, &args.params)?;
             Ok((
@@ -229,21 +230,18 @@ fn build_feature_command(
             ))
         }
         FeatureCommand::Remove(args) => {
-            let part = read_part(&args.part)?;
-            let position = resolve_selector(&part, &args.selector)?;
+            let position = resolve_selector(part, &args.selector)?;
             Ok((args.part.clone(), HistoryCommand::Delete { position }, None))
         }
         FeatureCommand::Move(args) => {
-            let part = read_part(&args.part)?;
-            let from = resolve_selector(&part, &args.selector)?;
+            let from = resolve_selector(part, &args.selector)?;
             let to = args.to_index.checked_sub(1).ok_or_else(|| {
                 CadError::InvalidParameter("--to-index: позиции нумеруются с 1".to_string())
             })?;
             Ok((args.part.clone(), HistoryCommand::Move { from, to }, None))
         }
         FeatureCommand::Enable(args) => {
-            let part = read_part(&args.part)?;
-            let position = resolve_selector(&part, &args.selector)?;
+            let position = resolve_selector(part, &args.selector)?;
             Ok((
                 args.part.clone(),
                 HistoryCommand::SetEnabled {
@@ -254,8 +252,7 @@ fn build_feature_command(
             ))
         }
         FeatureCommand::Disable(args) => {
-            let part = read_part(&args.part)?;
-            let position = resolve_selector(&part, &args.selector)?;
+            let position = resolve_selector(part, &args.selector)?;
             Ok((
                 args.part.clone(),
                 HistoryCommand::SetEnabled {
@@ -266,8 +263,7 @@ fn build_feature_command(
             ))
         }
         FeatureCommand::Rename(args) => {
-            let part = read_part(&args.part)?;
-            let position = resolve_selector(&part, &args.selector)?;
+            let position = resolve_selector(part, &args.selector)?;
             Ok((
                 args.part.clone(),
                 HistoryCommand::Rename {
@@ -278,8 +274,7 @@ fn build_feature_command(
             ))
         }
         FeatureCommand::Duplicate(args) => {
-            let part = read_part(&args.part)?;
-            let position = resolve_selector(&part, &args.selector)?;
+            let position = resolve_selector(part, &args.selector)?;
             Ok((
                 args.part.clone(),
                 HistoryCommand::Duplicate { position },
@@ -289,14 +284,69 @@ fn build_feature_command(
     }
 }
 
+/// A numeric edit is not a whole-feature replacement. Preserve formulas in
+/// the profile and in placement components that the CLI did not override.
+fn adaptive_edit_source(
+    args: &FeatureCommand,
+    command: &HistoryCommand,
+    part: &Part,
+) -> Result<Option<(u32, serde_json::Value)>, CadError> {
+    let (
+        FeatureCommand::Edit(edit),
+        HistoryCommand::Update {
+            position,
+            kind: FeatureKind::ThroughAllCut(cut),
+        },
+    ) = (args, command)
+    else {
+        return Ok(None);
+    };
+    if edit.feature_json.is_some() {
+        return Ok(None);
+    } // an intentional complete replacement
+    let old = &part.features[*position];
+    if part.feature_expression_source(old.id).is_none() {
+        return Ok(None);
+    }
+    let mut next = old.clone();
+    next.kind = FeatureKind::ThroughAllCut(cut.clone());
+    let numeric = serde_json::to_value(&next)?;
+    let mut source = part.feature_value_preserving_expressions(&next);
+    for assignment in &edit.params {
+        let key = assignment
+            .split_once('=')
+            .map(|(k, _)| k.trim().to_ascii_lowercase().replace('.', "_"))
+            .unwrap_or_default();
+        // apply_params/Feature::set_param have already validated this exact key.
+        let i = match key.as_str() {
+            "at_x" | "at0" => 0,
+            "at_y" | "at1" => 1,
+            "at_z" | "at2" => 2,
+            _ => {
+                return Err(CadError::InvalidParameter(format!(
+                    "unsupported through_all_cut parameter {key}"
+                )));
+            }
+        };
+        source["at"][i] = numeric["at"][i].clone();
+    }
+    Ok((source != numeric).then_some((old.id, source)))
+}
+
 /// Устанавливает режим у «тела» фичи (для CLI до мутации).
-fn kind_set_mode(kind: &mut FeatureKind, mode: qubite_cad::part::Mode) {
+fn kind_set_mode(kind: &mut FeatureKind, mode: qubite_cad::part::Mode) -> Result<(), CadError> {
+    if matches!(kind, FeatureKind::ThroughAllCut(_)) && mode != qubite_cad::part::Mode::Cut {
+        return Err(CadError::InvalidParameter(
+            "through_all_cut: поддерживается только вычитание".into(),
+        ));
+    }
     let mut feature = qubite_cad::part::Feature::with_kind(
         std::mem::replace(kind, FeatureKind::FilletAll { radius: 1.0 }),
         0,
     );
     feature.set_mode(mode);
     *kind = feature.kind;
+    Ok(())
 }
 
 /// Разбирает режим из строки.

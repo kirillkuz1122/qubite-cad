@@ -564,6 +564,8 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: Mode,
     },
+    /// Cut the current history body through its projected bounds, recomputed at each rebuild.
+    ThroughAllCut(ThroughAll),
     /// Выдавливание контура, построенного решением 2D-скетча.
     ///
     /// Скетч решается [`Sketch::solve`], его линии должны образовывать один
@@ -916,15 +918,40 @@ pub enum FeatureKind {
 }
 
 impl FeatureKind {
-    /// Saved constraints are supported only by the exact extrusion profile.
-    pub fn saved_sketch_relations(&self) -> Option<&crate::exact_sketch::relations::RelationSet> {
+    /// Shared exact-profile access for relation preservation and edits.
+    pub(crate) fn exact_profile(
+        &self,
+    ) -> Option<(&crate::exact_sketch::ExactSketch, Option<&str>)> {
+        match self {
+            Self::Extrude {
+                profile: Profile::SketchV1 { sketch },
+                on_plane,
+                ..
+            }
+            | Self::ThroughAllCut(ThroughAll {
+                profile: Profile::SketchV1 { sketch },
+                on_plane,
+                ..
+            }) => Some((sketch, on_plane.as_deref())),
+            _ => None,
+        }
+    }
+    pub(crate) fn exact_profile_mut(&mut self) -> Option<&mut crate::exact_sketch::ExactSketch> {
         match self {
             Self::Extrude {
                 profile: Profile::SketchV1 { sketch },
                 ..
-            } => sketch.relations.as_ref(),
+            }
+            | Self::ThroughAllCut(ThroughAll {
+                profile: Profile::SketchV1 { sketch },
+                ..
+            }) => Some(sketch),
             _ => None,
         }
+    }
+    /// Saved constraints are supported only by the exact extrusion profile.
+    pub fn saved_sketch_relations(&self) -> Option<&crate::exact_sketch::relations::RelationSet> {
+        self.exact_profile()?.0.relations.as_ref()
     }
 
     /// Guard a generic feature replacement against discarding or rewriting
@@ -937,20 +964,13 @@ impl FeatureKind {
         &self,
         replacement: &Self,
     ) -> Result<(), CadError> {
-        let Self::Extrude {
-            profile: Profile::SketchV1 { sketch: previous },
-            ..
-        } = self
-        else {
+        let Some((previous, _)) = self.exact_profile() else {
             return Ok(());
         };
         let Some(relations) = &previous.relations else {
             return Ok(());
         };
-        if let Self::Extrude {
-            profile: Profile::SketchV1 { sketch: next },
-            ..
-        } = replacement
+        if let Some((next, _)) = replacement.exact_profile()
             && next.relations.as_ref() == Some(relations)
         {
             return previous.preserve_bound_line_endpoints(next);
@@ -977,7 +997,11 @@ impl FeatureKind {
             Self::Extrude {
                 profile: Profile::SketchV1 { sketch },
                 ..
-            } => sketch.validate_relations(),
+            }
+            | Self::ThroughAllCut(ThroughAll {
+                profile: Profile::SketchV1 { sketch },
+                ..
+            }) => sketch.validate_relations(),
             Self::Revolve { profile, .. } | Self::Sweep { profile, .. } => unsupported(profile),
             Self::Loft { sections, .. } => {
                 for section in sections {
@@ -993,7 +1017,8 @@ impl FeatureKind {
     pub fn is_body_operation(&self) -> bool {
         matches!(
             self,
-            FeatureKind::FilletAll { .. }
+            FeatureKind::ThroughAllCut(_)
+                | FeatureKind::FilletAll { .. }
                 | FeatureKind::ChamferAll { .. }
                 | FeatureKind::Shell { .. }
                 | FeatureKind::FilletEdges { .. }
@@ -1014,6 +1039,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => "cylinder",
             FeatureKind::Sphere { .. } => "sphere",
             FeatureKind::Cone { .. } => "cone",
+            FeatureKind::ThroughAllCut(_) => "through_all_cut",
             FeatureKind::Extrude { .. } => "extrude",
             FeatureKind::SketchExtrude { .. } => "sketch_extrude",
             FeatureKind::Revolve { .. } => "revolve",
@@ -1046,6 +1072,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => "Cylinder",
             FeatureKind::Sphere { .. } => "Sphere",
             FeatureKind::Cone { .. } => "Cone",
+            FeatureKind::ThroughAllCut(_) => "Сквозь всё",
             FeatureKind::Extrude { .. } => "Extrude",
             FeatureKind::SketchExtrude { .. } => "SketchExtrude",
             FeatureKind::Revolve { .. } => "Revolve",
@@ -1112,6 +1139,39 @@ impl FeatureKind {
             _ => return None,
         })
     }
+}
+
+/// Which half-spaces of the sketch plane participate. No frozen distance is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutDirection {
+    Forward,
+    Reverse,
+    Both,
+}
+
+impl CutDirection {
+    /// Short Russian caption for the inspector and feature history.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Forward => "По нормали",
+            Self::Reverse => "Против нормали",
+            Self::Both => "В обе стороны",
+        }
+    }
+}
+
+/// Explicit stock-dependent profile cut. A separate type makes older readers
+/// fail closed instead of silently substituting a saved finite distance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThroughAll {
+    pub profile: Profile,
+    pub direction: CutDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_plane: Option<String>,
+    #[serde(default)]
+    pub at: [f64; 3],
 }
 
 /// Стабильная запись истории построения.
@@ -1230,6 +1290,7 @@ impl Feature {
                     set_at(at, &key, value)
                 }
             }
+            FeatureKind::ThroughAllCut(cut) => set_at(&mut cut.at, &key, value),
             FeatureKind::Extrude { height, at, .. }
             | FeatureKind::SketchExtrude { height, at, .. } => {
                 if matches!(key.as_str(), "height" | "h") {
@@ -1559,6 +1620,7 @@ impl Feature {
             | FeatureKind::Mirror { .. }
             | FeatureKind::Scale { .. }
             | FeatureKind::Split { .. }
+            | FeatureKind::ThroughAllCut(_)
             | FeatureKind::Offset { .. } => {}
         }
     }
@@ -2594,6 +2656,7 @@ pub(crate) fn apply_kind(
 ) -> Result<Solid, CadError> {
     let kind = &features[index].kind;
     match kind {
+        FeatureKind::ThroughAllCut(cut) => cut.apply(solid_as_body(solid)?),
         FeatureKind::FilletAll { radius } => {
             fillet::fillet_all_edges(solid_as_body(solid)?, *radius)
         }
@@ -2663,6 +2726,77 @@ fn combine(body: &Solid, mode: Mode, tool: &Solid) -> Result<Solid, CadError> {
         Mode::Add => boolean::union(body, tool, BOOLEAN_TOL),
         Mode::Cut => boolean::difference(body, tool, BOOLEAN_TOL),
         Mode::Intersect => boolean::intersection(body, tool, BOOLEAN_TOL),
+    }
+}
+
+impl ThroughAll {
+    fn apply(&self, stock: &Solid) -> Result<Solid, CadError> {
+        // Use the same right-handed frame and placement as build_extrude.
+        let (normal, _, plane_origin) = extrusion_frame(&self.profile, self.on_plane.as_deref())?;
+        let at = kernel::point(self.at)?;
+        let origin = plane_origin + at;
+        let [min, max] = stock.bounding_box();
+        // As for the exact sketch editor, bound world coordinates before
+        // projection. Large cancellations (e.g. a plane at 1e100) must be
+        // rejected rather than moving the tool silently to an unrelated point.
+        if [at, origin, min, max]
+            .into_iter()
+            .any(|p| !p.is_finite() || p.abs().max_element() > crate::exact_sketch::MAX_COORD_MM)
+        {
+            return Err(CadError::InvalidParameter(
+                "Сквозь всё: координаты вне поддерживаемого диапазона ±1 000 000 мм.".into(),
+            ));
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        // Project all eight corners, not just min/max: mixed signs occur on tilted planes.
+        for x in [min.x, max.x] {
+            for y in [min.y, max.y] {
+                for z in [min.z, max.z] {
+                    let projection = (DVec3::new(x, y, z) - origin).dot(normal);
+                    lo = lo.min(projection);
+                    hi = hi.max(projection);
+                }
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return Err(CadError::InvalidParameter(
+                "through_all_cut: invalid stock bounds".into(),
+            ));
+        }
+        // The clearance belongs only to the far/outside end(s); a one-sided
+        // operation must never cut material on the other side of the plane.
+        let pad = 1.0_f64.max((hi - lo) * 1e-8);
+        let (start, end) = match self.direction {
+            CutDirection::Forward => ((lo - pad).max(0.), hi + pad),
+            CutDirection::Reverse => (lo - pad, (hi + pad).min(0.)),
+            CutDirection::Both => (lo - pad, hi + pad),
+        };
+        let missed = || {
+            CadError::InvalidParameter(
+                "Сквозь всё: вырез не снимает материал. Проверьте профиль и направление.".into(),
+            )
+        };
+        if end <= start {
+            return Err(missed());
+        }
+        let tool = build_extrude(
+            &self.profile,
+            end - start,
+            false,
+            self.on_plane.as_deref(),
+            (at + normal * start).to_array(),
+        )?;
+        let result = combine(stock, Mode::Cut, &tool)?;
+        let (before, after) = (stock.volume(), result.volume());
+        if !before.is_finite()
+            || !after.is_finite()
+            || after <= 0.
+            || before - after <= 1e-8_f64.max(before.abs() * 1e-12)
+        {
+            return Err(missed());
+        }
+        Ok(result)
     }
 }
 
@@ -2994,6 +3128,10 @@ fn apply_offset(body: &Solid, distance: f64) -> Result<Solid, CadError> {
 /// [`CadError::InvalidParameter`] — параметры фичи некорректны.
 pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
     match kind {
+        FeatureKind::ThroughAllCut(cut) => {
+            build_extrude(&cut.profile, 1., false, cut.on_plane.as_deref(), cut.at)?;
+            Ok(())
+        }
         FeatureKind::FilletAll { radius } => {
             positive("radius", *radius)?;
             Ok(())
@@ -4574,6 +4712,7 @@ fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, S
         | FeatureKind::Mirror { .. }
         | FeatureKind::Scale { .. }
         | FeatureKind::Split { .. }
+        | FeatureKind::ThroughAllCut(_)
         | FeatureKind::Offset { .. } => {
             return Err(CadError::InvalidParameter(format!(
                 "фича {} не строит примитив напрямую (операция над телом или отверстие)",
@@ -4759,48 +4898,19 @@ fn build_extrude(
 ) -> Result<Solid, CadError> {
     let height = positive("height", height)?;
     let origin = kernel::point(at)?;
-    let (edges, normal, u_axis, plane_origin, expected_volume) =
-        if let Profile::SketchV1 { sketch } = profile {
-            let resolved = sketch.resolve()?;
-            let (normal, u_axis, origin) = if let Some(plane) = resolved.plane {
-                if on_plane.is_some() {
-                    return Err(CadError::InvalidParameter(
-                        "profile.sketch_v1 plane conflicts with extrude on_plane; specify one"
-                            .into(),
-                    ));
-                }
-                (
-                    DVec3::from_array(plane.normal).normalize(),
-                    DVec3::from_array(plane.x_axis).normalize(),
-                    DVec3::from_array(plane.origin),
-                )
-            } else {
-                let (normal, u_axis) = plane_axes(on_plane)?;
-                (normal, u_axis, DVec3::ZERO)
-            };
-            let volume = resolved.area_mm2 * height;
-            if !volume.is_finite() {
-                return Err(CadError::InvalidParameter(
-                    "profile.sketch_v1 volume overflows".into(),
-                ));
-            }
-            (
-                resolved.exact_edges()?,
-                normal,
-                u_axis,
-                origin,
-                Some(volume),
-            )
-        } else {
-            let (normal, u_axis) = plane_axes(on_plane)?;
-            (
-                profile_edges(profile, 0.0)?,
-                normal,
-                u_axis,
-                DVec3::ZERO,
-                None,
-            )
-        };
+    let (normal, u_axis, plane_origin) = extrusion_frame(profile, on_plane)?;
+    let (edges, expected_volume) = if let Profile::SketchV1 { sketch } = profile {
+        let resolved = sketch.resolve()?;
+        let volume = resolved.area_mm2 * height;
+        if !volume.is_finite() {
+            return Err(CadError::InvalidParameter(
+                "profile.sketch_v1 volume overflows".into(),
+            ));
+        }
+        (resolved.exact_edges()?, Some(volume))
+    } else {
+        (profile_edges(profile, 0.0)?, None)
+    };
 
     let start = if symmetric { -height / 2.0 } else { 0.0 };
     let edges: Vec<Edge> = edges
@@ -4823,6 +4933,30 @@ fn build_extrude(
         }
     }
     Ok(solid.translate(origin + plane_origin))
+}
+
+/// Resolve an explicit or named profile plane identically for finite and adaptive tools.
+fn extrusion_frame(
+    profile: &Profile,
+    on_plane: Option<&str>,
+) -> Result<(DVec3, DVec3, DVec3), CadError> {
+    if let Profile::SketchV1 { sketch } = profile
+        && let Some(plane) = sketch.plane
+    {
+        plane.validate()?;
+        if on_plane.is_some() {
+            return Err(CadError::InvalidParameter(
+                "profile.sketch_v1 plane conflicts with extrude on_plane; specify one".into(),
+            ));
+        }
+        return Ok((
+            DVec3::from_array(plane.normal).normalize(),
+            DVec3::from_array(plane.x_axis).normalize(),
+            DVec3::from_array(plane.origin),
+        ));
+    }
+    let (n, x) = plane_axes(on_plane)?;
+    Ok((n, x, DVec3::ZERO))
 }
 
 /// Оси плоскости профиля: `(нормаль, ось локального u)`.

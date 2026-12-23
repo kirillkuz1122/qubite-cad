@@ -256,6 +256,10 @@ pub(crate) struct FeatureEditor {
     height: String,
     /// Черновик `depth` для `Hole` (пусто — насквозь).
     depth: String,
+    pub(super) through_all: Option<crate::part::CutDirection>,
+    // Restore the sketch's start plane if the previous automatic finite preset
+    // displaced it. Do not undo a user's subsequent explicit position edit.
+    fitted_axis: Option<(usize, String, String)>,
     /// Черновик `symmetric` для `Extrude`.
     symmetric: bool,
     /// Черновик `on_plane` для `Extrude` (`xy`/`xz`/`yz`).
@@ -286,12 +290,27 @@ pub(crate) struct FeatureEditor {
 
 impl FeatureEditor {
     pub(super) fn set_stock_cut(&mut self, axis: usize, start: f64, distance: f64) {
+        self.undo_fitted_axis();
+        self.through_all = None;
+        self.fitted_axis = Some((axis, self.at[axis].clone(), start.to_string()));
         self.at[axis] = start.to_string();
         self.height = distance.to_string();
         self.symmetric = false;
         self.mode = Mode::Cut;
     }
 
+    fn undo_fitted_axis(&mut self) {
+        if let Some((axis, previous, fitted)) = self.fitted_axis.take()
+            && self.at[axis] == fitted
+        {
+            self.at[axis] = previous;
+        }
+    }
+    pub(super) fn set_through_all(&mut self) {
+        self.undo_fitted_axis();
+        self.through_all
+            .get_or_insert(crate::part::CutDirection::Both);
+    }
     pub(super) fn is_cut(&self) -> bool {
         self.mode == Mode::Cut
     }
@@ -304,6 +323,8 @@ impl FeatureEditor {
             radius: "0".to_string(),
             height: "0".to_string(),
             depth: String::new(),
+            through_all: None,
+            fitted_axis: None,
             symmetric: false,
             on_plane: "xy".to_string(),
             thickness: "0".to_string(),
@@ -327,7 +348,15 @@ impl FeatureEditor {
         let Some(feature) = feature else {
             return;
         };
+        self.through_all = None;
+        self.fitted_axis = None;
         match feature.kind.clone() {
+            FeatureKind::ThroughAllCut(cut) => {
+                self.through_all = Some(cut.direction);
+                self.mode = Mode::Cut;
+                self.on_plane = cut.on_plane.unwrap_or_else(|| "xy".into());
+                self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), cut.at[i]));
+            }
             FeatureKind::Box { size, at, mode } => {
                 self.size = std::array::from_fn(|i| source_text(source, "size", Some(i), size[i]));
                 self.at = std::array::from_fn(|i| source_text(source, "at", Some(i), at[i]));
@@ -563,6 +592,11 @@ impl FeatureEditor {
                 at,
                 mode,
             },
+            FeatureKind::ThroughAllCut(mut cut) => {
+                cut.at = at;
+                cut.direction = self.through_all.unwrap_or(cut.direction);
+                FeatureKind::ThroughAllCut(cut)
+            }
             FeatureKind::Extrude { profile, .. } => {
                 let on_plane = if matches!(&profile, Profile::SketchV1 { sketch } if sketch.plane.is_some())
                 {
@@ -570,13 +604,22 @@ impl FeatureEditor {
                 } else {
                     parse_optional_plane(&self.on_plane)
                 };
-                FeatureKind::Extrude {
-                    profile,
-                    height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
-                    symmetric: self.symmetric,
-                    on_plane,
-                    at,
-                    mode,
+                if let Some(direction) = self.through_all {
+                    FeatureKind::ThroughAllCut(crate::part::ThroughAll {
+                        profile,
+                        direction,
+                        on_plane,
+                        at,
+                    })
+                } else {
+                    FeatureKind::Extrude {
+                        profile,
+                        height: parser.float("height", JsonPath::Scalar("height"), &self.height)?,
+                        symmetric: self.symmetric,
+                        on_plane,
+                        at,
+                        mode,
+                    }
                 }
             }
             FeatureKind::SketchExtrude { sketch, .. } => FeatureKind::SketchExtrude {
@@ -1077,6 +1120,7 @@ fn feature_field_path(kind: &FeatureKind, key: &str) -> Result<JsonPath, CadErro
             "radius" | "r" => Some(JsonPath::Scalar("radius")),
             _ => at(&key),
         },
+        FeatureKind::ThroughAllCut(_) => at(&key),
         FeatureKind::Extrude { .. } | FeatureKind::SketchExtrude { .. } => match key.as_str() {
             "height" | "h" => Some(JsonPath::Scalar("height")),
             _ => at(&key),
@@ -1297,6 +1341,25 @@ pub(crate) fn feature_fields_ui(
                     number_row(ui, "Радиус, мм", &mut editor.radius);
                     number_row(ui, "Глубина (— насквозь)", &mut editor.depth);
                 }
+                FeatureKind::ThroughAllCut(_) | FeatureKind::Extrude { .. }
+                    if editor.through_all.is_some() =>
+                {
+                    use crate::part::CutDirection::*;
+                    let direction = editor.through_all.as_mut().unwrap();
+                    ui.label("Направление");
+                    egui::ComboBox::from_id_salt("qc-through-all-direction")
+                        .selected_text(direction.label())
+                        .show_ui(ui, |ui| {
+                            for d in [Both, Forward, Reverse] {
+                                ui.selectable_value(direction, d, d.label());
+                            }
+                        });
+                    ui.end_row();
+                }
+                FeatureKind::ThroughAllCut(_) => {
+                    ui.label("Адаптивный вырез");
+                    ui.end_row();
+                }
                 FeatureKind::Extrude { profile, .. } => {
                     number_row_with_id(
                         ui,
@@ -1398,6 +1461,7 @@ pub(crate) fn feature_fields_ui(
                     | FeatureKind::Cylinder { .. }
                     | FeatureKind::Sphere { .. }
                     | FeatureKind::Cone { .. }
+                    | FeatureKind::ThroughAllCut(_)
                     | FeatureKind::SketchExtrude { .. }
                     | FeatureKind::Extrude { .. }
                     | FeatureKind::Revolve { .. }
@@ -1414,7 +1478,8 @@ pub(crate) fn feature_fields_ui(
                     number_row(ui, "Положение Z, мм", &mut editor.at[2]);
                 }
             }
-            if feature.kind.mode().is_some()
+            if editor.through_all.is_none()
+                && feature.kind.mode().is_some()
                 && !matches!(
                     feature.kind,
                     FeatureKind::Hole { .. }
@@ -1495,6 +1560,10 @@ pub(crate) fn feature_params(feature: &Feature) -> String {
             mode,
             ..
         } => (format!("r={radius:.2}, h={height:.2}"), Some(*mode)),
+        FeatureKind::ThroughAllCut(cut) => (
+            format!("Сквозь всё · {}", cut.direction.label()),
+            Some(Mode::Cut),
+        ),
         FeatureKind::Extrude {
             profile,
             height,

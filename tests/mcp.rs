@@ -2813,3 +2813,100 @@ fn mcp_retains_saved_sketch_relations_and_checks_parameter_and_feature_writes() 
     client.shutdown();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn mcp_through_all_cut_rebuild_error_and_export() {
+    let root = scratch_dir("through-all");
+    let mut client = Client::spawn(&root);
+    let created = client.call("new_part", json!({"name":"adaptive"}));
+    let id = structured(&created)["part_id"].clone();
+    for feature in [
+        json!({"type":"box","size":[30,20,10]}),
+        json!({"type":"through_all_cut","profile":{"type":"circle","radius":2},"direction":"both","on_plane":"xz"}),
+    ] {
+        let added = client.call(
+            "add_feature",
+            json!({"part_id":id,"feature":feature,"check":true}),
+        );
+        assert_eq!(added["isError"], false, "{added}");
+    }
+    let updated = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":0,"patch":{"size":[30,50,10]},"check":true}),
+    );
+    assert_eq!(updated["isError"], false, "{updated}");
+    assert!((volume_of(&updated) - (15000. - 50. * 4. * std::f64::consts::PI)).abs() < 1e-5);
+    let rev = revision_of(&updated);
+    let reverse = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":1,"patch":{"at":[0,80,0],"direction":"reverse"},"check":true}),
+    );
+    assert_eq!(
+        reverse["isError"], true,
+        "no cut should not commit: {reverse}"
+    );
+    let info = client.call("info", json!({"part_id":id}));
+    assert_eq!(revision_of(&info), rev);
+    for (tool, path) in [
+        ("export_3mf", "adaptive.3mf"),
+        ("export_step", "adaptive.step"),
+    ] {
+        let output = client.call(tool, json!({"part_id":id,"path":path}));
+        assert_eq!(output["isError"], false, "{output}");
+        assert!(root.join(path).metadata().unwrap().len() > 100);
+    }
+    client.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mcp_through_all_at_rollback_marker_validates_the_new_active_prefix() {
+    let root = scratch_dir("adaptive-marker");
+    let mut client = Client::spawn(&root);
+    let id = structured(&client.call("new_part", json!({"name":"marker"})))["part_id"].clone();
+    for feature in [
+        json!({"type":"box","size":[20,20,10]}),
+        json!({"type":"hole","radius":1,"at":[6,0,0],"mode":"cut"}),
+    ] {
+        assert_eq!(
+            client.call("add_feature", json!({"part_id":id,"feature":feature}))["isError"],
+            false
+        );
+    }
+    let marker = client.call("freeze_feature", json!({"part_id":id,"through":1}));
+    assert_eq!(marker["isError"], false);
+    let revision = revision_of(&marker);
+    let cut =
+        json!({"type":"through_all_cut","profile":{"type":"circle","radius":2},"direction":"both"});
+    let mut miss = cut.clone();
+    miss["at"] = json!([90, 0, 0]);
+    let failed = client.call(
+        "add_feature",
+        json!({"part_id":id,"index":1,"feature":miss,"check":true,"expected_revision":revision}),
+    );
+    assert_eq!(failed["isError"], true, "{failed}");
+    let info = client.call("info", json!({"part_id":id}));
+    assert_eq!(revision_of(&info), revision);
+    let valid = client.call(
+        "add_feature",
+        json!({"part_id":id,"index":1,"feature":cut,"check":true,"expected_revision":revision}),
+    );
+    assert_eq!(valid["isError"], false, "{valid}");
+    assert_eq!(structured(&valid)["active_through"], 1);
+    assert!((volume_of(&valid) - (4000. - 40. * std::f64::consts::PI)).abs() < 1e-5);
+    let ev = client.call("evaluate", json!({"part_id":id}));
+    assert!(
+        (structured(&ev)["geometry"]["volume_mm3"].as_f64().unwrap() - volume_of(&valid)).abs()
+            < 1e-6
+    );
+    // Inserting after (not at) the marker leaves an invalid feature inactive.
+    let hidden = client.call(
+        "add_feature",
+        json!({"part_id":id,"index":3,"feature":miss,"check":true}),
+    );
+    assert_eq!(hidden["isError"], false, "{hidden}");
+    assert_eq!(structured(&hidden)["active_through"], 1);
+    assert!((volume_of(&hidden) - volume_of(&valid)).abs() < 1e-6);
+    client.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}

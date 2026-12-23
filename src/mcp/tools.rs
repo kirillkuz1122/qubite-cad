@@ -135,12 +135,12 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
 fn feature_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|sketch_extrude|revolve|loft|sweep|coil|thread|scale|split|offset|step|text|rib|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|circular_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). extrude принимает точный профиль sketch_v1 с аналитическими дугами и отверстиями (см. docs/EXACT-SKETCH.md). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?), text — плоская надпись шрифтом 5×7 (text, height, depth, at?, mode add|cut), rib — ребро жёсткости (start, end, thickness, height, mode), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
+        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|through_all_cut|sketch_extrude|revolve|loft|sweep|coil|thread|scale|split|offset|step|text|rib|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|circular_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). through_all_cut: profile, direction (forward/reverse/both), at?, on_plane?; без фиксированной высоты. extrude принимает точный профиль sketch_v1 с аналитическими дугами и отверстиями (см. docs/EXACT-SKETCH.md). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?), text — плоская надпись шрифтом 5×7 (text, height, depth, at?, mode add|cut), rib — ребро жёсткости (start, end, thickness, height, mode), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
         "properties": {
             "type": {
                 "type": "string",
                 "enum": [
-                    "box", "cylinder", "sphere", "cone", "extrude",
+                    "box", "cylinder", "sphere", "cone", "extrude", "through_all_cut",
                     "sketch_extrude", "revolve", "loft", "sweep", "coil",
                     "thread", "scale", "split", "offset", "step", "text", "rib",
                     "fillet_all", "chamfer_all", "hole", "shell",
@@ -148,7 +148,8 @@ fn feature_schema() -> Value {
                 ]
             },
             "name": { "type": "string", "maxLength": 128 },
-            "mode": { "type": "string", "enum": ["add", "cut", "intersect"] }
+            "mode": { "type": "string", "enum": ["add", "cut", "intersect"] },
+            "direction": { "type":"string","enum":["forward","reverse","both"],"description":"through_all_cut: по нормали плоскости, против нормали или в обе стороны" }
         },
         "required": ["type"]
     })
@@ -1452,30 +1453,32 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     }
 
     let mut candidate_features = base_part.features.clone();
-    candidate_features.insert(index, feature.clone());
+    candidate_features.insert(index, feature);
     let mut expression_sources = base_part.expression_sources.clone();
     if uses_expressions {
         expression_sources.insert(new_id, feature_json.clone());
     }
+    // Inserting exactly at the marker advances the active prefix, just as in
+    // native history. Validate and commit one candidate, never two separately
+    // calculated prefixes (including the zero-length rollback case).
+    let candidate_marker = normalize_rollback(
+        rollback.map(|n| n + usize::from(index <= n)),
+        candidate_features.len(),
+    );
     let candidate = Part {
         schema_version: base_part.schema_version,
         name: base_part.name.clone(),
         units: base_part.units.clone(),
         parameters: base_part.parameters.clone(),
         material: base_part.material.clone(),
-        rollback: None,
+        rollback: candidate_marker,
         next_feature_id: new_id + 1,
         features: candidate_features,
         expression_sources,
         base_dir: base_part.base_dir.clone(),
     };
 
-    let check_count = match rollback {
-        Some(active) if index >= active => active,
-        Some(active) => active + 1,
-        None => candidate.features.len(),
-    }
-    .min(candidate.features.len());
+    let check_count = candidate.built_count();
 
     let solid = if check && check_count > 0 {
         let check_part = Part {
@@ -1506,19 +1509,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
     let geometry = solid.as_ref().map(geometry_value);
 
     let doc = server.store.get_mut(&part_id)?;
-    doc.part.features.insert(index, feature);
-    if uses_expressions {
-        doc.part
-            .set_feature_expression_source(new_id, feature_json.clone());
-    }
-    doc.part.next_feature_id = doc.part.next_feature_id.max(new_id + 1);
-    if let Some(active) = doc.part.rollback
-        && index <= active
-    {
-        doc.part.rollback = Some(active + 1);
-    }
-    let new_len = doc.part.features.len();
-    doc.part.rollback = normalize_rollback(doc.part.rollback, new_len);
+    doc.part = candidate;
     doc.mark_dirty();
     let revision = doc.revision;
     let feature_count = doc.part.features.len();

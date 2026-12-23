@@ -757,3 +757,157 @@ fn workbench_side_cut_suppressed_source_still_drives_pattern_stock() {
         assert_eq!(test.app.part().unwrap(), &original);
     }
 }
+
+#[test]
+fn workbench_through_all_rebuild_save_edit_and_export() {
+    adaptive_flow(None);
+}
+#[test]
+#[ignore = "explicit offscreen native WGPU proof; set QUBITE_CAD_TEST_SCREENSHOTS"]
+fn workbench_through_all_wgpu_proof() {
+    let dir =
+        PathBuf::from(std::env::var("QUBITE_CAD_TEST_SCREENSHOTS").unwrap()).join("through-all");
+    fs::create_dir_all(&dir).unwrap();
+    adaptive_flow(Some(&dir));
+}
+fn adaptive_flow(shots: Option<&Path>) {
+    let dir = GuardFixture::new();
+    let mut test = WorkbenchTest::new(1280, 720, shots.map(|_| Proof::new()));
+    test.app.set_recent_path(dir.path("recent.json"));
+    test.add_stock_box("15");
+    test.side_circle("YZ", 15., "6", None);
+    test.click_text("Вырез по габариту"); // the automatic finite start must not leak into the adaptive plane
+    test.click_text("Сквозь всё");
+    assert!(is_preview(&test));
+    test.angle_frame(shots, "01-adaptive-preview");
+    test.click_text("В обе стороны");
+    test.click_text("Против нормали");
+    test.click_text("Предпросмотр");
+    assert!(!is_preview(&test));
+    assert_eq!(test.app.part().unwrap().features.len(), 1);
+    test.click_text("Против нормали");
+    test.click_text("В обе стороны");
+    test.click_text("Предпросмотр");
+    assert!(is_preview(&test));
+    test.click_text("Применить");
+    let original = test.app.part().unwrap().clone();
+    assert!(matches!(
+        original.features[1].kind,
+        FeatureKind::ThroughAllCut(_)
+    ));
+    assert!((test.app.volume().unwrap() - 60. * (900. - 9. * PI)).abs() < 1e-6);
+    test.click_text("01 Параллелепипед");
+    test.set_stock_number("Ширина X, мм", "72");
+    test.click_text("Применить");
+    assert!((test.app.volume().unwrap() - 72. * (900. - 9. * PI)).abs() < 1e-6);
+    test.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(test.app.part().unwrap(), &original);
+    test.key(Key::Y, Modifiers::COMMAND);
+    test.key(Key::S, Modifiers::COMMAND);
+    let path = dir.path("mount.json");
+    test.type_path(&test.app.save_as_path.clone(), &path);
+    test.click_text("Сохранить");
+    test.app = QcApp::new(None);
+    test.app.set_recent_path(dir.path("reopened.json"));
+    test.idle();
+    test.key(Key::O, Modifiers::COMMAND);
+    test.type_path(&test.app.path_input.clone(), &path);
+    test.click_text("Открыть");
+    test.click_text("02 Сквозь всё");
+    test.click_text("Редактировать эскиз");
+    test.edit_by_label("Ø 6 мм");
+    test.submit_mm("8");
+    test.key(Key::Enter, Modifiers::NONE);
+    assert!(is_preview(&test));
+    test.click_text("Применить размеры");
+    test.key(Key::F, Modifiers::NONE);
+    test.angle_frame(shots, "02-adaptive-edited");
+    let expected = 72. * (900. - 16. * PI);
+    assert!((test.app.volume().unwrap() - expected).abs() < 1e-6);
+    test.key(Key::S, Modifiers::COMMAND);
+    let disk = Part::from_file(&path).unwrap();
+    let sketch = disk.features[1].kind.exact_profile().unwrap().0;
+    assert_eq!(sketch.constraint_state(&[]).unwrap().degrees_of_freedom, 0);
+    assert!((disk.evaluate().unwrap().volume() - expected).abs() < 1e-6);
+    test.key(Key::S, Modifiers::NONE);
+    test.pass(vec![Event::Text("export.step".into())]);
+    test.key(Key::Enter, Modifiers::NONE);
+    test.click_text("Экспортировать");
+    let solids =
+        crate::io::read_step(&mut fs::File::open(dir.path("mount.step")).unwrap()).unwrap();
+    assert_eq!(solids.len(), 1);
+    assert!((solids[0].volume() - expected).abs() < 1e-5);
+    let cylinder = solids[0]
+        .iter_face()
+        .find(|f| {
+            matches!(
+                f.surface().unwrap().kind,
+                cadrum::SurfaceKind::Cylinder { .. }
+            )
+        })
+        .unwrap();
+    assert!((cylinder.area() - 2. * PI * 4. * 72.).abs() < 1e-4);
+    test.click_text("3D-печать");
+    test.click_text("3MF");
+    test.type_path(&test.app.threemf_path.clone(), &dir.path("mount.3mf"));
+    test.click_text("Экспортировать");
+    let (vs, fs) = read_print_mesh(&std::fs::read(dir.path("mount.3mf")).unwrap());
+    let report = crate::check::check_mesh(&vs, &fs, Some(expected));
+    assert!(
+        report.ok && report.volume_error_percent.unwrap() < 0.1,
+        "{report:?}"
+    );
+    assert_eq!(
+        report.vertices + report.triangles,
+        report.edges,
+        "through bore mesh must be genus one"
+    );
+    for x in [-6., 66.] {
+        let mut octants = [false; 8];
+        for v in &vs {
+            let (y, z) = (v[1] - 15., v[2] - 15.);
+            if (v[0] - x).abs() < 1e-5 && (y.hypot(z) - 4.).abs() < 1e-5 {
+                octants[(z.atan2(y).rem_euclid(2. * PI) * 4. / PI) as usize % 8] = true;
+            }
+        }
+        assert!(
+            octants.into_iter().all(|hit| hit),
+            "missing printable rim at x={x}"
+        );
+    }
+    if let Some(out) = std::env::var_os("QUBITE_THROUGH_ALL_PROOF") {
+        let out = PathBuf::from(out);
+        fs::create_dir_all(&out).unwrap();
+        for file in ["mount.json", "mount.step", "mount.3mf"] {
+            fs::copy(dir.path(file), out.join(file)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn workbench_through_all_inspector_preserves_profile_formula() {
+    let dir = GuardFixture::new();
+    let path = dir.path("formula.json");
+    fs::write(&path,r#"{"schema_version":2,"name":"Stock","units":"mm","parameters":{"r":2},"features":[
+        {"type":"box","id":1,"size":[40,30,10]},
+        {"type":"through_all_cut","id":2,"direction":"both","profile":{"type":"circle","radius":"r"}}]}"#).unwrap();
+    let mut t = WorkbenchTest::new(1280, 720, None);
+    t.app.set_recent_path(dir.path("recent.json"));
+    t.key(Key::O, Modifiers::COMMAND);
+    t.type_path(&t.app.path_input.clone(), &path);
+    t.click_text("Открыть");
+    t.click_text("02 Сквозь всё #2");
+    t.click_text("В обе стороны");
+    t.click_text("По нормали");
+    t.click_text("Применить");
+    t.key(Key::S, Modifiers::COMMAND);
+    let mut p = Part::from_file(&path).unwrap();
+    assert_eq!(
+        p.to_value().unwrap()["features"][1]["profile"]["radius"],
+        "r"
+    );
+    let mut parameters = p.parameters.clone();
+    parameters.insert("r".into(), ParamValue::Number(4.));
+    p.set_parameters(parameters).unwrap();
+    assert!((p.evaluate().unwrap().volume() - (12000. - 5. * 16. * PI)).abs() < 1e-6);
+}

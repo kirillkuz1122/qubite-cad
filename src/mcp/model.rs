@@ -882,6 +882,23 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
             optional_at(obj, BASE)?;
             optional_segments(obj, BASE)?;
         }
+        "through_all_cut" => {
+            if !matches!(
+                obj.get("direction").and_then(Value::as_str),
+                Some("both" | "forward" | "reverse")
+            ) {
+                return Err(
+                    ToolError::new(E_ARG, "direction: both, forward или reverse")
+                        .with_path(format!("{BASE}/direction")),
+                );
+            }
+            let profile = obj.get("profile").ok_or_else(|| {
+                ToolError::new(E_ARG, "поле profile обязательно")
+                    .with_path(format!("{BASE}/profile"))
+            })?;
+            validate_profile(profile, &format!("{BASE}/profile"))?;
+            optional_at(obj, BASE)?;
+        }
         "extrude" => {
             positive_number(obj, "height", BASE)?;
             optional_at(obj, BASE)?;
@@ -1453,7 +1470,7 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 E_SCHEMA,
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
-                     extrude, sketch_extrude, revolve, loft, sweep, coil, thread, scale, split, \
+                     extrude, through_all_cut, sketch_extrude, revolve, loft, sweep, coil, thread, scale, split, \
                      offset, step, text, rib, fillet_all, chamfer_all, hole, shell, fillet_edges, \
                      chamfer_edges, linear_pattern, mirror, circular_pattern"
                 ),
@@ -1484,6 +1501,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::Cylinder { .. } => "cylinder",
         FeatureKind::Sphere { .. } => "sphere",
         FeatureKind::Cone { .. } => "cone",
+        FeatureKind::ThroughAllCut(_) => "through_all_cut",
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SketchExtrude { .. } => "sketch_extrude",
         FeatureKind::Revolve { .. } => "revolve",
@@ -1512,6 +1530,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
 /// Режим фичи (у операций над телом и паттернов его нет).
 pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
     match &feature.kind {
+        FeatureKind::ThroughAllCut(_) => Some("cut"),
         FeatureKind::Box { mode, .. }
         | FeatureKind::Cylinder { mode, .. }
         | FeatureKind::Sphere { mode, .. }
@@ -1593,6 +1612,11 @@ pub fn feature_summary(feature: &Feature) -> String {
             num(*radius),
             num(*height),
             vec3_text(*at)
+        ),
+        FeatureKind::ThroughAllCut(cut) => format!(
+            "through_all_cut {} @ {}",
+            cut.direction.label(),
+            vec3_text(cut.at)
         ),
         FeatureKind::Extrude {
             profile,

@@ -1186,6 +1186,14 @@ fn is_eval_safe(part: &Part) -> bool {
                     "xy" | "xz" | "yz"
                 )
         }
+        FeatureKind::ThroughAllCut(cut) => {
+            at_safe(cut.at)
+                && profile_safe(&cut.profile)
+                && cut
+                    .on_plane
+                    .as_deref()
+                    .is_none_or(|p| matches!(p, "xy" | "xz" | "yz"))
+        }
         FeatureKind::Step { .. } => false,
         FeatureKind::Loft { .. }
         | FeatureKind::Sweep { .. }
