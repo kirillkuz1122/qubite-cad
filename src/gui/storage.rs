@@ -86,22 +86,87 @@ pub fn needs_autosave(last_change_time: f64, last_autosave_time: f64, interval: 
     last_change_time > last_autosave_time && last_change_time - last_autosave_time >= interval
 }
 
-/// Атомарно пишет деталь в файл автосохранения (JSON, `tmp + fsync + rename`).
-///
-/// # Errors
-/// [`CadError::Json`] — деталь не сериализуется; [`CadError::Io`] — ошибка
-/// создания каталога или записи файла.
-pub fn write_autosave(part: &Part, path: &Path) -> Result<(), CadError> {
-    let json = part.to_json()?;
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+fn has_active_face_boss(part: &Part) -> bool {
+    part.features[..part.built_count()]
+        .iter()
+        .any(|f| f.enabled && matches!(f.kind, FeatureKind::FaceSketchBoss(_)))
+}
+
+fn has_relative_step(part: &Part) -> bool {
+    part.features
+        .iter()
+        .any(|f| matches!(&f.kind, FeatureKind::Step { path, .. } if Path::new(path).is_relative()))
+}
+
+/// Ordinary parts with a broken legacy timeline can still be saved for repair.
+/// An active semantic face support, however, must never be published as if
+/// the partial inspection mesh were the result. Respect the current rollback.
+fn validate_part_for_save(cache: &mut EvalCache, part: &Part) -> Result<(), CadError> {
+    if has_active_face_boss(part) {
+        cache.evaluate(part).map_err(|error| CadError::InvalidParameter(format!(
+            "Файл не изменён: активная история с выступом на грани не построена полностью. Исправьте ошибку или откатите историю. {error}"
+        )))?;
+    }
+    Ok(())
+}
+
+/// Rebase all STEP links (including suppressed/future features and their
+/// expressions), then check the active model exactly as it will reopen.
+pub(super) fn rebase_part_for_save(
+    cache: &mut EvalCache,
+    part: &mut Part,
+    parent: &Path,
+) -> Result<(), CadError> {
+    if has_active_face_boss(part) && has_relative_step(part) && !parent.is_dir() {
+        // A rebased `../original/pad.step` cannot be opened through a directory
+        // that does not exist yet. Don't create it for an already-broken model.
+        validate_part_for_save(cache, part)?;
         fs::create_dir_all(parent).map_err(|source| CadError::Io {
-            path: path.to_path_buf(),
+            path: parent.to_path_buf(),
             source,
         })?;
     }
+    part.rebase_step_paths(parent);
+    validate_part_for_save(cache, part)
+}
+
+/// Атомарно пишет деталь в файл автосохранения (JSON, `tmp + fsync + rename`).
+/// В детали с выступом на грани относительные STEP-ссылки сохраняют источник,
+/// даже если каталог восстановления отличается от каталога модели.
+///
+/// # Errors
+/// [`CadError::InvalidParameter`] — деталь с активным выступом на грани
+/// не построена полностью; [`CadError::Json`] — ошибка сериализации;
+/// [`CadError::Io`] — ошибка создания каталога или записи файла.
+pub fn write_autosave(part: &Part, path: &Path) -> Result<(), CadError> {
+    write_autosave_cached(&mut EvalCache::new(), part, path)
+}
+
+fn write_autosave_cached(cache: &mut EvalCache, part: &Part, path: &Path) -> Result<(), CadError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut relocated;
+    let doc = if part.base_dir.as_deref().unwrap_or_else(|| Path::new(".")) != parent
+        && part
+            .features
+            .iter()
+            .any(|f| matches!(f.kind, FeatureKind::FaceSketchBoss(_)))
+        && has_relative_step(part)
+    {
+        relocated = part.clone();
+        rebase_part_for_save(cache, &mut relocated, parent)?;
+        &relocated
+    } else {
+        validate_part_for_save(cache, part)?;
+        part
+    };
+    let json = doc.to_json()?;
+    fs::create_dir_all(parent).map_err(|source| CadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     atomic::write_bytes(path, json.as_bytes()).map_err(|source| CadError::Io {
         path: path.to_path_buf(),
         source,
@@ -942,7 +1007,7 @@ impl QcApp {
             None => autosave_path_for(Path::new("")),
         };
         let result = match self.part.as_ref() {
-            Some(part) => write_autosave(part, &path),
+            Some(part) => write_autosave_cached(&mut self.eval_cache, part, &path),
             None => return,
         };
         self.last_autosave_time = now;

@@ -2910,3 +2910,175 @@ fn mcp_through_all_at_rollback_marker_validates_the_new_active_prefix() {
     client.shutdown();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn mcp_face_sketch_boss_discovery_cas_and_atomic_support() {
+    let dir = scratch_dir("face-sketch-boss");
+    let mut client = Client::spawn(&dir);
+    let stock: Value =
+        serde_json::from_str(include_str!("fixtures/located-rectangular-extrusion.json")).unwrap();
+    let id = structured(&client.call("new_part", json!({"name":"supported"})))["part_id"].clone();
+    assert_eq!(
+        client.call(
+            "add_feature",
+            json!({"part_id":id,"feature":stock["features"][0]})
+        )["isError"],
+        false
+    );
+    let params = client.call("set_parameters", json!({"part_id":id,"parameters":{"r":1}}));
+    assert_eq!(params["isError"], false, "{params}");
+    let listed = client.call(
+        "list_features",
+        json!({"part_id":id,"include_sketch_supports":true}),
+    );
+    let discovery = structured(&listed);
+    assert_eq!(discovery["features"][0]["id"], 1);
+    let rev = discovery["revision"].as_u64().unwrap();
+    let all = discovery["sketch_supports"].as_array().unwrap();
+    assert_eq!(all.len(), 6);
+    let z = all
+        .iter()
+        .find(|row| row["support"]["side"] == "z_max")
+        .unwrap();
+    assert_eq!(z["support"]["source_feature_id"], 1);
+    assert_eq!(z["frame"]["origin"], json!([0.0, 0.0, 2.0]));
+    assert_eq!(z["frame"]["normal"], json!([0.0, 0.0, 1.0]));
+    assert_eq!(z["outline_uv_mm"].as_array().unwrap().len(), 4);
+    let feature = json!({"type":"face_sketch_boss","support":z["support"],"height":2, "profile":{"type":"sketch_v1","sketch":{"points":[{"id":1,"xy":[3,3]}],"outer":{"id":1,"curves":[{"id":1,"type":"circle","center":1,"radius":"r"}]}}}});
+    let accepted = client.call(
+        "add_feature",
+        json!({"part_id":id,"expected_revision":rev,"feature":feature}),
+    );
+    assert_eq!(accepted["isError"], false, "{accepted}");
+    let rev = revision_of(&accepted);
+    assert!((volume_of(&accepted) - (108. + 2. * std::f64::consts::PI)).abs() < 1e-5);
+    let q = client.call(
+        "list_features",
+        json!({"part_id":id,"include_sketch_supports":true}),
+    );
+    assert_eq!(structured(&q)["sketch_supports"], json!([])); // not a verified unmodified support now
+    let stale = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":0,"patch":{"height":4},"expected_revision":rev-1}),
+    );
+    assert_eq!(stale["isError"], true);
+    let mut miss = feature["profile"].clone();
+    miss["sketch"]["points"][0]["xy"] = json!([100, 100]);
+    for patch in [
+        json!({"support":{"source_feature_id":99}}),
+        json!({"support":{"side":"rounded"}}),
+        json!({"mode":"cut"}),
+        json!({"profile":miss}),
+        json!({"at":[0,0,0]}),
+    ] {
+        let failed = client.call(
+            "update_feature",
+            json!({"part_id":id,"index":1,"expected_revision":rev,"check":false,"patch":patch}),
+        );
+        assert_eq!(failed["isError"], true, "{patch}: {failed}");
+        assert_eq!(
+            revision_of(&client.call("info", json!({"part_id":id}))),
+            rev
+        );
+    }
+    for (tool, args) in [
+        (
+            "update_feature",
+            json!({"index":0,"patch":{"enabled":false}}),
+        ),
+        ("delete_feature", json!({"index":0})),
+        ("reorder_feature", json!({"from":0,"to":1})),
+    ] {
+        let mut args = args;
+        args["part_id"] = id.clone();
+        args["expected_revision"] = json!(rev);
+        args["check"] = json!(false);
+        let failed = client.call(tool, args);
+        assert_eq!(failed["isError"], true, "{tool}: {failed}");
+        assert_eq!(
+            revision_of(&client.call("info", json!({"part_id":id}))),
+            rev
+        );
+    }
+    let host_edit = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":0,"expected_revision":rev,"patch":{"at":[7,0,0],"height":4}}),
+    );
+    assert_eq!(host_edit["isError"], false, "{host_edit}");
+    let rev = revision_of(&host_edit);
+    assert!((volume_of(&host_edit) - (216. + 2. * std::f64::consts::PI)).abs() < 1e-5);
+    let wrong_parameter = client.call(
+        "set_parameters",
+        json!({"part_id":id,"expected_revision":rev,"parameters":{"r":10},"evaluate":false}),
+    );
+    assert_eq!(wrong_parameter["isError"], true, "{wrong_parameter}");
+    let height_edit = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":1,"expected_revision":rev,"patch":{"height":3}}),
+    );
+    assert_eq!(height_edit["isError"], false, "{height_edit}");
+    assert!((volume_of(&height_edit) - (216. + 3. * std::f64::consts::PI)).abs() < 1e-5);
+    let rev = revision_of(&height_edit);
+    let save = client.call(
+        "save_part",
+        json!({"part_id":id,"expected_revision":rev,"path":"part.json"}),
+    );
+    assert_eq!(save["isError"], false, "{save}");
+    let saved: Value = serde_json::from_slice(&fs::read(dir.join("part.json")).unwrap()).unwrap();
+    assert_eq!(saved["features"][1]["support"], feature["support"]);
+    assert_eq!(
+        saved["features"][1]["profile"]["sketch"]["outer"]["curves"][0]["radius"],
+        "r"
+    );
+    assert!(
+        saved["features"][1]["profile"]["sketch"]
+            .get("plane")
+            .is_none()
+    );
+    for (tool, path) in [("export_step", "boss.step"), ("export_3mf", "boss.3mf")] {
+        let export = client.call(tool, json!({"part_id":id,"path":path}));
+        assert_eq!(export["isError"], false, "{export}");
+        assert!(dir.join(path).metadata().unwrap().len() > 100);
+    }
+    // Reload from bytes (not the cached handle), then refuse to replace this
+    // document with an externally broken active attachment.
+    let reopen = client.call("open_part", json!({"path":"part.json","reload":true}));
+    assert_eq!(reopen["isError"], false, "{reopen}");
+    let active_rev = revision_of(&reopen);
+    let mut broken = saved.clone();
+    broken["features"][1]["support"]["source_feature_id"] = json!(99);
+    fs::write(dir.join("part.json"), broken.to_string()).unwrap();
+    let refused = client.call("open_part", json!({"path":"part.json","reload":true}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(
+        revision_of(&client.call("info", json!({"part_id":id}))),
+        active_rev
+    );
+    let fr = client.call("freeze_feature", json!({"part_id":id,"through":1}));
+    assert_eq!(fr["isError"], false);
+    let rebind = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":1,"patch":{"support":{"source_feature_id":99}}}),
+    );
+    assert_eq!(
+        rebind["isError"], true,
+        "stored support identity is immutable even while inactive"
+    );
+    let changed = client.call(
+        "update_feature",
+        json!({"part_id":id,"index":1,"patch":{"profile":miss}}),
+    );
+    assert_eq!(
+        changed["isError"], false,
+        "sketch behind rollback may be edited: {changed}"
+    );
+    let r = revision_of(&changed);
+    let fail = client.call(
+        "freeze_feature",
+        json!({"part_id":id,"through":null,"evaluate":false,"expected_revision":r}),
+    );
+    assert_eq!(fail["isError"], true, "{fail}");
+    assert_eq!(revision_of(&client.call("info", json!({"part_id":id}))), r);
+    client.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}

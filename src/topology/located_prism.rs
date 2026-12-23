@@ -1,5 +1,6 @@
-//! Geometry-verified, runtime-only provenance for one straight XY extrusion.
-//! This intentionally does not assign persistent names or handle generic STEP.
+//! Geometry-verified roles for one straight rectangular XY extrusion.
+//! Surface handles are ephemeral. Only the six named design roles of this
+//! constrained source feature can be persisted, not generic CAD topology.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,9 +9,10 @@ use cadrum::{DVec3, Edge, Solid, SurfaceKind, Tessellation};
 use super::{EdgePick, FacePick, TopologySnapshot};
 use crate::{
     error::CadError,
-    exact_sketch::Curve,
-    part::{FeatureKind, Mode, Part, Profile},
+    exact_sketch::{Curve, SketchPlane},
+    part::{Feature, FeatureKind, Mode, Part, Profile},
 };
+use serde::{Deserialize, Serialize};
 
 const TOL_MM: f64 = 5e-7;
 const MIN_SPAN_MM: f64 = 1e-4;
@@ -27,6 +29,68 @@ pub enum LocatedPrismError {
 }
 
 type Result<T> = std::result::Result<T, LocatedPrismError>;
+
+/// The six geometric roles of a verified principal-axis rectangular extrusion.
+/// The order in ALL must match the roles of FACE_CORNERS, not OCCT face order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum PrismSide {
+    XMin,
+    XMax,
+    YMin,
+    YMax,
+    ZMin,
+    ZMax,
+}
+
+impl PrismSide {
+    pub const ALL: [Self; 6] = [
+        Self::XMin,
+        Self::XMax,
+        Self::YMin,
+        Self::YMax,
+        Self::ZMin,
+        Self::ZMax,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::XMin => "−X",
+            Self::XMax => "+X",
+            Self::YMin => "−Y",
+            Self::YMax => "+Y",
+            Self::ZMin => "−Z",
+            Self::ZMax => "+Z",
+        }
+    }
+    fn axes(self) -> (DVec3, DVec3) {
+        match self {
+            Self::XMin => (DVec3::NEG_X, DVec3::NEG_Y),
+            Self::XMax => (DVec3::X, DVec3::Y),
+            Self::YMin => (DVec3::NEG_Y, DVec3::X),
+            Self::YMax => (DVec3::Y, DVec3::NEG_X),
+            Self::ZMin => (DVec3::NEG_Z, DVec3::X),
+            Self::ZMax => (DVec3::Z, DVec3::X),
+        }
+    }
+}
+
+/// A design reference, never a face ordinal or an OCCT pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaceSupport {
+    pub source_feature_id: u32,
+    pub side: PrismSide,
+}
+
+/// Read-only authoring discovery. Only `support` is used as persisted input;
+/// the other fields describe the exact current evaluation.
+#[derive(Clone, Debug, Serialize)]
+pub struct SketchSupportDescriptor {
+    pub support: FaceSupport,
+    pub frame: SketchPlane,
+    pub outline_uv_mm: [[f64; 2]; 4],
+}
 
 /// Geometry and scoped handles from one verified, evaluated rectangular extrusion.
 pub struct LocatedPrism {
@@ -72,6 +136,54 @@ impl LocatedPrism {
     #[cfg(feature = "gui")]
     pub(crate) fn from_evaluated(part: &Part, solid: &Solid) -> Result<Self> {
         Self::verify(Bounds::from_part(part)?, solid.shallow())
+    }
+
+    /// Recheck against the accumulated solid *before* a consumer is evaluated.
+    /// No meshing, index rebinding or nested timeline evaluation.
+    pub(crate) fn from_prefix(features: &[Feature], body: &Solid) -> Result<Self> {
+        Self::verify(Bounds::from_features(features)?, body.shallow())
+    }
+
+    pub fn source_feature_id(&self) -> u32 {
+        self.bounds.source_id
+    }
+
+    pub fn supports(&self) -> impl Iterator<Item = SketchSupportDescriptor> + '_ {
+        PrismSide::ALL
+            .into_iter()
+            .map(|side| SketchSupportDescriptor {
+                support: FaceSupport {
+                    source_feature_id: self.source_feature_id(),
+                    side,
+                },
+                frame: self.frame(side),
+                outline_uv_mm: self.outline_uv(side),
+            })
+    }
+
+    /// Right-handed face frame; UV origin is the corner of minimum local U,V.
+    pub fn frame(&self, side: PrismSide) -> SketchPlane {
+        let (n, u) = side.axes();
+        let v = n.cross(u);
+        let mut origin = self.bounds.lo;
+        for i in 0..3 {
+            if n[i] > 0. || u[i] < 0. || v[i] < 0. {
+                origin[i] = self.bounds.hi[i];
+            }
+        }
+        SketchPlane {
+            origin: origin.to_array(),
+            normal: n.to_array(),
+            x_axis: u.to_array(),
+        }
+    }
+
+    pub fn outline_uv(&self, side: PrismSide) -> [[f64; 2]; 4] {
+        let (n, u) = side.axes();
+        let span = self.bounds.hi - self.bounds.lo;
+        let width = span.dot(u).abs();
+        let height = span.dot(n.cross(u)).abs();
+        [[0., 0.], [width, 0.], [width, height], [0., height]]
     }
 
     fn verify(bounds: Bounds, solid: Solid) -> Result<Self> {
@@ -250,15 +362,18 @@ fn diagonal(mut corners: u8) -> bool {
 }
 
 struct Bounds {
+    source_id: u32,
     lo: DVec3,
     hi: DVec3,
 }
 
 impl Bounds {
     fn from_part(part: &Part) -> Result<Self> {
-        let mut active = part.features[..part.built_count()]
-            .iter()
-            .filter(|f| f.enabled);
+        Self::from_features(&part.features[..part.built_count()])
+    }
+
+    fn from_features(features: &[Feature]) -> Result<Self> {
+        let mut active = features.iter().filter(|f| f.enabled);
         let Some(feature) = active.next() else {
             return Err(LocatedPrismError::Unsupported);
         };
@@ -342,7 +457,11 @@ impl Bounds {
         {
             return Err(LocatedPrismError::Unsupported);
         }
-        Ok(Self { lo, hi })
+        Ok(Self {
+            source_id: feature.id,
+            lo,
+            hi,
+        })
     }
 
     fn corner(&self, point: DVec3) -> Option<u8> {

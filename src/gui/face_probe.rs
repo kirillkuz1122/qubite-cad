@@ -1,4 +1,4 @@
-//! Read-only inspection of visible Part faces. No saved associations.
+//! Inspect visible Part faces; expose a stable support only for a verified located prism.
 use std::collections::{HashMap, hash_map::Entry};
 
 use cadrum::SurfaceKind;
@@ -34,7 +34,55 @@ pub(super) struct FaceDetails {
     pub(super) kind: &'static str,
 }
 
+/// Only the verified, located-prism path may issue this descriptor. No mesh
+/// slot, OCCT pointer or last-hit coordinate crosses into the saved Part.
+#[derive(Clone, Copy)]
+pub(super) struct SketchFace {
+    pub(super) support: crate::part::FaceSupport,
+    pub(super) outline: [[f64; 2]; 4],
+    frame: crate::exact_sketch::SketchPlane,
+}
+
+impl SketchFace {
+    pub(super) fn from_located(prism: &LocatedPrism, side: crate::part::PrismSide) -> Self {
+        Self {
+            support: crate::part::FaceSupport {
+                source_feature_id: prism.source_feature_id(),
+                side,
+            },
+            outline: prism.outline_uv(side),
+            frame: prism.frame(side),
+        }
+    }
+
+    fn axes(self) -> [cadrum::DVec3; 2] {
+        let u = cadrum::DVec3::from_array(self.frame.x_axis);
+        [u, cadrum::DVec3::from_array(self.frame.normal).cross(u)]
+    }
+
+    pub(super) fn axis_labels(self) -> [&'static str; 2] {
+        self.axes().map(|axis| match axis.to_array() {
+            [1., 0., 0.] => "+X",
+            [-1., 0., 0.] => "−X",
+            [0., 1., 0.] => "+Y",
+            [0., -1., 0.] => "−Y",
+            [0., 0., 1.] => "+Z",
+            [0., 0., -1.] => "−Z",
+            _ => "?", // no nonprincipal frames are issued in this version
+        })
+    }
+
+    pub(super) fn world_corners(self) -> [[f32; 3]; 4] {
+        let origin = cadrum::DVec3::from_array(self.frame.origin);
+        let [u, v] = self.axes();
+        self.outline
+            .map(|[x, y]| (origin + u * x + v * y).to_array().map(|n| n as f32))
+    }
+}
+
 pub(super) struct FaceProbe {
+    sketch_faces: Option<[SketchFace; 6]>,
+    pub(super) choosing_support: bool,
     snapshot: crate::topology::TopologySnapshot,
     picks: Vec<crate::topology::FacePick>,
     by_triangle: Vec<u32>,
@@ -68,8 +116,12 @@ impl FaceProbe {
             && let Ok(by_triangle) = prism.render_face_slots(&vertices, &mesh.indices)
         {
             let edges = EdgeProbe::from_located(&prism);
+            let sketch_faces =
+                crate::part::PrismSide::ALL.map(|side| SketchFace::from_located(&prism, side));
             let (snapshot, picks) = prism.into_render_scope();
-            return Some(Self::with_scope(snapshot, picks, by_triangle, edges));
+            let mut probe = Self::with_scope(snapshot, picks, by_triangle, edges);
+            probe.sketch_faces = Some(sketch_faces);
+            return Some(probe);
         }
         if face_ids.len() != triangles {
             return None;
@@ -110,6 +162,8 @@ impl FaceProbe {
         edges: Option<EdgeProbe>,
     ) -> Self {
         Self {
+            sketch_faces: None,
+            choosing_support: false,
             snapshot,
             picks,
             edges,
@@ -161,6 +215,10 @@ impl FaceProbe {
     pub(super) fn clear_selection(&mut self) {
         self.selected = None;
         self.edge_selected = None;
+    }
+
+    pub(super) fn supports_face_sketch(&self) -> bool {
+        self.sketch_faces.is_some()
     }
 
     pub(super) fn edge_mode(&self) -> bool {
@@ -223,6 +281,16 @@ impl QcApp {
             return None;
         }
         self.face_probe.as_ref()?.details()
+    }
+
+    pub(super) fn fresh_sketch_face(&self) -> Option<SketchFace> {
+        self.fresh_face_details()?;
+        if self.failed_at.is_some() {
+            return None;
+        }
+        let probe = self.face_probe.as_ref()?;
+        let (slot, _) = probe.selected?;
+        probe.sketch_faces.as_ref()?.get(slot as usize).copied()
     }
 
     pub(super) fn fresh_edge_details(&self) -> Option<EdgeDetails> {

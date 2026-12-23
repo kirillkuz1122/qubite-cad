@@ -1006,6 +1006,8 @@ fn arc_polyline(
 pub(crate) struct SketchSession {
     pub(super) editor: SketchEditor,
     pub(super) plane: SketchPlanePreset,
+    pub(super) face: Option<face_probe::SketchFace>,
+    pub(super) face_revision: Option<u64>,
     pub(super) saved_edit: Option<SavedSketchEdit>,
     precision: PrecisionInput,
     dimensions: DimensionTool,
@@ -1126,6 +1128,8 @@ impl SketchSession {
         Self {
             editor: SketchEditor::new(),
             plane: SketchPlanePreset::default(),
+            face: None,
+            face_revision: None,
             saved_edit: None,
             precision: PrecisionInput::default(),
             dimensions: DimensionTool::default(),
@@ -1144,12 +1148,18 @@ impl SketchSession {
     }
 
     fn displayed_axes(&self) -> [&'static str; 2] {
+        if self.face.is_some() {
+            return ["U", "V"];
+        }
         self.saved_edit
             .as_ref()
             .map_or_else(|| self.plane.names(), |edit| edit.axes)
     }
 
     fn displayed_plane(&self) -> &'static str {
+        if let Some(face) = self.face {
+            return face.support.side.label();
+        }
         self.saved_edit
             .as_ref()
             .map_or_else(|| self.plane.label(), |edit| edit.plane_label)
@@ -1160,9 +1170,54 @@ impl SketchSession {
         if self.saved_edit.is_some() {
             return Err("Для сохранённого профиля используйте предпросмотр правки.".into());
         }
-        self.editor
-            .build_exact_profile_on(self.plane)
-            .map(|result| result.profile)
+        let mut profile = self.editor.build_exact_profile_on(self.plane)?.profile;
+        if self.face.is_some() {
+            let Profile::SketchV1 { sketch } = &mut profile else {
+                return Err("Для грани нужен точный профиль.".into());
+            };
+            // Attachment is the sole source of placement. Local U/V
+            // coordinates are not another absolute plane in the file.
+            sketch.plane = None;
+        }
+        Ok(profile)
+    }
+
+    pub(super) fn check_face_revision(&self, revision: u64) -> Result<(), CadError> {
+        if self.face.is_some() && self.face_revision != Some(revision) {
+            return Err(CadError::InvalidParameter("Деталь изменилась во время редактирования. Отмените этот эскиз и выберите грань заново.".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn extrusion_kind(&self, revision: u64) -> Result<FeatureKind, CadError> {
+        self.check_face_revision(revision)?;
+        let profile = self.exact_profile().map_err(CadError::InvalidParameter)?;
+        let height = self.editor.height;
+        if !height.is_finite() || height <= 0. {
+            return Err(CadError::InvalidParameter(
+                "Высота выдавливания должна быть положительной.".into(),
+            ));
+        }
+        if let Some(face) = self.face {
+            if self.editor.mode != Mode::Add {
+                return Err(CadError::InvalidParameter(
+                    "Эскиз на грани поддерживает только выступ наружу.".into(),
+                ));
+            }
+            return Ok(FeatureKind::FaceSketchBoss(crate::part::FaceSketchBoss {
+                support: face.support,
+                profile,
+                height,
+            }));
+        }
+        Ok(FeatureKind::Extrude {
+            profile,
+            height,
+            symmetric: false,
+            on_plane: None,
+            at: [0.; 3],
+            mode: self.editor.mode,
+        })
     }
 
     fn snap_at(&self, world: [f64; 2], bypass: bool) -> Option<SnapResult> {
@@ -1229,7 +1284,11 @@ impl SketchSession {
             }
             None => bounds = Some((point[0], point[1], point[0], point[1])),
         };
-        if let Some(stock) = stock {
+        if let Some(face) = self.face {
+            for uv in face.outline {
+                include(uv);
+            }
+        } else if let Some(stock) = stock {
             include(self.plane.project(stock.bbox.0));
             include(self.plane.project(stock.bbox.1));
         }
@@ -1341,6 +1400,66 @@ impl QcApp {
         self.status = Status::Ok("Эскиз: рисуйте контур на сетке".to_string());
     }
 
+    pub(super) fn start_sketch_from_selection(&mut self) {
+        if self.studio.body_selected && self.studio.picked_point.is_some() {
+            self.start_face_sketch();
+        } else {
+            self.start_sketch();
+        }
+    }
+
+    fn can_enter_face_pick(&self) -> bool {
+        self.operation.is_none()
+            && self.failed_at.is_none()
+            && self
+                .face_probe
+                .as_ref()
+                .is_some_and(|p| p.supports_face_sketch())
+            && self.sketch.as_ref().is_some_and(|s| {
+                s.saved_edit.is_none()
+                    && s.face.is_none()
+                    && s.editor.entities.is_empty()
+                    && s.editor.pending.is_empty()
+                    && s.editor.history.is_empty()
+                    && s.editor.redo.is_empty()
+            })
+    }
+
+    pub(super) fn choose_sketch_face(&mut self) {
+        if !self.can_enter_face_pick() {
+            return;
+        }
+        self.sketch = None;
+        self.studio.body_selected = true;
+        self.editor.selected = None;
+        self.studio.picked_point = None;
+        if let Some(probe) = self.face_probe.as_mut() {
+            probe.set_edge_mode(false);
+            probe.choosing_support = true;
+        }
+        self.dirty = true;
+        self.status = Status::Ok("Щёлкните по грани для эскиза. Esc — отмена.".into());
+    }
+
+    /// Explicit face action never falls back to the world XY plane on a stale pick.
+    pub(super) fn start_face_sketch(&mut self) {
+        let Some(face) = self.fresh_sketch_face() else {
+            self.status = Status::Error(
+                "Выберите грань исходного прямоугольного выдавливания заново или нажмите «Эскиз на базовой плоскости».".into(),
+            );
+            return;
+        };
+        self.start_sketch();
+        if let Some(session) = self.sketch.as_mut() {
+            session.face = Some(face);
+            session.face_revision = Some(self.change_seq);
+        }
+        self.status = Status::Ok(format!(
+            "Эскиз на грани {} · U/V от отмеченного угла",
+            face.support.side.label()
+        ));
+    }
+
     /// Выходит из режима эскиза без создания фичи.
     pub fn cancel_sketch(&mut self) {
         let Some(session) = self.sketch.take() else {
@@ -1368,28 +1487,10 @@ impl QcApp {
                 "режим эскиза не активен".to_string(),
             ));
         };
-        let profile = match session.exact_profile() {
-            Ok(profile) => profile,
-            Err(message) => {
-                let text = format!("Эскиз: {message}");
-                self.status = Status::Error(text.clone());
-                return Err(CadError::InvalidParameter(text));
-            }
-        };
         let height = session.editor.height;
-        if !height.is_finite() || height <= 0.0 {
-            let text = format!("Эскиз: высота должна быть положительной, получено {height}");
-            self.status = Status::Error(text.clone());
-            return Err(CadError::InvalidParameter(text));
-        }
-        let mode = session.editor.mode;
-        let kind = FeatureKind::Extrude {
-            profile,
-            height,
-            symmetric: false,
-            on_plane: None,
-            at: [0.0, 0.0, 0.0],
-            mode,
+        let kind = match session.extrusion_kind(self.change_seq) {
+            Ok(kind) => kind,
+            Err(err) => return self.fail(err),
         };
         if let Err(err) = validate_kind(&kind) {
             self.status = Status::Error(format!("Эскиз: {err}"));
@@ -1493,6 +1594,7 @@ impl QcApp {
         let mut action = PanelAction::None;
         let has_body = self.solid().is_some();
         let can_show_stock = self.sketch_stock().is_some();
+        let can_pick_face = self.can_enter_face_pick();
         let keys_active =
             self.dialog == Dialog::None && !self.palette_open && self.pending_unsaved.is_none();
         let Some(session) = self.sketch.as_mut() else {
@@ -1516,6 +1618,13 @@ impl QcApp {
         workbench::eyebrow(ui, "ЭСКИЗ  /  КОНТУР", c);
         ui.heading("Текущий эскиз");
         ui.horizontal(|ui| {
+            if let Some(face) = session.face {
+                ui.label("Опорная грань");
+                ui.strong(face.support.side.label());
+                let [u, v] = face.axis_labels();
+                ui.weak(format!("· U {u} · V {v}"));
+                return;
+            }
             ui.label("Плоскость");
             egui::ComboBox::from_id_salt("qc-sketch-plane")
                 .selected_text(session.plane.label())
@@ -1533,10 +1642,16 @@ impl QcApp {
                 });
             ui.weak("мм");
         });
+        if can_pick_face && ui.button("Выбрать грань для эскиза").clicked() {
+            return PanelAction::PickSketchFace;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut session.snapping, "Привязки")
                 .on_hover_text("Начало координат, точки, центры, горизонталь/вертикаль и шаг 1 мм. Alt временно отключает.");
-            if can_show_stock {
+            if session.face.is_some() {
+                ui.checkbox(&mut session.show_stock, "Контур опорной грани")
+                    .on_hover_text("Ориентир в координатах U/V. Границы не входят в профиль выступа.");
+            } else if can_show_stock {
                 ui.checkbox(&mut session.show_stock, "Силуэт детали")
                     .on_hover_text("Проекция существующего тела на плоскость эскиза. Только ориентир, без привязок к граням.");
             }
@@ -1607,7 +1722,9 @@ impl QcApp {
                 );
             });
         }
-        if has_body {
+        if session.face.is_some() {
+            ui.label("Операция: выступ наружу от опорной грани");
+        } else if has_body {
             ui.horizontal(|ui| {
                 ui.label("Операция");
                 egui::ComboBox::from_id_salt("qc-sketch-mode")
@@ -1846,7 +1963,16 @@ impl QcApp {
 
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, c.canvas);
-        if stock_bounds.is_some()
+        if let Some(face) = session.face {
+            if session.show_stock {
+                let corners = face.outline.map(|uv| session.to_screen(rect, uv));
+                painter.add(egui::Shape::convex_polygon(
+                    corners.to_vec(),
+                    c.canvas.lerp_to_gamma(c.accent, 0.16),
+                    egui::Stroke::new(1.5, c.accent),
+                ));
+            }
+        } else if stock_bounds.is_some()
             && let Some(body) = self.mesh.as_ref()
         {
             draw_stock_silhouette(&painter, rect, &session, body, c);

@@ -154,6 +154,18 @@ impl QcApp {
                 egui::Stroke::new(1.0, colors.accent.gamma_multiply(0.7)),
                 egui::StrokeKind::Inside,
             );
+            if let Some(face) = self.fresh_sketch_face()
+                && let [Some(a), Some(b), Some(c), Some(d)] = face
+                    .world_corners()
+                    .map(|world| screen_point(cam, rect, aspect, world))
+            {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![a, b, c, d],
+                    colors.accent.gamma_multiply(0.13),
+                    egui::Stroke::new(1.5, colors.accent),
+                ));
+                painter.circle_filled(a, 3., colors.accent);
+            }
             if let Some(point) = self
                 .studio
                 .picked_point
@@ -363,6 +375,15 @@ impl QcApp {
         }
         if let Some(hit) = hit {
             self.select_studio_body(Some(hit.point));
+            if self.face_probe.as_ref().is_some_and(|p| p.choosing_support) {
+                if self.fresh_sketch_face().is_some() {
+                    self.start_face_sketch();
+                } else {
+                    self.status = Status::Error(
+                        "Неоднозначная или устаревшая грань. Щёлкните внутри видимой грани.".into(),
+                    );
+                }
+            }
         } else {
             self.studio.body_selected = false;
             self.studio.picked_point = None;
@@ -1095,6 +1116,78 @@ mod face_probe_tests {
         ))
         .unwrap();
         assert!(app.face_probe.as_ref().unwrap().edges.is_none());
+    }
+
+    #[test]
+    fn workbench_face_boss_refuses_stale_pick_cut_unsupported_body_and_stale_draft() {
+        use crate::part::PrismSide;
+        let mut app = located_rectangle_model();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.));
+        let size = target_size(rect, 1.);
+        let present = |app: &mut QcApp| {
+            app.frame_camera = Some(app.camera);
+            app.view_size = size;
+            app.dirty = false;
+            app.mark_face_probe_presented(true);
+        };
+        app.camera.eye = [4.5, 3., 16.];
+        app.camera.up = [0., 1., 0.];
+        present(&mut app);
+        app.viewport_primary_click(rect, size, rect.center());
+        assert_eq!(
+            app.fresh_sketch_face().unwrap().support.side,
+            PrismSide::ZMax
+        );
+        app.camera.eye = [4.5, 3., -16.];
+        app.start_face_sketch();
+        assert!(
+            !app.is_sketch_mode(),
+            "stale pick must not silently open XY"
+        );
+        present(&mut app);
+        app.start_sketch();
+        app.choose_sketch_face(); // the command-first route, not a preselected face
+        assert!(!app.is_sketch_mode());
+        present(&mut app);
+        app.viewport_primary_click(rect, size, rect.center());
+        let face = app.sketch.as_ref().unwrap().face.unwrap();
+        assert_eq!(face.support.side, PrismSide::ZMin);
+        assert_eq!(face.outline[2], [9., 6.]);
+        let before = app.part().unwrap().to_json().unwrap();
+        let undo = app.undo_count();
+        app.sketch_editor_mut()
+            .unwrap()
+            .add_circle([4., 3.], 1.)
+            .unwrap();
+        assert!(!app.studio_command_available(PaletteCommand::Operation(StudioOperation::Revolve)));
+        for other in [
+            StudioOperation::Revolve,
+            StudioOperation::Hole,
+            StudioOperation::Box,
+        ] {
+            app.start_studio_operation(other);
+            assert!(app.operation.is_none());
+            assert!(app.is_sketch_mode());
+        }
+        app.sketch_editor_mut().unwrap().mode = Mode::Cut;
+        assert!(app.finish_sketch().is_err());
+        assert_eq!(app.undo_count(), undo);
+        assert_eq!(app.part().unwrap().to_json().unwrap(), before);
+        app.sketch_editor_mut().unwrap().mode = Mode::Add;
+        app.set_feature_param(0, "height", 3.).unwrap(); // edit the source while the sketch is open
+        let now = app.part().unwrap().to_json().unwrap();
+        assert!(app.finish_sketch().is_err());
+        app.start_studio_operation(StudioOperation::Extrude);
+        assert!(app.operation.is_none());
+        assert_eq!(app.part().unwrap().to_json().unwrap(), now);
+        app.cancel_sketch();
+        app.load_part_str(include_str!(
+            "../../examples/parts/controller-cover-exact.json"
+        ))
+        .unwrap();
+        assert!(!app.face_probe.as_ref().unwrap().supports_face_sketch());
+        app.start_face_sketch();
+        assert!(!app.is_sketch_mode());
     }
 
     #[test]

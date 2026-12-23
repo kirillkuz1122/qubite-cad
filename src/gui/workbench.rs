@@ -611,6 +611,10 @@ impl QcApp {
             command.detail()
         } else if self.operation.is_some() {
             "Завершите или отмените активную операцию."
+        } else if self.sketch.as_ref().is_some_and(|s| s.face.is_some())
+            && command == PaletteCommand::Operation(StudioOperation::Revolve)
+        {
+            "Для эскиза на грани доступен выступ наружу, но не вращение."
         } else {
             "Недоступно без нужного тела или операции в истории."
         };
@@ -900,6 +904,10 @@ impl QcApp {
         });
         if let Some(stats) = self.stats {
             ui.colored_label(c.accent, "Точное тело OCCT");
+            if self.face_probe.as_ref().is_some_and(|p| p.choosing_support) {
+                ui.strong("Выберите грань для эскиза");
+                ui.weak("Щёлкните внутри видимой грани. Esc — отмена.");
+            }
             ui.add_space(6.0);
             let (x, y, z) = stats.size_mm();
             studio_property(ui, "Габарит X", format!("{x:.2} мм"), c);
@@ -937,6 +945,26 @@ impl QcApp {
                 ui.label("Грань под указателем");
                 studio_property(ui, "Поверхность", face.kind.into(), c);
                 studio_property(ui, "Площадь грани", format!("{:.3} мм²", face.area), c);
+                if let Some(selected) = self.fresh_sketch_face() {
+                    ui.label(format!("Опора: {}", selected.support.side.label()));
+                    if accent_button(ui, "Эскиз на грани", c).clicked() {
+                        return PanelAction::StartFaceSketch;
+                    }
+                } else if face.kind == "Плоскость" {
+                    ui.weak("Привязка поддерживается на гранях одиночного прямоугольного выдавливания XY.");
+                }
+            }
+            if self.studio.body_selected
+                && self.studio.picked_point.is_some()
+                && self.face_probe_enabled()
+                && ui
+                    .button("Эскиз на базовой плоскости")
+                    .on_hover_text(
+                        "Независимый эскиз XY, XZ или YZ без привязки к выбранной грани.",
+                    )
+                    .clicked()
+            {
+                return PanelAction::StartPlaneSketch;
             }
             if let Some(part) = &self.part
                 && let Some(material) = &part.material
@@ -1108,7 +1136,8 @@ pub(super) fn feature_glyph(kind: &FeatureKind) -> Icon {
         FeatureKind::Cylinder { .. } => Icon::Layers,
         FeatureKind::Sphere { .. } => Icon::Circle,
         FeatureKind::Cone { .. } => Icon::Triangle,
-        FeatureKind::ThroughAllCut(_)
+        FeatureKind::FaceSketchBoss(_)
+        | FeatureKind::ThroughAllCut(_)
         | FeatureKind::Extrude { .. }
         | FeatureKind::SketchExtrude { .. } => Icon::ArrowUpFromLine,
         FeatureKind::Revolve { .. } | FeatureKind::Coil { .. } => Icon::Rotate3D,

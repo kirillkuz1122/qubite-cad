@@ -1186,6 +1186,9 @@ fn is_eval_safe(part: &Part) -> bool {
                     "xy" | "xz" | "yz"
                 )
         }
+        FeatureKind::FaceSketchBoss(boss) => {
+            positive_safe(boss.height) && profile_safe(&boss.profile)
+        }
         FeatureKind::ThroughAllCut(cut) => {
             at_safe(cut.at)
                 && profile_safe(&cut.profile)
@@ -1484,8 +1487,8 @@ fn examples_roundtrip_preserves_volume() {
     assert!(!files.is_empty(), "в examples/parts нет JSON-примеров");
     assert_eq!(
         files.len(),
-        18,
-        "ожидаются все 18 примеров из examples/parts"
+        19,
+        "ожидаются все 19 примеров из examples/parts"
     );
 
     for path in files {

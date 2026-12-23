@@ -62,7 +62,7 @@ pub struct FeatureAddArgs {
     /// JSON-полями): box, cylinder, sphere, cone, extrude, revolve, loft, sweep,
     /// coil, thread, scale, split, offset, text, rib, fillet_all, chamfer_all,
     /// hole, shell, fillet_edges, chamfer_edges, linear_pattern, circular_pattern, mirror; для
-    /// step/sketch_extrude/through_all_cut используйте --feature-json.
+    /// step/sketch_extrude/through_all_cut/face_sketch_boss используйте --feature-json.
     #[arg(long = "type", value_name = "TYPE")]
     pub kind_type: Option<String>,
 
@@ -162,8 +162,13 @@ pub fn run(cli: &Cli, args: &FeatureArgs) -> Result<ExitCode, CadError> {
     let lock_path = feature_path(&args.command).to_path_buf();
     let _lock = acquire_part_lock(&lock_path)?;
     let part = read_part(&lock_path)?;
-    let (part_path, command, name) = build_feature_command(&args.command, &part)?;
-    let source = adaptive_edit_source(&args.command, &command, &part)?;
+    let spec = feature_json_input(&args.command, &part)?;
+    let (kind, explicit_source) = spec.map_or((None, None), |(kind, source)| (Some(kind), source));
+    let (part_path, command, name) = build_feature_command(&args.command, &part, kind)?;
+    let source = match explicit_source {
+        Some(source) => Some(source),
+        None => dependent_edit_source(&args.command, &command, &part)?,
+    };
     mutate_and_report_locked(cli, &part_path, part, command, name, source, "feature")
 }
 
@@ -181,16 +186,52 @@ fn feature_path(command: &FeatureCommand) -> &Path {
     }
 }
 
+/// Parse an explicit specification. The dependent boss accepts
+/// the same height/profile expressions as saved documents and MCP. Do not
+/// silently erase those expressions by mixing a full input with overrides.
+fn feature_json_input(
+    command: &FeatureCommand,
+    part: &Part,
+) -> Result<Option<(FeatureKind, Option<serde_json::Value>)>, CadError> {
+    let (text, params) = match command {
+        FeatureCommand::Add(a) => (a.feature_json.as_deref(), &a.params),
+        FeatureCommand::Edit(a) => (a.feature_json.as_deref(), &a.params),
+        _ => return Ok(None),
+    };
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    // Keep the existing single typed parse and diagnostics for ordinary
+    // specs. Only fall back to resolving a boss spec with actual expressions.
+    let parse_error = match serde_json::from_str::<FeatureKind>(text) {
+        Ok(kind) => return Ok(Some((kind, None))),
+        Err(error) => error,
+    };
+    let raw: serde_json::Value = serde_json::from_str(text)?;
+    if raw.get("type").and_then(serde_json::Value::as_str) != Some("face_sketch_boss") {
+        return Err(parse_error.into());
+    }
+    let numeric = qubite_cad::part::resolve_feature_value(&raw, &part.parameters, "feature")?;
+    if raw == numeric {
+        return Err(parse_error.into());
+    }
+    if !params.is_empty() {
+        return Err(CadError::InvalidParameter("Для выступа с формулами передайте полный --feature-json без --param. Затем при необходимости выполните feature edit.".into()));
+    }
+    Ok(Some((serde_json::from_value(numeric)?, Some(raw))))
+}
+
 /// Разбирает [`FeatureCommand`] в путь, [`HistoryCommand`] и опциональное
 /// имя (для `add`/`edit`, применяется как `Rename` после основной команды).
 fn build_feature_command(
     command: &FeatureCommand,
     part: &Part,
+    specified: Option<FeatureKind>,
 ) -> Result<(PathBuf, HistoryCommand, Option<String>), CadError> {
     match command {
         FeatureCommand::Add(args) => {
-            let mut kind = if let Some(json_text) = &args.feature_json {
-                serde_json::from_str::<FeatureKind>(json_text)?
+            let mut kind = if let Some(kind) = specified {
+                kind
             } else {
                 let type_name = args.kind_type.as_deref().ok_or_else(|| {
                     CadError::InvalidParameter("add: укажите --type или --feature-json".to_string())
@@ -214,8 +255,8 @@ fn build_feature_command(
         FeatureCommand::Edit(args) => {
             let position = resolve_selector(part, &args.selector)?;
             let current = part.features[position].kind.clone();
-            let mut kind = if let Some(json_text) = &args.feature_json {
-                serde_json::from_str::<FeatureKind>(json_text)?
+            let mut kind = if let Some(kind) = specified {
+                kind
             } else {
                 current
             };
@@ -284,32 +325,33 @@ fn build_feature_command(
     }
 }
 
-/// A numeric edit is not a whole-feature replacement. Preserve formulas in
-/// the profile and in placement components that the CLI did not override.
-fn adaptive_edit_source(
+/// A partial edit does not replace unrelated expressions in a dependent
+/// sketch operation, or in the extrusion on which a face sketch depends.
+fn dependent_edit_source(
     args: &FeatureCommand,
     command: &HistoryCommand,
     part: &Part,
-) -> Result<Option<(u32, serde_json::Value)>, CadError> {
-    let (
-        FeatureCommand::Edit(edit),
-        HistoryCommand::Update {
-            position,
-            kind: FeatureKind::ThroughAllCut(cut),
-        },
-    ) = (args, command)
+) -> Result<Option<serde_json::Value>, CadError> {
+    let (FeatureCommand::Edit(edit), HistoryCommand::Update { position, kind }) = (args, command)
     else {
         return Ok(None);
     };
-    if edit.feature_json.is_some() {
-        return Ok(None);
-    } // an intentional complete replacement
     let old = &part.features[*position];
-    if part.feature_expression_source(old.id).is_none() {
+    if edit.feature_json.is_some() || part.feature_expression_source(old.id).is_none() {
         return Ok(None);
     }
+    let relevant = match kind {
+        FeatureKind::ThroughAllCut(_) | FeatureKind::FaceSketchBoss(_) => true,
+        FeatureKind::Extrude { .. } => part.features.iter().any(|f|
+            matches!(&f.kind, FeatureKind::FaceSketchBoss(boss) if boss.support.source_feature_id == old.id)),
+        _ => false,
+    };
+    if !relevant {
+        return Ok(None);
+    }
+
     let mut next = old.clone();
-    next.kind = FeatureKind::ThroughAllCut(cut.clone());
+    next.kind = kind.clone();
     let numeric = serde_json::to_value(&next)?;
     let mut source = part.feature_value_preserving_expressions(&next);
     for assignment in &edit.params {
@@ -317,20 +359,21 @@ fn adaptive_edit_source(
             .split_once('=')
             .map(|(k, _)| k.trim().to_ascii_lowercase().replace('.', "_"))
             .unwrap_or_default();
-        // apply_params/Feature::set_param have already validated this exact key.
-        let i = match key.as_str() {
-            "at_x" | "at0" => 0,
-            "at_y" | "at1" => 1,
-            "at_z" | "at2" => 2,
+        // apply_params already verified the key for this particular kind.
+        // Explicitly writing the old numeric value ALSO detaches that expression.
+        match key.as_str() {
+            "h" | "height" => source["height"] = numeric["height"].clone(),
+            "at_x" | "at0" => source["at"][0] = numeric["at"][0].clone(),
+            "at_y" | "at1" => source["at"][1] = numeric["at"][1].clone(),
+            "at_z" | "at2" => source["at"][2] = numeric["at"][2].clone(),
             _ => {
                 return Err(CadError::InvalidParameter(format!(
-                    "unsupported through_all_cut parameter {key}"
+                    "unsupported partial parameter {key}"
                 )));
             }
-        };
-        source["at"][i] = numeric["at"][i].clone();
+        }
     }
-    Ok((source != numeric).then_some((old.id, source)))
+    Ok((source != numeric).then_some(source))
 }
 
 /// Устанавливает режим у «тела» фичи (для CLI до мутации).
@@ -338,6 +381,11 @@ fn kind_set_mode(kind: &mut FeatureKind, mode: qubite_cad::part::Mode) -> Result
     if matches!(kind, FeatureKind::ThroughAllCut(_)) && mode != qubite_cad::part::Mode::Cut {
         return Err(CadError::InvalidParameter(
             "through_all_cut: поддерживается только вычитание".into(),
+        ));
+    }
+    if matches!(kind, FeatureKind::FaceSketchBoss(_)) && mode != qubite_cad::part::Mode::Add {
+        return Err(CadError::InvalidParameter(
+            "face_sketch_boss: поддерживается только добавление материала".into(),
         ));
     }
     let mut feature = qubite_cad::part::Feature::with_kind(

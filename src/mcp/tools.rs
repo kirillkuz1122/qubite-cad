@@ -135,12 +135,12 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
 fn feature_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|through_all_cut|sketch_extrude|revolve|loft|sweep|coil|thread|scale|split|offset|step|text|rib|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|circular_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). through_all_cut: profile, direction (forward/reverse/both), at?, on_plane?; без фиксированной высоты. extrude принимает точный профиль sketch_v1 с аналитическими дугами и отверстиями (см. docs/EXACT-SKETCH.md). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?), text — плоская надпись шрифтом 5×7 (text, height, depth, at?, mode add|cut), rib — ребро жёсткости (start, end, thickness, height, mode), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
+        "description": "Фича по serde-схеме part.json: type = box|cylinder|sphere|cone|extrude|face_sketch_boss|through_all_cut|sketch_extrude|revolve|loft|sweep|coil|thread|scale|split|offset|step|text|rib|fillet_all|chamfer_all|hole|shell|fillet_edges|chamfer_edges|linear_pattern|circular_pattern|mirror. Длины в мм; at — центр (box/sphere) или центр основания (cylinder/cone/extrude/hole). face_sketch_boss: support из list_features(include_sketch_supports:true), локальный профиль sketch_v1 целиком внутри контура без касания краёв, height > 0 наружу. Координаты в мм: U=frame.x_axis, V=normal × U. Не задавайте mode, at или plane. through_all_cut: profile, direction (forward/reverse/both), at?, on_plane?; без фиксированной высоты. extrude принимает точный профиль sketch_v1 с аналитическими дугами и отверстиями (см. docs/EXACT-SKETCH.md). loft — тело по сечениям (sections: [{profile, at}]), sweep — профиль по траектории (profile, path, frame?), coil — пружина (radius, wire_radius, pitch, turns, at?, axis?, handedness?), thread — резьба (kind: external|internal, standard M3..M20 или M10x1.5, либо diameter+pitch; length, at?, axis?, handedness?, clearance?), text — плоская надпись шрифтом 5×7 (text, height, depth, at?, mode add|cut), rib — ребро жёсткости (start, end, thickness, height, mode), scale — масштаб тела (factor, center?), split — разрез плоскостью (point, normal, keep: positive|negative), offset — отступ всех граней (distance). step импортирует STEP-файл из sandbox (path относительно --root).",
         "properties": {
             "type": {
                 "type": "string",
                 "enum": [
-                    "box", "cylinder", "sphere", "cone", "extrude", "through_all_cut",
+                    "box", "cylinder", "sphere", "cone", "extrude", "face_sketch_boss", "through_all_cut",
                     "sketch_extrude", "revolve", "loft", "sweep", "coil",
                     "thread", "scale", "split", "offset", "step", "text", "rib",
                     "fillet_all", "chamfer_all", "hole", "shell",
@@ -149,9 +149,25 @@ fn feature_schema() -> Value {
             },
             "name": { "type": "string", "maxLength": 128 },
             "mode": { "type": "string", "enum": ["add", "cut", "intersect"] },
+            "support": {"type":"object", "description":"Семантическая грань одной поддерживаемой исходной экструзии, не индекс грани",
+                "properties":{"source_feature_id":{"type":"integer","minimum":1,"maximum":u32::MAX},
+                    "side":{"type":"string","enum":["x_min","x_max","y_min","y_max","z_min","z_max"]}},
+                "required":["source_feature_id","side"],"additionalProperties": false},
             "direction": { "type":"string","enum":["forward","reverse","both"],"description":"through_all_cut: по нормали плоскости, против нормали или в обе стороны" }
         },
-        "required": ["type"]
+        "required": ["type"],
+        "allOf":[{
+            "if":{"properties":{"type":{"const":"face_sketch_boss"}},"required":["type"]},
+            "then":{
+                "required":["support","profile","height"],
+                "properties":{
+                    "height":{"oneOf":[{"type":"number","exclusiveMinimum":0,"maximum":1000000},{"type":"string","minLength":1}]},
+                    "profile":{"type":"object","required":["type","sketch"],"additionalProperties":false,
+                        "properties":{"type":{"const":"sketch_v1"}, "sketch":{"type":"object","not":{"required":["plane"]}}}}
+                },
+                "not":{"anyOf":[{"required":["mode"]},{"required":["at"]},{"required":["on_plane"]},{"required":["direction"]}]}
+            }
+        }]
     })
 }
 
@@ -370,8 +386,11 @@ pub fn list_tools() -> Vec<Value> {
         tool_entry(
             "list_features",
             "Список фич",
-            "Компактный список истории фич для планирования правок.",
-            schema_object(json!({ "part_id": part_id_prop() }), &["part_id"]),
+            "История со стабильными id. Запросите include_sketch_supports для шести проверенных сторон одиночного прямоугольного выдавливания XY и локальных координат. Пустой список означает, что подтверждённых опор нет.",
+            schema_object(
+                json!({ "part_id": part_id_prop(), "include_sketch_supports":{"type":"boolean","default":false} }),
+                &["part_id"],
+            ),
             true,
             false,
         ),
@@ -883,9 +902,26 @@ fn part_prefix(part: &Part, count: usize) -> Part {
     }
 }
 
+// A face attachment writes a semantic dependency, not a sampled world
+// plane. Refuse mutations that would invalidate an active attachment even
+// when optional general geometry checking is disabled by the caller.
+fn has_face_attachment(part: &Part, count: usize) -> bool {
+    part.features
+        .iter()
+        .take(count)
+        .any(|feature| feature.enabled && matches!(feature.kind, FeatureKind::FaceSketchBoss(_)))
+}
+
+fn validate_active_face_attachments(part: &Part) -> Result<(), ToolError> {
+    if has_face_attachment(part, part.built_count()) {
+        build_solid(part)?;
+    }
+    Ok(())
+}
+
 /// Строит префикс, если проверка включена и он не пуст.
 fn checked_solid(part: &Part, count: usize, check: bool) -> Result<Option<Solid>, ToolError> {
-    if check && count > 0 {
+    if count > 0 && (check || has_face_attachment(part, count)) {
         build_solid(&part_prefix(part, count)).map(Some)
     } else {
         Ok(None)
@@ -1133,6 +1169,7 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
                 .unwrap_or_else(|| server.sandbox.root().to_path_buf());
             validate_loaded_step_features(server, &part, &base_dir)?;
             part.base_dir = Some(base_dir);
+            validate_active_face_attachments(&part)?;
             let material = extract_material(&text);
             let hash = content_hash(text.as_bytes());
             let doc = server.store.get_mut(&id)?;
@@ -1158,6 +1195,7 @@ fn tool_open_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
         .unwrap_or_else(|| server.sandbox.root().to_path_buf());
     validate_loaded_step_features(server, &part, &base_dir)?;
     part.base_dir = Some(base_dir);
+    validate_active_face_attachments(&part)?;
     let material = extract_material(&text);
     let hash = content_hash(text.as_bytes());
     let id = server
@@ -1215,6 +1253,7 @@ fn tool_save_part(server: &mut Server, obj: &Map<String, Value>) -> Result<Value
         if let Some(dir) = &new_base {
             saved_part.rebase_step_paths(dir);
         }
+        validate_active_face_attachments(&saved_part)?;
         let mut value = saved_part
             .to_value()
             .map_err(|err| internal_error(&format!("сериализация part.json: {err}")))?;
@@ -1480,7 +1519,7 @@ fn tool_add_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
 
     let check_count = candidate.built_count();
 
-    let solid = if check && check_count > 0 {
+    let solid = if check_count > 0 && (check || has_face_attachment(&candidate, check_count)) {
         let check_part = Part {
             schema_version: candidate.schema_version,
             name: candidate.name.clone(),
@@ -1910,7 +1949,7 @@ fn tool_freeze_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<
         Some(count) => Some(count),
     };
     let count = rollback.unwrap_or(len);
-    let (solid, evaluation) = if evaluate {
+    let (solid, evaluation) = if evaluate || has_face_attachment(&base_part, count) {
         if count > 0 {
             let candidate = part_prefix(&base_part, count);
             let solid = build_solid(&candidate).map_err(|mut err| {
@@ -2004,7 +2043,8 @@ fn tool_set_parameters(server: &mut Server, obj: &Map<String, Value>) -> Result<
         .resolved_parameters()
         .map_err(|err| cad_error_tool(&err))?;
     let definitions = serde_json::to_value(&candidate.parameters).unwrap_or_else(|_| json!({}));
-    let checked = evaluate && !candidate.features.is_empty();
+    let checked = (evaluate || has_face_attachment(&candidate, candidate.built_count()))
+        && !candidate.features.is_empty();
     let solid = if checked {
         Some(build_solid(&candidate)?)
     } else {
@@ -2209,6 +2249,7 @@ fn tool_apply_edits(server: &mut Server, obj: &Map<String, Value>) -> Result<Val
 
 fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
     let part_id = need_str(obj, "part_id")?;
+    let include_supports = opt_bool(obj, "include_sketch_supports", false)?;
     let doc = server.store.get(part_id)?;
     let active = doc.active_count();
     let features = doc
@@ -2220,6 +2261,8 @@ fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<V
             let name = feature.name.as_deref();
             let mut map = Map::new();
             map.insert("index".to_string(), json!(index));
+            map.insert("id".to_string(), json!(feature.id));
+            map.insert("enabled".to_string(), json!(feature.enabled));
             map.insert("type".to_string(), json!(feature_type_name(feature)));
             if let Some(name) = name {
                 map.insert("name".to_string(), json!(name));
@@ -2232,11 +2275,23 @@ fn tool_list_features(server: &mut Server, obj: &Map<String, Value>) -> Result<V
             Value::Object(map)
         })
         .collect::<Vec<_>>();
-    Ok(json!({
+    let mut result = json!({
         "part_id": doc.id,
+        "revision": doc.revision,
         "active_through": doc.active_through(),
         "features": features,
-    }))
+    });
+    if include_supports {
+        use qubite_cad::topology::located_prism::LocatedPrism;
+        // First verify source semantics, then the B-rep; never substitute a
+        // sampled world plane when the source is unsupported or ambiguous.
+        result["sketch_supports"] = json!(
+            LocatedPrism::from_part(&doc.part)
+                .map(|prism| prism.supports().collect::<Vec<_>>())
+                .unwrap_or_default()
+        );
+    }
+    Ok(result)
 }
 
 fn tool_get_feature(server: &mut Server, obj: &Map<String, Value>) -> Result<Value, ToolError> {
