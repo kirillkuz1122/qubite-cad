@@ -100,6 +100,10 @@ pub fn run(cli: &Cli, args: &SetMaterialArgs) -> Result<ExitCode, CadError> {
         )?)
     };
 
+    // Do not re-save a file with a broken live attachment as a valid edit.
+    if super::active_face_boss(&part) {
+        part.evaluate()?;
+    }
     write_part_atomic(&args.part, &part)?;
 
     if cli.json {

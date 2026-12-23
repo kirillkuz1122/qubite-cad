@@ -148,6 +148,8 @@ impl OperationDraft {
     fn result_label(&self) -> &'static str {
         if self.saved_sketch.is_some() {
             "Правка эскиза"
+        } else if matches!(self.base.kind, FeatureKind::FaceSketchBoss(_)) {
+            "Выступ на грани"
         } else if self.editor.through_all.is_some() {
             "Сквозь всё"
         } else if self.approximate_revolve {
@@ -212,6 +214,14 @@ impl QcApp {
     }
 
     fn studio_base_kind(&self, operation: StudioOperation) -> Result<FeatureKind, CadError> {
+        if let Some(session) = self.sketch.as_ref().filter(|s| s.face.is_some()) {
+            session.check_face_revision(self.change_seq)?;
+            if operation != StudioOperation::Extrude {
+                return Err(CadError::InvalidParameter(
+                    "Для эскиза на грани доступен только выступ наружу.".into(),
+                ));
+            }
+        }
         let default_at = [0.0; 3];
         let mode = Mode::Add;
         let z_top = self.stats.map_or(0.0, |stats| f64::from(stats.bbox.1[2]));
@@ -331,16 +341,7 @@ impl QcApp {
                         mode: session.editor.mode,
                     }
                 } else {
-                    FeatureKind::Extrude {
-                        profile: session
-                            .exact_profile()
-                            .map_err(CadError::InvalidParameter)?,
-                        height: session.editor.height,
-                        symmetric: false,
-                        on_plane: None,
-                        at: [0.0; 3],
-                        mode: session.editor.mode,
-                    }
+                    session.extrusion_kind(self.change_seq)?
                 }
             }
         })
@@ -351,8 +352,19 @@ impl QcApp {
             return;
         }
         if operation.needs_profile() && self.sketch.is_none() {
-            self.start_sketch();
-            self.studio.next_sketch_operation = operation;
+            if operation == StudioOperation::Revolve
+                && self.studio.body_selected
+                && self.studio.picked_point.is_some()
+            {
+                self.status = Status::Error(
+                    "Вращение требует независимого эскиза XY, а не выбранной грани.".into(),
+                );
+                return;
+            }
+            self.start_sketch_from_selection();
+            if self.sketch.is_some() {
+                self.studio.next_sketch_operation = operation;
+            }
             return;
         }
         if operation.needs_solid() && self.solid().is_none() {
@@ -406,7 +418,10 @@ impl QcApp {
         let Some((part, session)) = self.part.as_ref().zip(self.sketch.as_ref()) else {
             return;
         };
-        let update = match session.saved_sketch_update(part) {
+        let update = match session
+            .check_face_revision(self.change_seq)
+            .and_then(|_| session.saved_sketch_update(part))
+        {
             Ok(update) => update,
             Err(err) => {
                 let message = err.to_string();
@@ -485,6 +500,7 @@ impl QcApp {
             ));
         }
         let (part, index) = self.preview_candidate(draft)?;
+        Self::validate_face_boss_dependencies(&mut self.eval_cache, &part)?;
         let check_cuts = stock_cut::affected(&part, index);
         if part.rollback.is_some()
             && (check_cuts
@@ -673,7 +689,7 @@ impl QcApp {
         ui.heading(draft.result_label());
         let mut fit_cut = false;
         if draft.operation == StudioOperation::Extrude
-            && let Some(sketch) = self.sketch.as_ref()
+            && let Some(sketch) = self.sketch.as_ref().filter(|s| s.face.is_none())
             && let Some(stock) = self.last_report.as_ref().and_then(|r| r.solid.as_ref())
         {
             if ui.button("Сквозь всё").on_hover_text("Адаптивный вырез: при изменении детали длина пересчитывается. Начальное направление — в обе стороны.").clicked() {

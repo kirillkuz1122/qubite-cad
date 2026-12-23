@@ -1,0 +1,119 @@
+{
+  "schema_version": 2,
+  "name": "Выступ на правой грани",
+  "units": "mm",
+  "features": [
+    {
+      "id": 17,
+      "type": "extrude",
+      "height": "T",
+      "profile": {
+        "type": "sketch_v1",
+        "sketch": {
+          "points": [
+            {
+              "id": 1,
+              "xy": [
+                0,
+                0
+              ]
+            },
+            {
+              "id": 2,
+              "xy": [
+                "W",
+                0
+              ]
+            },
+            {
+              "id": 3,
+              "xy": [
+                "W",
+                "D"
+              ]
+            },
+            {
+              "id": 4,
+              "xy": [
+                0,
+                "D"
+              ]
+            }
+          ],
+          "outer": {
+            "id": 1,
+            "curves": [
+              {
+                "type": "line",
+                "id": 1,
+                "start": 1,
+                "end": 2
+              },
+              {
+                "type": "line",
+                "id": 2,
+                "start": 2,
+                "end": 3
+              },
+              {
+                "type": "line",
+                "id": 3,
+                "start": 3,
+                "end": 4
+              },
+              {
+                "type": "line",
+                "id": 4,
+                "start": 4,
+                "end": 1
+              }
+            ]
+          }
+        }
+      },
+      "name": "Прямоугольная заготовка"
+    },
+    {
+      "id": 29,
+      "name": "Выступ на правой грани",
+      "type": "face_sketch_boss",
+      "support": {
+        "source_feature_id": 17,
+        "side": "x_max"
+      },
+      "height": "H",
+      "profile": {
+        "type": "sketch_v1",
+        "sketch": {
+          "points": [
+            {
+              "id": 1,
+              "xy": [
+                14,
+                4
+              ]
+            }
+          ],
+          "outer": {
+            "id": 1,
+            "curves": [
+              {
+                "type": "circle",
+                "id": 1,
+                "center": 1,
+                "radius": "R"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "parameters": {
+    "W": 60,
+    "D": 42,
+    "T": 8,
+    "R": 2,
+    "H": 3
+  }
+}

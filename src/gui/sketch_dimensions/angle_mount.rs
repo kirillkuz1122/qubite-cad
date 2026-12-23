@@ -911,3 +911,6 @@ fn workbench_through_all_inspector_preserves_profile_formula() {
     p.set_parameters(parameters).unwrap();
     assert!((p.evaluate().unwrap().volume() - (12000. - 5. * 16. * PI)).abs() < 1e-6);
 }
+
+#[path = "face_boss_test.rs"]
+mod face_boss;

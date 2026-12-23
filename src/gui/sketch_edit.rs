@@ -347,11 +347,20 @@ impl SavedSketchEdit {
             },
             SketchPlanePreset::label_of,
         );
-        let axes = match plane_label {
-            "XZ" => ["X", "Z"],
-            "YZ" => ["Y", "Z"],
-            "XY" => ["X", "Y"],
-            _ => ["U", "V"],
+        let plane_label = if let FeatureKind::FaceSketchBoss(boss) = &feature.kind {
+            boss.support.side.label()
+        } else {
+            plane_label
+        };
+        let axes = if matches!(feature.kind, FeatureKind::FaceSketchBoss(_)) {
+            ["U", "V"]
+        } else {
+            match plane_label {
+                "XZ" => ["X", "Z"],
+                "YZ" => ["Y", "Z"],
+                "XY" => ["X", "Y"],
+                _ => ["U", "V"],
+            }
         };
         let selected = controls
             .iter()
@@ -1024,9 +1033,29 @@ impl QcApp {
                     "У выбранной операции нет редактируемого точного эскиза.",
                 ));
             };
-            SavedSketchEdit::new(part, feature, sketch, on_plane)
+            let edit = SavedSketchEdit::new(part, feature, sketch, on_plane)?;
+            let face = if let FeatureKind::FaceSketchBoss(boss) = &feature.kind {
+                let mut prefix = part.clone();
+                prefix.rollback = part.position_of(feature.id);
+                let body = self.eval_cache.evaluate(&prefix)?;
+                let prism =
+                    crate::topology::located_prism::LocatedPrism::from_evaluated(&prefix, &body)
+                        .map_err(|_| {
+                            invalid("Не удалось подтвердить опорную грань текущего эскиза.")
+                        })?;
+                if prism.source_feature_id() != boss.support.source_feature_id {
+                    return Err(invalid("Исходное выдавливание опорной грани изменилось."));
+                }
+                Some(face_probe::SketchFace::from_located(
+                    &prism,
+                    boss.support.side,
+                ))
+            } else {
+                None
+            };
+            Ok((edit, face))
         })();
-        let edit = match new_edit {
+        let (edit, face) = match new_edit {
             Ok(edit) => edit,
             Err(err) => {
                 self.status = Status::Error(err.to_string());
@@ -1041,6 +1070,8 @@ impl QcApp {
             session.editor.set_tool(SketchTool::Select);
             session.editor.entities = edit.projected_entities();
             session.saved_edit = Some(edit);
+            session.face = face;
+            session.face_revision = face.map(|_| self.change_seq);
             session.restore_saved_dimensions();
         }
         self.status =

@@ -637,3 +637,174 @@ fn cli_through_all_numeric_edit_preserves_unedited_formula_fields() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cli_face_sketch_boss_keeps_support_and_formulas_atomic_on_edit() {
+    use serde_json::json;
+    let dir = temp_dir("face-boss");
+    let file = dir.join("face.json");
+    let path = as_arg(&file);
+    let mut stock: Value =
+        serde_json::from_str(include_str!("fixtures/located-rectangular-extrusion.json")).unwrap();
+    stock["parameters"] = json!({"w":9,"h":2,"r":1});
+    for i in [1, 2] {
+        stock["features"][0]["profile"]["sketch"]["points"][i]["xy"][0] = json!("w");
+    }
+    fs::write(&file, stock.to_string()).unwrap();
+    let listing = run(&["timeline", path, "--sketch-supports", "--json"]);
+    assert_exit(&listing, 0);
+    let list = json_out(&listing);
+    let supports = list["sketch_supports"].as_array().unwrap();
+    assert_eq!(supports.len(), 6);
+    let z = supports
+        .iter()
+        .find(|f| f["support"]["side"] == "z_max")
+        .unwrap();
+    assert_eq!(z["support"]["source_feature_id"], 1);
+    assert_eq!(z["frame"]["origin"], json!([0.0, 0.0, 2.0]));
+    let boss = json!({"type":"face_sketch_boss","height":"h",
+        "support":{"source_feature_id":1,"side":"z_max"},
+        "profile":{"type":"sketch_v1","sketch":{"points":[{"id":1,"xy":[3,3]}],
+            "outer":{"id":1,"curves":[{"type":"circle","id":1,"center":1,"radius":"r"}]}}}});
+    assert_exit(
+        &run(&["feature", "add", path, "--feature-json", &boss.to_string()]),
+        0,
+    );
+    // Even an explicit equal number overrides only the requested expression.
+    assert_exit(
+        &run(&[
+            "feature", "edit", path, "--id", "2", "--param", "height=2", "--name", "Boss",
+        ]),
+        0,
+    );
+    assert_exit(
+        &run(&["feature", "edit", path, "--id", "1", "--param", "at.x=7"]),
+        0,
+    );
+    assert_exit(&run(&["params", "set", path, "w=20"]), 0);
+    let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        data["features"][0]["profile"]["sketch"]["points"][1]["xy"][0],
+        "w"
+    );
+    assert_eq!(data["features"][1]["height"], 2.0);
+    assert_eq!(
+        data["features"][1]["profile"]["sketch"]["outer"]["curves"][0]["radius"],
+        "r"
+    );
+    assert_eq!(data["features"][1]["support"], boss["support"]);
+    assert!(
+        (Part::from_file(&file).unwrap().evaluate().unwrap().volume()
+            - (20. * 6. * 2. + 2. * std::f64::consts::PI))
+            .abs()
+            < 1e-5
+    );
+    let broken_path = dir.join("externally-broken.json");
+    let mut broken = data.clone();
+    broken["features"][1]["support"]["source_feature_id"] = json!(99);
+    let broken_bytes = broken.to_string().into_bytes();
+    fs::write(&broken_path, &broken_bytes).unwrap();
+    assert!(
+        !run(&["set-material", as_arg(&broken_path), "pla"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&broken_path).unwrap(), broken_bytes);
+    let before = fs::read(&file).unwrap();
+    // Bound source shrinks so it no longer supports the circle, no --geometry required.
+    for args in [
+        vec!["params", "set", path, "w=1"],
+        vec!["feature", "disable", path, "--id", "1"],
+        vec!["feature", "move", path, "--id", "1", "--to-index", "2"],
+        vec!["feature", "edit", path, "--id", "2", "--mode", "cut"],
+    ] {
+        let out = run(&args);
+        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    let mut wrong = boss;
+    wrong["support"]["source_feature_id"] = json!(99);
+    let invalid = run(&[
+        "feature",
+        "edit",
+        path,
+        "--id",
+        "2",
+        "--feature-json",
+        &wrong.to_string(),
+    ]);
+    assert!(!invalid.status.success());
+    assert_eq!(fs::read(&file).unwrap(), before);
+    // A reference after the rollback cursor may intentionally be dormant; activating it cannot commit if stale.
+    assert_exit(&run(&["rollback", path, "1"]), 0);
+    assert_exit(&run(&["params", "set", path, "w=1"]), 0);
+    let frozen = fs::read(&file).unwrap();
+    assert!(!run(&["rollback", path, "--end"]).status.success());
+    assert_eq!(fs::read(&file).unwrap(), frozen);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn csv_face_sketch_boss_validates_each_row_before_writing() {
+    const EXAMPLE: &str = include_str!("../examples/parts/face-mounted-boss.json");
+    let dir = temp_dir("csv-face-support");
+    let base = dir.join("base.json");
+    let matrix = dir.join("matrix.csv");
+    let out = dir.join("variations");
+    fs::create_dir(&out).unwrap();
+    fs::write(&base, EXAMPLE).unwrap();
+    let generate = || {
+        run(&[
+            "--json",
+            "csv",
+            as_arg(&base),
+            as_arg(&matrix),
+            "--out",
+            as_arg(&out),
+        ])
+    };
+
+    // First generate a genuine known-good output, then try to overwrite it.
+    fs::write(&matrix, "name,R\nkept,2\n").unwrap();
+    assert_exit(&generate(), 0);
+    let kept = out.join("kept.json");
+    let before = fs::read(&kept).unwrap();
+    fs::write(&matrix, "name,R\nkept,8\nnew-bad,8\nnew-good,3\n").unwrap();
+    let mixed = generate();
+    assert!(!mixed.status.success());
+    let rows = json_out(&mixed);
+    for i in [0, 1] {
+        assert_eq!(rows[i]["status"], "error");
+        assert!(rows[i]["out_path"].is_null());
+        assert!(!rows[i]["error"].as_str().unwrap().is_empty());
+    }
+    assert_eq!(fs::read(&kept).unwrap(), before);
+    assert!(!out.join("new-bad.json").exists());
+    let volume = 60. * 42. * 8. + 27. * std::f64::consts::PI;
+    assert_eq!(rows[2]["status"], "ok");
+    assert!((rows[2]["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-5);
+    let good = Part::from_file(&out.join("new-good.json")).unwrap();
+    assert!((good.evaluate().unwrap().volume() - volume).abs() < 1e-5);
+
+    // A boss beyond the cursor is dormant. Keep its source and authoritative
+    // radius expression even if this radius could not build on the current face.
+    let mut rolled: Value = serde_json::from_str(EXAMPLE).unwrap();
+    rolled["rollback"] = 1.into();
+    fs::write(&base, rolled.to_string()).unwrap();
+    fs::write(&matrix, "name,R\nrolled,8\n").unwrap();
+    let inactive = generate();
+    assert_exit(&inactive, 0);
+    assert!((json_out(&inactive)[0]["volume_mm3"].as_f64().unwrap() - 20160.).abs() < 1e-5);
+    let output: Value =
+        serde_json::from_slice(&fs::read(out.join("rolled.json")).unwrap()).unwrap();
+    assert_eq!(output["rollback"], 1);
+    assert_eq!(
+        output["features"][1]["support"],
+        rolled["features"][1]["support"]
+    );
+    assert_eq!(
+        output["features"][1]["profile"]["sketch"]["outer"]["curves"][0]["radius"],
+        "R"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

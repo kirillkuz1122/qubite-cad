@@ -441,6 +441,13 @@ fn write_part_atomic(path: &Path, part: &Part) -> Result<(), CadError> {
     })
 }
 
+/// A live face attachment must never be persisted with missing geometry.
+fn active_face_boss(part: &Part) -> bool {
+    part.features[..part.built_count()]
+        .iter()
+        .any(|f| f.enabled && matches!(f.kind, qubite_cad::part::FeatureKind::FaceSketchBoss(_)))
+}
+
 /// Читает деталь, применяет команду, пишет файл атомарно и печатает отчёт.
 /// Caller обязан держать [`PartLockGuard`] на `path`.
 fn mutate_and_report_locked(
@@ -449,11 +456,11 @@ fn mutate_and_report_locked(
     mut part: Part,
     command: HistoryCommand,
     name: Option<String>,
-    preserved_source: Option<(u32, Value)>,
+    preserved_source: Option<Value>,
     label: &str,
 ) -> Result<ExitCode, CadError> {
     let mut change = history::apply(&mut part, command)?;
-    if let Some((id, source)) = preserved_source {
+    if let (Some(id), Some(source)) = (change.focus_id, preserved_source) {
         part.set_feature_expression_source(id, source);
     }
     if let (Some(name), Some(id)) = (name, change.focus_id)
@@ -469,10 +476,11 @@ fn mutate_and_report_locked(
     // length to keep. Never persist a failed, active through-all operation.
     // Keep the established failed-history/rollback contract for other steps.
     if let Some(i) = change.report.failed_at
-        && matches!(
-            part.features[i].kind,
-            qubite_cad::part::FeatureKind::ThroughAllCut(_)
-        )
+        && (active_face_boss(&part)
+            || matches!(
+                part.features[i].kind,
+                qubite_cad::part::FeatureKind::ThroughAllCut(_)
+            ))
         && let FeatureStatus::Error { message } = &change.report.statuses[i]
     {
         return Err(CadError::InvalidParameter(message.clone()));

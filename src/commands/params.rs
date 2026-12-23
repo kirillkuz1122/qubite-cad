@@ -249,7 +249,7 @@ fn run_set(cli: &Cli, args: &ParamsSetArgs) -> Result<ExitCode, CadError> {
     let candidate_text = serde_json::to_string_pretty(&value)?;
     let mut part = Part::from_json(&candidate_text)?;
     part.base_dir = read_part(&args.part)?.base_dir;
-    if args.geometry {
+    if args.geometry || super::active_face_boss(&part) {
         part.evaluate()?;
     }
     let resolved_values = part.resolved_parameters()?;

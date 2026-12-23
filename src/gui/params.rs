@@ -94,6 +94,9 @@ pub(crate) enum PanelAction {
     ImportStep,
     /// Войти в режим 2D-эскиза.
     StartSketch,
+    StartFaceSketch,
+    StartPlaneSketch,
+    PickSketchFace,
     /// Собрать профиль эскиза и создать фичу Extrude.
     SketchDone,
     EditSavedSketch,
@@ -351,6 +354,12 @@ impl FeatureEditor {
         self.through_all = None;
         self.fitted_axis = None;
         match feature.kind.clone() {
+            FeatureKind::FaceSketchBoss(boss) => {
+                self.height = source_text(source, "height", None, boss.height);
+                self.at = ["0".into(), "0".into(), "0".into()];
+                self.symmetric = false;
+                self.mode = Mode::Add;
+            }
             FeatureKind::ThroughAllCut(cut) => {
                 self.through_all = Some(cut.direction);
                 self.mode = Mode::Cut;
@@ -592,6 +601,10 @@ impl FeatureEditor {
                 at,
                 mode,
             },
+            FeatureKind::FaceSketchBoss(mut boss) => {
+                boss.height = parser.float("height", JsonPath::Scalar("height"), &self.height)?;
+                FeatureKind::FaceSketchBoss(boss)
+            }
             FeatureKind::ThroughAllCut(mut cut) => {
                 cut.at = at;
                 cut.direction = self.through_all.unwrap_or(cut.direction);
@@ -852,6 +865,19 @@ impl QcApp {
                 ));
             }
         };
+        if part.features.get(index).is_some_and(|feature| {
+            matches!(
+                feature.kind,
+                FeatureKind::FaceSketchBoss(_)
+                    | FeatureKind::Extrude {
+                        profile: Profile::SketchV1 { .. },
+                        ..
+                    }
+            )
+        }) {
+            // Numeric inspector/API edits must not erase unrelated driving formulas.
+            return self.set_feature_expression(index, key, &value.to_string());
+        }
         let Some(feature) = part.features.get_mut(index) else {
             return self.fail(CadError::InvalidParameter(format!(
                 "фича {index}: в детали {} фич(и)",
@@ -1120,6 +1146,10 @@ fn feature_field_path(kind: &FeatureKind, key: &str) -> Result<JsonPath, CadErro
             "radius" | "r" => Some(JsonPath::Scalar("radius")),
             _ => at(&key),
         },
+        FeatureKind::FaceSketchBoss(_) => match key.as_str() {
+            "height" | "h" => Some(JsonPath::Scalar("height")),
+            _ => None,
+        },
         FeatureKind::ThroughAllCut(_) => at(&key),
         FeatureKind::Extrude { .. } | FeatureKind::SketchExtrude { .. } => match key.as_str() {
             "height" | "h" => Some(JsonPath::Scalar("height")),
@@ -1341,6 +1371,21 @@ pub(crate) fn feature_fields_ui(
                     number_row(ui, "Радиус, мм", &mut editor.radius);
                     number_row(ui, "Глубина (— насквозь)", &mut editor.depth);
                 }
+                FeatureKind::FaceSketchBoss(boss) => {
+                    number_row_with_id(
+                        ui,
+                        "Высота выступа, мм",
+                        &mut editor.height,
+                        Some(egui::Id::unique("qc-face-boss-height")),
+                    );
+                    ui.label("Опорная грань");
+                    ui.label(format!(
+                        "#{} · {}",
+                        boss.support.source_feature_id,
+                        boss.support.side.label()
+                    ));
+                    ui.end_row();
+                }
                 FeatureKind::ThroughAllCut(_) | FeatureKind::Extrude { .. }
                     if editor.through_all.is_some() =>
                 {
@@ -1483,6 +1528,7 @@ pub(crate) fn feature_fields_ui(
                 && !matches!(
                     feature.kind,
                     FeatureKind::Hole { .. }
+                        | FeatureKind::FaceSketchBoss(_)
                         | FeatureKind::Thread { .. }
                         | FeatureKind::Text { .. }
                         | FeatureKind::Rib { .. }
@@ -1560,6 +1606,15 @@ pub(crate) fn feature_params(feature: &Feature) -> String {
             mode,
             ..
         } => (format!("r={radius:.2}, h={height:.2}"), Some(*mode)),
+        FeatureKind::FaceSketchBoss(boss) => (
+            format!(
+                "#{} · {} · h={:.2}",
+                boss.support.source_feature_id,
+                boss.support.side.label(),
+                boss.height
+            ),
+            Some(Mode::Add),
+        ),
         FeatureKind::ThroughAllCut(cut) => (
             format!("Сквозь всё · {}", cut.direction.label()),
             Some(Mode::Cut),

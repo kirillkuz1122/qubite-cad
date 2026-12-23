@@ -133,6 +133,11 @@ impl QcApp {
                 }
             }
         }
+        if command == PaletteCommand::Operation(StudioOperation::Revolve)
+            && self.sketch.as_ref().is_some_and(|s| s.face.is_some())
+        {
+            return false;
+        }
         if sketching {
             return matches!(
                 command,

@@ -236,6 +236,24 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
                 continue;
             }
         };
+        // A live support may cease to exist for this row. Verify the exact
+        // serialized variant in its destination context *before* replacing
+        // the file; reuse the solid for reporting. Legacy rows keep their
+        // existing write-then-evaluate behavior, including the rollback suffix.
+        let validated = if super::active_face_boss(&part) {
+            match Part::from_json(&json).and_then(|mut candidate| {
+                candidate.base_dir = part.base_dir.clone();
+                candidate.evaluate()
+            }) {
+                Ok(solid) => Some(solid),
+                Err(error) => {
+                    results.push(CsvRow::error(row, name, error.to_string()));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         atomic::write_bytes(&out_path, format!("{json}\n").as_bytes()).map_err(|source| {
             CadError::Io {
                 path: out_path.clone(),
@@ -243,7 +261,10 @@ pub fn run(cli: &Cli, args: &CsvArgs) -> Result<ExitCode, CadError> {
             }
         })?;
 
-        let evaluated = Part::from_file(&out_path).and_then(|written| written.evaluate());
+        let evaluated = match validated {
+            Some(solid) => Ok(solid),
+            None => Part::from_file(&out_path).and_then(|written| written.evaluate()),
+        };
         match evaluated {
             Ok(solid) => {
                 let volume = solid.volume();

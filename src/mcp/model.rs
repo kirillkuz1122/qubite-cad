@@ -882,6 +882,48 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
             optional_at(obj, BASE)?;
             optional_segments(obj, BASE)?;
         }
+        "face_sketch_boss" => {
+            positive_number(obj, "height", BASE)?;
+            let support = obj
+                .get("support")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    ToolError::new(E_SCHEMA, "support: укажите source_feature_id и side")
+                        .with_path("/feature/support")
+                })?;
+            if !support
+                .get("source_feature_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|id| id > 0 && id <= u64::from(u32::MAX))
+            {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "source_feature_id: нужен стабильный id фичи, не её index",
+                )
+                .with_path("/feature/support/source_feature_id"));
+            }
+            if !matches!(
+                support.get("side").and_then(Value::as_str),
+                Some("x_min" | "x_max" | "y_min" | "y_max" | "z_min" | "z_max")
+            ) {
+                return Err(ToolError::new(E_ARG, "side: неизвестная сторона опоры")
+                    .with_path("/feature/support/side"));
+            }
+            let profile = obj.get("profile").ok_or_else(|| {
+                ToolError::new(E_SCHEMA, "требуется локальный профиль sketch_v1")
+                    .with_path("/feature/profile")
+            })?;
+            if profile.get("type").and_then(Value::as_str) != Some("sketch_v1")
+                || profile.pointer("/sketch/plane").is_some()
+            {
+                return Err(ToolError::new(
+                    E_ARG,
+                    "привязка грани требует локальный sketch_v1 без отдельной плоскости",
+                )
+                .with_path("/feature/profile"));
+            }
+            validate_profile(profile, "/feature/profile")?;
+        }
         "through_all_cut" => {
             if !matches!(
                 obj.get("direction").and_then(Value::as_str),
@@ -1470,7 +1512,7 @@ pub fn validate_feature_value(value: &Value) -> Result<(), ToolError> {
                 E_SCHEMA,
                 format!(
                     "неизвестный тип фичи «{other}»; допустимы box, cylinder, sphere, cone, \
-                     extrude, through_all_cut, sketch_extrude, revolve, loft, sweep, coil, thread, scale, split, \
+                     extrude, face_sketch_boss, through_all_cut, sketch_extrude, revolve, loft, sweep, coil, thread, scale, split, \
                      offset, step, text, rib, fillet_all, chamfer_all, hole, shell, fillet_edges, \
                      chamfer_edges, linear_pattern, mirror, circular_pattern"
                 ),
@@ -1501,6 +1543,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
         FeatureKind::Cylinder { .. } => "cylinder",
         FeatureKind::Sphere { .. } => "sphere",
         FeatureKind::Cone { .. } => "cone",
+        FeatureKind::FaceSketchBoss(_) => "face_sketch_boss",
         FeatureKind::ThroughAllCut(_) => "through_all_cut",
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SketchExtrude { .. } => "sketch_extrude",
@@ -1530,6 +1573,7 @@ pub fn feature_type_name(feature: &Feature) -> &'static str {
 /// Режим фичи (у операций над телом и паттернов его нет).
 pub fn feature_mode(feature: &Feature) -> Option<&'static str> {
     match &feature.kind {
+        FeatureKind::FaceSketchBoss(_) => Some("add"),
         FeatureKind::ThroughAllCut(_) => Some("cut"),
         FeatureKind::Box { mode, .. }
         | FeatureKind::Cylinder { mode, .. }
@@ -1612,6 +1656,12 @@ pub fn feature_summary(feature: &Feature) -> String {
             num(*radius),
             num(*height),
             vec3_text(*at)
+        ),
+        FeatureKind::FaceSketchBoss(boss) => format!(
+            "face_sketch_boss #{} {} h={}",
+            boss.support.source_feature_id,
+            boss.support.side.label(),
+            num(boss.height)
         ),
         FeatureKind::ThroughAllCut(cut) => format!(
             "through_all_cut {} @ {}",

@@ -116,6 +116,13 @@ fn checked_part(doc: &Document) -> Result<&Part> {
             "В документе есть вырез «Сквозь всё». Откройте его в настольном Qubite CAD.".into(),
         );
     }
+    if part
+        .features
+        .iter()
+        .any(|f| matches!(f.kind, FeatureKind::FaceSketchBoss(_)))
+    {
+        return Err("Эскиз на грани пока поддерживается только в настольном Qubite CAD.".into());
+    }
     let has_slot = part.features.iter().any(|f| saved_slot(&f.kind).is_some());
     if has_slot || part.features.iter().any(|f| has_arc(&f.kind)) {
         // Distinct open-only classes: do not widen bounded_sketch,
@@ -1677,6 +1684,29 @@ mod tests {
                 .unwrap_err()
                 .contains("Сквозь всё")
         );
+    }
+
+    #[test]
+    fn face_sketch_boss_never_loses_its_reference_in_web_worker() {
+        let mut doc: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/located-rectangular-extrusion.json"
+        ))
+        .unwrap();
+        let boss = json!({
+            "type":"face_sketch_boss", "id":2, "height":1,
+            "support":{"source_feature_id":1,"side":"z_max"},
+            "profile":{"type":"sketch_v1","sketch":{"points":[{"id":1,"xy":[3,3]}],
+                "outer":{"id":1,"curves":[{"type":"circle","id":1,"center":1,"radius":1}]}}}
+        });
+        doc["features"].as_array_mut().unwrap().push(boss);
+        for enabled in [true, false] {
+            doc["features"][1]["enabled"] = json!(enabled);
+            assert!(
+                open_curved(&doc.to_string())
+                    .unwrap_err()
+                    .contains("Эскиз на грани")
+            );
+        }
     }
 
     #[test]

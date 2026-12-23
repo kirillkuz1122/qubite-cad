@@ -134,7 +134,7 @@ cargo run --release --bin qubite-cad -- demo --out-dir examples_output
 | `qc info <part.json> [--json]` | имя, единицы, число фич, габариты, объём и грани (если тело собирается) — без записи файла |
 | `qc import <file.stp> [-o out.json] [--name NAME]` | импорт STEP как готового тела без истории → `part.json` |
 | `qc validate <part.json> [--geometry] [--strict] [--json]` | проверить JSON, схему, параметры и собрать тело (см. §2.1) |
-| `qc timeline <part.json> [--json]` | история построения и статусы фич |
+| `qc timeline <part.json> [--json] [--sketch-supports]` | история построения и статусы фич; опционально — стороны опоры и рамки UV |
 | `qc params list <part.json> [--json]` | параметры, выражения и вычисленные значения |
 | `qc params set <part.json> K=V [--geometry]` | задать/изменить параметр (число или выражение) и пересчитать фичи |
 | `qc params eval <part.json> [KEY] [--json]` | вычисленные значения параметров (все или один) |
@@ -788,7 +788,7 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 | Поле | Тип | Обяз. | По умолчанию | Смысл |
 |---|---|---|---|---|
 | `id` | int > 0 | v2: да | `index + 1` для v1 | стабильный идентификатор записи истории, уникален |
-| `type` | см. §4.3–4.6 (27 типов) | да | — | примитив, операция над телом или импорт |
+| `type` | см. §4.3–4.6 (28 типов) | да | — | примитив, операция над телом или импорт |
 | `mode` | `add`/`cut`/`intersect` | нет | `"add"` | как соединить с телом (у операций над телом поля нет) |
 | `name` | string | нет | — | подпись фичи; попадает в сообщения об ошибках и таймлайн |
 | `enabled` | bool | нет | `true` | `false` — фича подавлена (не строится и не проверяется) |
@@ -803,6 +803,7 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 | `sphere` | `radius > 0`, `segments` (опц.) | центр в `at` |
 | `cone` | `radius > 0`, `height > 0`, `segments` (опц.) | основание в `at`, вершина сверху |
 | `extrude` | `profile` (объект, см. §4.4), `height > 0`, `at` (опц.), `on_plane` (`xy`/`xz`/`yz`), `symmetric` | выдавливание 2D-контура (по умолчанию вдоль `+Z`) |
+| `face_sketch_boss` | `support:{source_feature_id, side}`, `profile` типа `sketch_v1` без `plane`, `height` | наружный выступ внутри одной проверенной грани исходной прямоугольной заготовки, следующий за изменениями её размеров; [границы и пример](EXACT-SKETCH.md#эскиз-с-привязкой-к-грани) |
 | `through_all_cut` | `profile`, `direction` (`forward`/`reverse`/`both`), опционально `at` и `on_plane` | вырез по текущему телу: при изменении заготовки длина пересчитывается. Для `sketch_v1` используется собственная плоскость, без `on_plane`. См. [пример](EXACT-SKETCH.md#адаптивный-вырез-сквозь-всё) |
 | `sketch_extrude` | `sketch` (`points`, `lines`, `constraints`), `height > 0`, `at` (опц.) | выдавливание замкнутого контура 2D-скетча вдоль `+Z` |
 | `revolve` | `profile` (`polygon`), `angle_deg` (0…360], `at` (опц.) | тело вращения вокруг Z |
@@ -818,10 +819,10 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 `segments` — необязательное целое ≥ 3, **проверяется и игнорируется** (см. §7). В примерах он не
 указан именно поэтому: на геометрию не влияет, а глаза в JSON занимает.
 
-Полный список типов: `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `through_all_cut`, `revolve`,
+Полный список типов: `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `through_all_cut`, `face_sketch_boss`, `revolve`,
 `loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`, `hole`, `shell`,
 `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`, `circular_pattern`,
-`mirror` (27 типов).
+`mirror` (28 типов).
 `loft`/`sweep`/`coil`/`thread` описаны в §4.5, `scale`/`split`/`offset` и `text`/`rib` — в §4.6;
 `text`, `rib`, `thread` через `qc feature add` задаются `--feature-json` (см. `qc feature add --help`).
 Неизвестный `type` — ошибка разбора JSON. У операции `through_all_cut` посторонние поля (например, `height`, `mode` или `symmetric`) тоже отклоняются, а не игнорируются.

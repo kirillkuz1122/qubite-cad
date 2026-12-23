@@ -203,7 +203,7 @@ fn mcp_tools_table_matches_tool_names() {
 fn mcp_feature_types_match_feature_kind() {
     let expected = wire_types::<qubite_cad::part::FeatureKind>();
     let (documented, declared) = mcp_feature_types();
-    assert_eq!(expected.len(), 27, "FeatureKind: {expected:?}");
+    assert_eq!(expected.len(), 28, "FeatureKind: {expected:?}");
     assert_eq!(
         documented.len(),
         expected.len(),

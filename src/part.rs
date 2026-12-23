@@ -70,6 +70,10 @@ use crate::sketch::{Constraint, Sketch};
 
 pub use crate::expr::ParamValue;
 pub use crate::materials::PartMaterial;
+pub use crate::topology::located_prism::{FaceSupport, PrismSide};
+#[path = "part_face_boss.rs"]
+mod face_boss;
+pub use face_boss::FaceSketchBoss;
 
 /// Допуск булевых операций при вычислении детали.
 ///
@@ -404,7 +408,7 @@ pub enum Profile {
         holes: Vec<Circle2>,
     },
     /// Versioned analytic profile: stable anchors and closed, directed wires.
-    /// This format is additive and is currently supported by Extrude only.
+    /// Used by exact extrusions, through-all cuts and local face bosses.
     SketchV1 {
         sketch: Box<crate::exact_sketch::ExactSketch>,
     },
@@ -566,6 +570,8 @@ pub enum FeatureKind {
     },
     /// Cut the current history body through its projected bounds, recomputed at each rebuild.
     ThroughAllCut(ThroughAll),
+    /// An outward pad on a semantic face of a verified rectangular extrusion.
+    FaceSketchBoss(FaceSketchBoss),
     /// Выдавливание контура, построенного решением 2D-скетча.
     ///
     /// Скетч решается [`Sketch::solve`], его линии должны образовывать один
@@ -933,6 +939,10 @@ impl FeatureKind {
                 on_plane,
                 ..
             }) => Some((sketch, on_plane.as_deref())),
+            Self::FaceSketchBoss(FaceSketchBoss {
+                profile: Profile::SketchV1 { sketch },
+                ..
+            }) => Some((sketch, None)),
             _ => None,
         }
     }
@@ -945,11 +955,15 @@ impl FeatureKind {
             | Self::ThroughAllCut(ThroughAll {
                 profile: Profile::SketchV1 { sketch },
                 ..
+            })
+            | Self::FaceSketchBoss(FaceSketchBoss {
+                profile: Profile::SketchV1 { sketch },
+                ..
             }) => Some(sketch),
             _ => None,
         }
     }
-    /// Saved constraints are supported only by the exact extrusion profile.
+    /// Saved constraints belong to exact profiles, including local face sketches.
     pub fn saved_sketch_relations(&self) -> Option<&crate::exact_sketch::relations::RelationSet> {
         self.exact_profile()?.0.relations.as_ref()
     }
@@ -964,6 +978,13 @@ impl FeatureKind {
         &self,
         replacement: &Self,
     ) -> Result<(), CadError> {
+        if let Self::FaceSketchBoss(previous) = self
+            && !matches!(replacement, Self::FaceSketchBoss(next) if next.support == previous.support)
+        {
+            return Err(CadError::InvalidParameter(
+                "Обновление не может заменить опору эскиза на грани.".into(),
+            ));
+        }
         let Some((previous, _)) = self.exact_profile() else {
             return Ok(());
         };
@@ -988,7 +1009,7 @@ impl FeatureKind {
         let unsupported = |profile: &Profile| {
             if matches!(profile, Profile::SketchV1 { sketch } if sketch.relations.is_some()) {
                 return Err(CadError::InvalidParameter(
-                    "saved SketchV1 relations are supported only by extrude".into(),
+                    "this feature does not accept a relation-bearing SketchV1 profile".into(),
                 ));
             }
             Ok(())
@@ -1002,6 +1023,7 @@ impl FeatureKind {
                 profile: Profile::SketchV1 { sketch },
                 ..
             }) => sketch.validate_relations(),
+            Self::FaceSketchBoss(boss) => boss.validate_local(),
             Self::Revolve { profile, .. } | Self::Sweep { profile, .. } => unsupported(profile),
             Self::Loft { sections, .. } => {
                 for section in sections {
@@ -1018,6 +1040,7 @@ impl FeatureKind {
         matches!(
             self,
             FeatureKind::ThroughAllCut(_)
+                | FeatureKind::FaceSketchBoss(_)
                 | FeatureKind::FilletAll { .. }
                 | FeatureKind::ChamferAll { .. }
                 | FeatureKind::Shell { .. }
@@ -1040,6 +1063,7 @@ impl FeatureKind {
             FeatureKind::Sphere { .. } => "sphere",
             FeatureKind::Cone { .. } => "cone",
             FeatureKind::ThroughAllCut(_) => "through_all_cut",
+            FeatureKind::FaceSketchBoss(_) => "face_sketch_boss",
             FeatureKind::Extrude { .. } => "extrude",
             FeatureKind::SketchExtrude { .. } => "sketch_extrude",
             FeatureKind::Revolve { .. } => "revolve",
@@ -1073,6 +1097,7 @@ impl FeatureKind {
             FeatureKind::Sphere { .. } => "Sphere",
             FeatureKind::Cone { .. } => "Cone",
             FeatureKind::ThroughAllCut(_) => "Сквозь всё",
+            FeatureKind::FaceSketchBoss(_) => "Выступ на грани",
             FeatureKind::Extrude { .. } => "Extrude",
             FeatureKind::SketchExtrude { .. } => "SketchExtrude",
             FeatureKind::Revolve { .. } => "Revolve",
@@ -1291,6 +1316,14 @@ impl Feature {
                 }
             }
             FeatureKind::ThroughAllCut(cut) => set_at(&mut cut.at, &key, value),
+            FeatureKind::FaceSketchBoss(boss) => {
+                if matches!(key.as_str(), "height" | "h") {
+                    boss.height = value;
+                    true
+                } else {
+                    false
+                }
+            }
             FeatureKind::Extrude { height, at, .. }
             | FeatureKind::SketchExtrude { height, at, .. } => {
                 if matches!(key.as_str(), "height" | "h") {
@@ -1621,6 +1654,7 @@ impl Feature {
             | FeatureKind::Scale { .. }
             | FeatureKind::Split { .. }
             | FeatureKind::ThroughAllCut(_)
+            | FeatureKind::FaceSketchBoss(_)
             | FeatureKind::Offset { .. } => {}
         }
     }
@@ -2140,6 +2174,16 @@ impl Part {
             ));
         }
 
+        if self.schema_version != SCHEMA_VERSION
+            && self
+                .features
+                .iter()
+                .any(|f| matches!(f.kind, FeatureKind::FaceSketchBoss(_)))
+        {
+            return Err(CadError::InvalidParameter(
+                "эскиз на грани требует явных ID схемы 2".into(),
+            ));
+        }
         match self.schema_version {
             SCHEMA_VERSION_V1 => {
                 for (index, feature) in self.features.iter_mut().enumerate() {
@@ -2657,6 +2701,7 @@ pub(crate) fn apply_kind(
     let kind = &features[index].kind;
     match kind {
         FeatureKind::ThroughAllCut(cut) => cut.apply(solid_as_body(solid)?),
+        FeatureKind::FaceSketchBoss(boss) => boss.apply(solid, &features[..index]),
         FeatureKind::FilletAll { radius } => {
             fillet::fillet_all_edges(solid_as_body(solid)?, *radius)
         }
@@ -3128,6 +3173,7 @@ fn apply_offset(body: &Solid, distance: f64) -> Result<Solid, CadError> {
 /// [`CadError::InvalidParameter`] — параметры фичи некорректны.
 pub fn validate_kind(kind: &FeatureKind) -> Result<(), CadError> {
     match kind {
+        FeatureKind::FaceSketchBoss(boss) => boss.validate_local(),
         FeatureKind::ThroughAllCut(cut) => {
             build_extrude(&cut.profile, 1., false, cut.on_plane.as_deref(), cut.at)?;
             Ok(())
@@ -4713,6 +4759,7 @@ fn build_feature(kind: &FeatureKind, base_dir: Option<&Path>) -> Result<(Mode, S
         | FeatureKind::Scale { .. }
         | FeatureKind::Split { .. }
         | FeatureKind::ThroughAllCut(_)
+        | FeatureKind::FaceSketchBoss(_)
         | FeatureKind::Offset { .. } => {
             return Err(CadError::InvalidParameter(format!(
                 "фича {} не строит примитив напрямую (операция над телом или отверстие)",

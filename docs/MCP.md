@@ -58,7 +58,7 @@ mcp_servers:
 | `set_parameters` | задать именованные параметры (`parameters`) и пересчитать выражения фич |
 | `apply_edits` | атомарный пакет правок (`add_feature`/`update_feature`/`delete_feature`/`reorder_feature`/`freeze_feature`/`set_parameters`): всё или ничего |
 | `assembly_edit` | инспекция и атомарные правки размещений по ID из переданного JSON сборки, без чтения файлов |
-| `list_features` | компактный список истории |
+| `list_features` | компактный список истории; `include_sketch_supports:true` дополнительно выдаёт проверенные роли граней текущей опоры, локальные системы координат и границы UV |
 | `get_feature` | полный JSON одной фичи |
 | `evaluate` | построить тело → объём, габариты, грани, рёбра |
 | `info` | метаданные, статус и геометрия активной истории, если она построена |
@@ -71,11 +71,12 @@ mcp_servers:
 | `list_examples` | встроенные примеры |
 | `get_example` | JSON примера (опционально сразу открыть) |
 
-Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `through_all_cut`,
+Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `through_all_cut`, `face_sketch_boss`,
 `revolve`, `loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`,
 `hole`, `shell`, `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`,
-`circular_pattern`, `mirror` (27 типов).
+`circular_pattern`, `mirror` (28 типов).
 У адаптивного выреза `through_all_cut` укажите `profile` и `direction`: `forward`, `reverse` или `both`. Глубина пересчитывается по активному телу; `height` не задаётся.
+Для выступа `face_sketch_boss` передайте `support:{source_feature_id, side}` из `list_features`, положительную `height` и локальный `profile:{type:"sketch_v1", sketch:…}` без `plane`. Связь со стороной перестраивается при изменении размеров исходной заготовки. Это не ссылка по индексу грани; подробности и ограничения — в [Exact Sketch](EXACT-SKETCH.md#эскиз-с-привязкой-к-грани).
 Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`),
 `coil` (`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) и `thread`
 (`kind: external|internal`, `standard` или `diameter`+`pitch`, `length`, `at?`, `axis?`,

@@ -184,7 +184,20 @@ fn batch_examples_parts_all_ok() {
     let output = run(&["batch", as_arg(&parts), "--json"]);
     assert_exit(&output, 0);
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("JSON-массив");
-    assert_eq!(rows.len(), 18, "в examples/parts должно быть 18 файлов");
+    assert_eq!(rows.len(), 19, "в examples/parts должно быть 19 файлов");
+    let boss = rows
+        .iter()
+        .find(|row| {
+            row["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("face-mounted-boss.json"))
+        })
+        .expect("пример выступа должен попасть в пакет");
+    let expected = 60. * 42. * 8. + 12. * std::f64::consts::PI;
+    assert!(
+        (boss["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-5,
+        "{boss}"
+    );
     for row in &rows {
         assert_eq!(row["status"], "ok", "{row}");
         assert!(

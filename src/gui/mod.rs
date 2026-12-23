@@ -1283,6 +1283,9 @@ impl QcApp {
     /// Перед успешной мутацией в стек отмены кладётся снимок прежнего
     /// состояния (`Part` + выбранная фича + камера) с подписью `label`.
     fn commit_part(&mut self, part: Part, label: &str) -> Result<(), CadError> {
+        if let Err(err) = Self::validate_face_boss_dependencies(&mut self.eval_cache, &part) {
+            return self.fail(err);
+        }
         let snapshot = self.snapshot(label);
         self.part = Some(part);
         let report = self.eval_report();
@@ -1293,6 +1296,23 @@ impl QcApp {
         self.refresh_commit_status();
         self.mark_changed();
         // Камера не сбрасывается: правка параметров не должна менять ракурс.
+        Ok(())
+    }
+
+    /// Never commit an invalid support as the last successful prefix,
+    /// for the active history. The rollback marker deliberately hides later features.
+    fn validate_face_boss_dependencies(
+        cache: &mut EvalCache,
+        candidate: &Part,
+    ) -> Result<(), CadError> {
+        if let Some(index) = candidate.features[..candidate.built_count()]
+            .iter()
+            .rposition(|f| f.enabled && matches!(f.kind, FeatureKind::FaceSketchBoss(_)))
+        {
+            let mut active = candidate.clone();
+            active.rollback = Some(index + 1);
+            cache.evaluate(&active)?;
+        }
         Ok(())
     }
 
@@ -1384,6 +1404,14 @@ impl QcApp {
                 part.features.len()
             )));
         };
+        if matches!(feature.kind, FeatureKind::FaceSketchBoss(_)) {
+            if mode == Mode::Add {
+                return Ok(());
+            }
+            return self.fail(CadError::InvalidParameter(
+                "Выступ на грани не переключается в режим вычитания или пересечения.".into(),
+            ));
+        }
         feature.set_mode(mode);
         if let Err(err) = validate_kind(&feature.kind) {
             return self.fail(err);
@@ -1469,13 +1497,19 @@ impl QcApp {
             return self.fail(err);
         }
         let id = edited.id;
-        // This inspector edits only placement and direction of an adaptive
-        // cut. Keep original expressions in its untouched profile. Otherwise
-        // clicking Apply would silently freeze its radius or sketch points.
-        if matches!(&edited.kind, FeatureKind::ThroughAllCut(_))
-            && let Some(original) = part
-                .feature_expression_source(id)
-                .and_then(|s| s.get("profile"))
+        // The inspector changes feature fields, not SketchV1 geometry. Keep
+        // the driving expressions in the stock, cut or attached boss profile.
+        if matches!(
+            &edited.kind,
+            FeatureKind::ThroughAllCut(_)
+                | FeatureKind::FaceSketchBoss(_)
+                | FeatureKind::Extrude {
+                    profile: Profile::SketchV1 { .. },
+                    ..
+                }
+        ) && let Some(original) = part
+            .feature_expression_source(id)
+            .and_then(|s| s.get("profile"))
         {
             let numeric = serde_json::to_value(&edited)?;
             if numeric.get("profile") != Some(original) {
@@ -1701,6 +1735,18 @@ impl QcApp {
                 "нет загруженной детали — загрузите part.json".to_string(),
             ));
         };
+        if part
+            .features
+            .iter()
+            .any(|f| matches!(f.kind, FeatureKind::FaceSketchBoss(_)))
+        {
+            let mut probe = part.clone();
+            if let Err(err) = history::stage(&mut probe, command.clone())
+                .and_then(|_| Self::validate_face_boss_dependencies(&mut self.eval_cache, &probe))
+            {
+                return self.fail(err);
+            }
+        }
         let snapshot = self.snapshot(history_label(&command));
         match history::apply_with_previous(&mut part, command, &mut self.last_report) {
             Ok(change) => {
@@ -1773,8 +1819,7 @@ impl QcApp {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        // Перемещение файла проекта не меняет то, на какой STEP указывает фича.
-        part.rebase_step_paths(parent);
+        storage::rebase_part_for_save(&mut self.eval_cache, &mut part, parent)?;
         let json = part.to_json()?;
         let at_path = |source| CadError::Io {
             path: path.to_path_buf(),
@@ -2338,6 +2383,11 @@ impl QcApp {
     /// Строит всё окно: меню, тулбар, статус-бар, панель слева, вьюпорт или
     /// стартовый экран по центру и диалоговые окна.
     fn draw(&mut self, ui: &mut egui::Ui) {
+        if !self.face_probe_enabled()
+            && let Some(p) = self.face_probe.as_mut()
+        {
+            p.choosing_support = false;
+        }
         if !self.face_probe_enabled() || self.dirty || self.frame_camera != Some(self.camera) {
             self.invalidate_face_probe();
         }
@@ -2537,6 +2587,14 @@ impl QcApp {
             && self.sketch.is_none()
             && self.dialog == Dialog::None
         {
+            if self.face_probe.as_ref().is_some_and(|p| p.choosing_support)
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                if let Some(probe) = self.face_probe.as_mut() {
+                    probe.choosing_support = false;
+                }
+                self.status = Status::Ok("Выбор опорной грани отменён".into());
+            }
             let shortcut = self.shortcut_action(ui.ctx());
             if shortcut != PanelAction::None {
                 action = shortcut;
@@ -3907,7 +3965,10 @@ impl QcApp {
                     let _ = self.request_import_step(path);
                 }
             }
-            PanelAction::StartSketch => self.start_sketch(),
+            PanelAction::StartSketch => self.start_sketch_from_selection(),
+            PanelAction::StartPlaneSketch => self.start_sketch(),
+            PanelAction::StartFaceSketch => self.start_face_sketch(),
+            PanelAction::PickSketchFace => self.choose_sketch_face(),
             PanelAction::SketchDone => {
                 self.start_studio_operation(self.studio.next_sketch_operation);
             }
