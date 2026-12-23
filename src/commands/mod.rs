@@ -446,12 +446,16 @@ fn write_part_atomic(path: &Path, part: &Part) -> Result<(), CadError> {
 fn mutate_and_report_locked(
     cli: &Cli,
     path: &Path,
+    mut part: Part,
     command: HistoryCommand,
     name: Option<String>,
+    preserved_source: Option<(u32, Value)>,
     label: &str,
 ) -> Result<ExitCode, CadError> {
-    let mut part = read_part(path)?;
     let mut change = history::apply(&mut part, command)?;
+    if let Some((id, source)) = preserved_source {
+        part.set_feature_expression_source(id, source);
+    }
     if let (Some(name), Some(id)) = (name, change.focus_id)
         && let Some(position) = part.position_of(id)
     {
@@ -460,6 +464,18 @@ fn mutate_and_report_locked(
             name: Some(name),
         };
         change = history::apply(&mut part, renamed)?;
+    }
+    // Unlike finite legacy operations, an adaptive cut has no valid cached
+    // length to keep. Never persist a failed, active through-all operation.
+    // Keep the established failed-history/rollback contract for other steps.
+    if let Some(i) = change.report.failed_at
+        && matches!(
+            part.features[i].kind,
+            qubite_cad::part::FeatureKind::ThroughAllCut(_)
+        )
+        && let FeatureStatus::Error { message } = &change.report.statuses[i]
+    {
+        return Err(CadError::InvalidParameter(message.clone()));
     }
     write_part_atomic(path, &part)?;
 

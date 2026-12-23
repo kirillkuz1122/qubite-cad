@@ -622,14 +622,10 @@ impl SavedSketchEdit {
         let index = location_of(part, self.feature_id)?;
         let feature = &part.features[index];
         let mut kind = feature.kind.clone();
-        let FeatureKind::Extrude {
-            profile: Profile::SketchV1 { sketch },
-            ..
-        } = &mut kind
-        else {
+        let Some(sketch) = kind.exact_profile_mut() else {
             return Err(invalid("Точный профиль больше не найден."));
         };
-        if **sketch != self.base {
+        if *sketch != self.base {
             return Err(invalid(
                 "Профиль изменился. Откройте редактирование заново.",
             ));
@@ -650,7 +646,7 @@ impl SavedSketchEdit {
             if self.auxiliary_open() || self.has_pending_numbers() {
                 return Err(invalid("Сначала примените или отмените другую правку."));
             }
-            **sketch = dimensions.sketch.clone();
+            *sketch = dimensions.sketch.clone();
             return Ok(SavedSketchUpdate {
                 feature_id: self.feature_id,
                 kind,
@@ -1023,17 +1019,12 @@ impl QcApp {
                 .and_then(|index| part.features.get(index))
                 .ok_or_else(|| invalid("Выберите выдавливание в истории."))?;
             location_of(part, feature.id)?;
-            let FeatureKind::Extrude {
-                profile: Profile::SketchV1 { sketch },
-                on_plane,
-                ..
-            } = &feature.kind
-            else {
+            let Some((sketch, on_plane)) = feature.kind.exact_profile() else {
                 return Err(invalid(
                     "У выбранной операции нет редактируемого точного эскиза.",
                 ));
             };
-            SavedSketchEdit::new(part, feature, sketch, on_plane.as_deref())
+            SavedSketchEdit::new(part, feature, sketch, on_plane)
         })();
         let edit = match new_edit {
             Ok(edit) => edit,

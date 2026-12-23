@@ -580,3 +580,60 @@ fn cli_timeline_reports_geometry_error_with_exit_3() {
     assert_eq!(v["geometry"]["valid"], Value::Bool(true), "тело-префикс");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_through_all_cut_rebuild_and_atomic_failure() {
+    let dir = temp_dir("adaptive");
+    let file = dir.join("block.json");
+    let p = as_arg(&file);
+    fs::write(&file,r#"{"schema_version":1,"name":"preview","units":"mm","features":[{"type":"box","size":[40,30,10]}]}"#).unwrap();
+    let spec =
+        r#"{"type":"through_all_cut","profile":{"type":"circle","radius":2},"direction":"both"}"#;
+    let add = run(&["feature", "add", p, "--feature-json", spec]);
+    assert_exit(&add, 0);
+    let edit = run(&["feature", "edit", p, "--index", "1", "--param", "size_z=25"]);
+    assert_exit(&edit, 0);
+    let part = Part::from_file(&file).unwrap();
+    let volume = part.evaluate().unwrap().volume();
+    assert!((volume - 25. * (1200. - 4. * std::f64::consts::PI)).abs() < 1e-5);
+    let before = fs::read(&file).unwrap();
+    for args in [
+        vec!["feature", "edit", p, "--index", "2", "--param", "at_x=100"],
+        vec!["feature", "edit", p, "--index", "2", "--mode", "add"],
+    ] {
+        let bad = run(&args);
+        assert!(!bad.status.success(), "{args:?}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_through_all_numeric_edit_preserves_unedited_formula_fields() {
+    use serde_json::json;
+    let dir = temp_dir("adaptive-formula");
+    let file = dir.join("stock.json");
+    let p = as_arg(&file);
+    let fixture = json!({"schema_version":2,"name":"Stock","units":"mm","parameters":{"r":2,"offset":1},
+        "features":[{"id":1,"type":"box","size":[40,30,10]},{"id":2,"type":"through_all_cut","direction":"both",
+        "profile":{"type":"circle","radius":"r"},"at":["offset","offset","offset"]}]});
+    fs::write(&file, fixture.to_string()).unwrap();
+    // Even if the entered number equals the current expression value, that
+    // component becomes literal; the other two and profile radius stay live.
+    let edit = run(&[
+        "feature", "edit", p, "--index", "2", "--param", "at.x=1", "--name", "Mount",
+    ]);
+    assert_exit(&edit, 0);
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let cut = &saved["features"][1];
+    assert_eq!(cut["profile"]["radius"], "r");
+    assert_eq!(cut["at"], json!([1.0, "offset", "offset"]));
+    assert_eq!(cut["name"], "Mount");
+    let result = run(&["params", "set", p, "r=4"]);
+    assert_exit(&result, 0);
+    let part = Part::from_file(&file).unwrap();
+    assert!(
+        (part.evaluate().unwrap().volume() - (12000. - 160. * std::f64::consts::PI)).abs() < 1e-5
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

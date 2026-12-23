@@ -1461,7 +1461,7 @@ impl QcApp {
             Ok(env) => env,
             Err(err) => return self.fail(err),
         };
-        let (edited, source) = match self.editor.parse(&base, &env) {
+        let (edited, mut source) = match self.editor.parse(&base, &env) {
             Ok(parsed) => parsed,
             Err(err) => return self.fail(err),
         };
@@ -1469,6 +1469,19 @@ impl QcApp {
             return self.fail(err);
         }
         let id = edited.id;
+        // This inspector edits only placement and direction of an adaptive
+        // cut. Keep original expressions in its untouched profile. Otherwise
+        // clicking Apply would silently freeze its radius or sketch points.
+        if matches!(&edited.kind, FeatureKind::ThroughAllCut(_))
+            && let Some(original) = part
+                .feature_expression_source(id)
+                .and_then(|s| s.get("profile"))
+        {
+            let numeric = serde_json::to_value(&edited)?;
+            if numeric.get("profile") != Some(original) {
+                source.get_or_insert(numeric)["profile"] = original.clone();
+            }
+        }
         part.features[index] = edited;
         match source {
             Some(source) => part.set_feature_expression_source(id, source),

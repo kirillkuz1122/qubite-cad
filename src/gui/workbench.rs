@@ -867,10 +867,7 @@ impl QcApp {
             }
             ui.separator();
             match &feature.kind {
-                FeatureKind::Extrude {
-                    profile: Profile::SketchV1 { .. },
-                    ..
-                } => {
+                kind if kind.exact_profile().is_some() => {
                     let is_built = self
                         .part
                         .as_ref()
@@ -1111,7 +1108,9 @@ pub(super) fn feature_glyph(kind: &FeatureKind) -> Icon {
         FeatureKind::Cylinder { .. } => Icon::Layers,
         FeatureKind::Sphere { .. } => Icon::Circle,
         FeatureKind::Cone { .. } => Icon::Triangle,
-        FeatureKind::Extrude { .. } | FeatureKind::SketchExtrude { .. } => Icon::ArrowUpFromLine,
+        FeatureKind::ThroughAllCut(_)
+        | FeatureKind::Extrude { .. }
+        | FeatureKind::SketchExtrude { .. } => Icon::ArrowUpFromLine,
         FeatureKind::Revolve { .. } | FeatureKind::Coil { .. } => Icon::Rotate3D,
         FeatureKind::Sweep { .. } => Icon::Route,
         FeatureKind::Loft { .. } | FeatureKind::Rib { .. } => Icon::Layers,

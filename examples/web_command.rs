@@ -107,6 +107,15 @@ fn checked_part(doc: &Document) -> Result<&Part> {
     if part.features.is_empty() || part.features.len() > MAX_FEATURES || part.rollback.is_some() {
         return Err("История вне допуска web worker или перемотана.".into());
     }
+    if part
+        .features
+        .iter()
+        .any(|f| matches!(f.kind, FeatureKind::ThroughAllCut(_)))
+    {
+        return Err(
+            "В документе есть вырез «Сквозь всё». Откройте его в настольном Qubite CAD.".into(),
+        );
+    }
     let has_slot = part.features.iter().any(|f| saved_slot(&f.kind).is_some());
     if has_slot || part.features.iter().any(|f| has_arc(&f.kind)) {
         // Distinct open-only classes: do not widen bounded_sketch,
@@ -1649,6 +1658,25 @@ mod tests {
             p["xy"][1] = json!(p["xy"][1].as_f64().unwrap() + 1.);
         }
         assert!(open_curved(&boundary.to_string()).is_ok());
+    }
+
+    #[test]
+    fn through_all_cut_is_never_downgraded_to_finite_in_web_worker() {
+        let doc = json!({"schema_version":2,"name":"Stock","units":"mm","features":[
+            {"type":"box","id":1,"size":[40,30,10]},
+            {"type":"through_all_cut","id":2,"profile":{"type":"circle","radius":2},"direction":"both"}
+        ]});
+        assert!(
+            Part::from_json(&doc.to_string())
+                .unwrap()
+                .evaluate()
+                .is_ok()
+        );
+        assert!(
+            open_curved(&doc.to_string())
+                .unwrap_err()
+                .contains("Сквозь всё")
+        );
     }
 
     #[test]

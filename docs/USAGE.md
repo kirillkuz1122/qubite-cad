@@ -788,7 +788,7 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 | Поле | Тип | Обяз. | По умолчанию | Смысл |
 |---|---|---|---|---|
 | `id` | int > 0 | v2: да | `index + 1` для v1 | стабильный идентификатор записи истории, уникален |
-| `type` | см. §4.3–4.6 (26 типов) | да | — | примитив, операция над телом или импорт |
+| `type` | см. §4.3–4.6 (27 типов) | да | — | примитив, операция над телом или импорт |
 | `mode` | `add`/`cut`/`intersect` | нет | `"add"` | как соединить с телом (у операций над телом поля нет) |
 | `name` | string | нет | — | подпись фичи; попадает в сообщения об ошибках и таймлайн |
 | `enabled` | bool | нет | `true` | `false` — фича подавлена (не строится и не проверяется) |
@@ -803,6 +803,7 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 | `sphere` | `radius > 0`, `segments` (опц.) | центр в `at` |
 | `cone` | `radius > 0`, `height > 0`, `segments` (опц.) | основание в `at`, вершина сверху |
 | `extrude` | `profile` (объект, см. §4.4), `height > 0`, `at` (опц.), `on_plane` (`xy`/`xz`/`yz`), `symmetric` | выдавливание 2D-контура (по умолчанию вдоль `+Z`) |
+| `through_all_cut` | `profile`, `direction` (`forward`/`reverse`/`both`), опционально `at` и `on_plane` | вырез по текущему телу: при изменении заготовки длина пересчитывается. Для `sketch_v1` используется собственная плоскость, без `on_plane`. См. [пример](EXACT-SKETCH.md#адаптивный-вырез-сквозь-всё) |
 | `sketch_extrude` | `sketch` (`points`, `lines`, `constraints`), `height > 0`, `at` (опц.) | выдавливание замкнутого контура 2D-скетча вдоль `+Z` |
 | `revolve` | `profile` (`polygon`), `angle_deg` (0…360], `at` (опц.) | тело вращения вокруг Z |
 | `hole` | `radius > 0`, `at`, `depth` (опц.; нет — насквозь), `mode` (по умолчанию `cut`) | отверстие по оси Z вниз от `at` |
@@ -817,13 +818,13 @@ CLI: `qc params list part.json` (выражения и значения), `qc pa
 `segments` — необязательное целое ≥ 3, **проверяется и игнорируется** (см. §7). В примерах он не
 указан именно поэтому: на геометрию не влияет, а глаза в JSON занимает.
 
-Полный список типов: `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `revolve`,
+Полный список типов: `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `through_all_cut`, `revolve`,
 `loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`, `hole`, `shell`,
 `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`, `circular_pattern`,
-`mirror` (26 типов).
+`mirror` (27 типов).
 `loft`/`sweep`/`coil`/`thread` описаны в §4.5, `scale`/`split`/`offset` и `text`/`rib` — в §4.6;
 `text`, `rib`, `thread` через `qc feature add` задаются `--feature-json` (см. `qc feature add --help`).
-Неизвестный `type` — ошибка разбора JSON; неизвестные поля объектов `serde` игнорирует.
+Неизвестный `type` — ошибка разбора JSON. У операции `through_all_cut` посторонние поля (например, `height`, `mode` или `symmetric`) тоже отклоняются, а не игнорируются.
 
 ### 4.4 Профиль выдавливания (`profile` у `extrude`)
 

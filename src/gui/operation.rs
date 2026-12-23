@@ -148,6 +148,8 @@ impl OperationDraft {
     fn result_label(&self) -> &'static str {
         if self.saved_sketch.is_some() {
             "Правка эскиза"
+        } else if self.editor.through_all.is_some() {
+            "Сквозь всё"
         } else if self.approximate_revolve {
             "Вращение (прибл.)"
         } else if self.operation == StudioOperation::Extrude && self.editor.is_cut() {
@@ -674,6 +676,12 @@ impl QcApp {
             && let Some(sketch) = self.sketch.as_ref()
             && let Some(stock) = self.last_report.as_ref().and_then(|r| r.solid.as_ref())
         {
+            if ui.button("Сквозь всё").on_hover_text("Адаптивный вырез: при изменении детали длина пересчитывается. Начальное направление — в обе стороны.").clicked() {
+                draft.editor.set_through_all();
+                draft.preview = None;
+                draft.error = None;
+                fit_cut = true;
+            }
             if ui.button("Вырез по габариту")
                 .on_hover_text("Задать вычитание и охватить текущую деталь вдоль нормали эскиза. Положение в плоскости не меняется.")
                 .clicked()
@@ -684,7 +692,11 @@ impl QcApp {
                 draft.error = None;
                 fit_cut = true;
             }
-            ui.weak("Длина выреза не меняется при росте детали.");
+            if draft.editor.through_all.is_some() {
+                ui.weak("Глубина пересчитывается при изменении детали.");
+            } else {
+                ui.weak("Вырез по габариту запоминает фиксированную длину.");
+            }
         } else {
             ui.label(draft.operation.description());
         }

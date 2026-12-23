@@ -202,7 +202,6 @@ pub fn preview_sketch_edits(
 ) -> Result<Part, CadError> {
     use crate::exact_sketch::Curve;
     use crate::exact_sketch::constraints::{Axis, AxisLock};
-    use crate::part::Profile;
 
     check_edit_count(edits.len())?;
     let mut candidate = part.clone();
@@ -213,11 +212,7 @@ pub fn preview_sketch_edits(
             "sketch edits require an active feature and at least one operation".into(),
         ));
     }
-    let FeatureKind::Extrude {
-        profile: Profile::SketchV1 { sketch },
-        ..
-    } = &mut feature.kind
-    else {
+    let Some(sketch) = feature.kind.exact_profile_mut() else {
         return Err(CadError::InvalidParameter(
             "sketch edits require a saved exact extrusion".into(),
         ));
@@ -263,14 +258,14 @@ pub fn preview_sketch_edits(
             SketchEditIntent::Relation(relation) => pending_relations.push(relation),
             SketchEditIntent::MoveAnchor(target) => {
                 if !pending_relations.is_empty() {
-                    **sketch = sketch.solve_relation_edits_with_radii(
+                    *sketch = sketch.solve_relation_edits_with_radii(
                         &pending_relations,
                         &locks,
                         &formula_radii,
                     )?;
                     pending_relations.clear();
                 }
-                **sketch = sketch
+                *sketch = sketch
                     .prepare_anchor_move(target.point, &locks)
                     .and_then(|plan| plan.apply(target.target_xy))
                     .map_err(|error| CadError::InvalidParameter(error.to_string()))?;
@@ -278,7 +273,7 @@ pub fn preview_sketch_edits(
         }
     }
     if !pending_relations.is_empty() {
-        **sketch =
+        *sketch =
             sketch.solve_relation_edits_with_radii(&pending_relations, &locks, &formula_radii)?;
     }
     validate_kind(&feature.kind)?;
@@ -336,7 +331,6 @@ pub(crate) fn stage_relation_edit(
     edit: crate::exact_sketch::relations::RelationEdit,
 ) -> Result<(), CadError> {
     use crate::exact_sketch::relations::RelationEdit;
-    use crate::part::Profile;
 
     if !matches!(
         edit,
@@ -346,20 +340,12 @@ pub(crate) fn stage_relation_edit(
     }
     let feature = feature_at_mut(part, position)?;
     let mut expected = feature.kind.clone();
-    let FeatureKind::Extrude {
-        profile: Profile::SketchV1 { sketch: wanted },
-        ..
-    } = &mut expected
-    else {
+    let Some(wanted) = expected.exact_profile_mut() else {
         return Err(CadError::InvalidParameter(
             "relation edit requires a saved exact extrusion".into(),
         ));
     };
-    let FeatureKind::Extrude {
-        profile: Profile::SketchV1 { sketch: actual },
-        ..
-    } = &kind
-    else {
+    let Some((actual, _)) = kind.exact_profile() else {
         return Err(CadError::InvalidParameter(
             "relation edit cannot replace the exact profile".into(),
         ));

@@ -43,14 +43,16 @@ fn material_cut(feature: &Feature) -> bool {
     feature.enabled
         && matches!(
             &feature.kind,
-            FeatureKind::Hole {
-                mode: Mode::Cut,
-                ..
-            } | FeatureKind::Extrude {
-                mode: Mode::Cut,
-                profile: Profile::SketchV1 { .. },
-                ..
-            }
+            FeatureKind::ThroughAllCut(_)
+                | FeatureKind::Hole {
+                    mode: Mode::Cut,
+                    ..
+                }
+                | FeatureKind::Extrude {
+                    mode: Mode::Cut,
+                    profile: Profile::SketchV1 { .. },
+                    ..
+                }
         )
 }
 
