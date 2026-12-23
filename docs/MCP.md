@@ -71,10 +71,11 @@ mcp_servers:
 | `list_examples` | встроенные примеры |
 | `get_example` | JSON примера (опционально сразу открыть) |
 
-Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`,
+Фичи (`type` в `add_feature`): `box`, `cylinder`, `sphere`, `cone`, `extrude`, `sketch_extrude`, `through_all_cut`,
 `revolve`, `loft`, `sweep`, `coil`, `thread`, `scale`, `split`, `offset`, `step`, `text`, `rib`,
 `hole`, `shell`, `fillet_all`, `chamfer_all`, `fillet_edges`, `chamfer_edges`, `linear_pattern`,
-`circular_pattern`, `mirror` (26 типов).
+`circular_pattern`, `mirror` (27 типов).
+У адаптивного выреза `through_all_cut` укажите `profile` и `direction`: `forward`, `reverse` или `both`. Глубина пересчитывается по активному телу; `height` не задаётся.
 Новые `loft` (`sections: [{profile, at}]`, `ruled?`), `sweep` (`profile`, `path`, `frame?`),
 `coil` (`radius`, `wire_radius`, `pitch`, `turns`, `at?`, `axis?`, `handedness?`) и `thread`
 (`kind: external|internal`, `standard` или `diameter`+`pitch`, `length`, `at?`, `axis?`,

@@ -7,7 +7,6 @@ const MCP_DOC: &str = include_str!("../docs/MCP.md");
 const USAGE_DOC: &str = include_str!("../docs/USAGE.md");
 const README_DOC: &str = include_str!("../README.md");
 const TOOLS_RS: &str = include_str!("../src/mcp/tools.rs");
-const PART_RS: &str = include_str!("../src/part.rs");
 const CLI_RS: &str = include_str!("../src/cli.rs");
 
 /// Секция markdown от заголовка `heading` до следующего `## `.
@@ -49,50 +48,50 @@ fn mcp_tool_table() -> Vec<String> {
         .collect()
 }
 
-/// Имена вариантов `FeatureKind`, приведённые к `snake_case`.
-fn feature_kind_names() -> Vec<String> {
-    let start = PART_RS
-        .find("pub enum FeatureKind {")
-        .expect("в part.rs нет FeatureKind");
-    let mut names = Vec::new();
-    for line in PART_RS[start..].lines().skip(1) {
-        if line == "}" {
-            break;
-        }
-        if !line.starts_with("    ") || line.starts_with("        ") {
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.starts_with("///")
-            || trimmed.starts_with("#[")
-            || trimmed.starts_with('}')
-            || trimmed.starts_with("//")
-        {
-            continue;
-        }
-        let Some(name) = trimmed.split([' ', '{']).next() else {
-            continue;
-        };
-        if name
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_uppercase())
-        {
-            names.push(snake_case(name));
+/// Ask the compiled Serde deserializer for the public wire tags it supports.
+/// This includes tuple, unit and struct variants and respects explicit renames,
+/// without relying on source layout or parsing a formatted error message.
+fn wire_types<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    use serde::de::{Error, value::MapDeserializer};
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct Expected(&'static [&'static str]);
+    impl fmt::Display for Expected {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "expected an unknown wire tag, got {:?}", self.0)
         }
     }
-    names
+    impl std::error::Error for Expected {}
+    impl Error for Expected {
+        fn custom<D: fmt::Display>(msg: D) -> Self {
+            panic!("unexpected deserialization error: {msg}")
+        }
+        fn unknown_variant(_: &str, variants: &'static [&'static str]) -> Self {
+            Self(variants)
+        }
+    }
+    let input = [("type", "<unknown tag for documentation test>")];
+    match T::deserialize(MapDeserializer::<_, Expected>::new(input.into_iter())) {
+        Err(e) => e.0,
+        Ok(_) => panic!("unknown wire tag was not rejected"),
+    }
 }
 
-fn snake_case(name: &str) -> String {
-    let mut out = String::new();
-    for (index, ch) in name.chars().enumerate() {
-        if ch.is_uppercase() && index > 0 {
-            out.push('_');
-        }
-        out.push(ch.to_ascii_lowercase());
+#[test]
+fn wire_types_include_unit_tuple_and_struct_variants_by_their_serde_names() {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Fixture {
+        PlainUnit,
+        #[serde(rename = "custom_tuple")]
+        Tuple(()),
+        NamedFields {},
     }
-    out
+    assert_eq!(
+        wire_types::<Fixture>(),
+        ["plain_unit", "custom_tuple", "named_fields"]
+    );
 }
 
 /// Список типов фич и заявленное число из `docs/MCP.md`.
@@ -202,9 +201,9 @@ fn mcp_tools_table_matches_tool_names() {
 
 #[test]
 fn mcp_feature_types_match_feature_kind() {
-    let expected = feature_kind_names();
+    let expected = wire_types::<qubite_cad::part::FeatureKind>();
     let (documented, declared) = mcp_feature_types();
-    assert_eq!(expected.len(), 26, "FeatureKind: {expected:?}");
+    assert_eq!(expected.len(), 27, "FeatureKind: {expected:?}");
     assert_eq!(
         documented.len(),
         expected.len(),
@@ -213,8 +212,8 @@ fn mcp_feature_types_match_feature_kind() {
         expected.len()
     );
     assert_eq!(declared, expected.len(), "заявлено «{declared} типов»");
-    let expected_set: BTreeSet<&String> = expected.iter().collect();
-    let documented_set: BTreeSet<&String> = documented.iter().collect();
+    let expected_set: BTreeSet<_> = expected.iter().copied().collect();
+    let documented_set: BTreeSet<_> = documented.iter().map(String::as_str).collect();
     assert_eq!(expected_set, documented_set);
 }
 
